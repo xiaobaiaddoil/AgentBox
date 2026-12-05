@@ -46,3 +46,22 @@
 - 回滚方式：
   - 源码回滚：`git checkout main`（基线提交 `2db02da`）或 `git revert <commit>`
   - `Sandboxie.ini` 回滚：从 `D:\Program Files\Sandboxie-Plus\Sandboxie.ini.<时间戳>.bak` 覆盖恢复后执行 `Start.exe /reload`
+
+## 2026-12-06 - Task: 修复 C1 沙盒 Chrome Profile 绑定 3 项实测问题
+
+### What was done
+- **修复测试链接仍打开 Edge**：在 `src/winapi.rs` 新增 `detect_url_progids()`，动态读取 Windows 10/11 的 `UserChoice` 与 `UserChoiceLatest\ProgId`（本机为 `MSEdgeHTM`），在沙盒内一并覆写其 `shell\open\command`，让沙盒内的 `ShellExecute` 与 `cmd start` 均路由至指定 Chrome Profile（绝不修改宿主机注册表）。
+- **修复沙盒内写入 `HKCU\Software\Classes` 报 Access Denied**：实测 Sandboxie 5.74.1 对沙盒内直接写 `HKCU\Software\Classes` 返回拒绝访问，而写 `HKEY_CLASSES_ROOT\...` 正常落入沙盒虚拟 `RegHive`；已将写入目标统一改为 `HKEY_CLASSES_ROOT\<ProgId>\shell\open\command`。
+- **修复空闲沙盒触发 `SBIE2308 [41 / C0000024]`**：将原先 3 次循环连续调用 `Start.exe /wait reg.exe add` 合并为生成临时 UTF-16LE `.reg` 文件后的**单次** `Start.exe /box:<name> /wait reg.exe import`，彻底消除空闲沙盒内核对象目录销毁/重建竞态与命令行引号转义问题；清除绑定时恢复默认 Chrome 命令，避免产生 `UseRegDeleteV2` 删除墓碑。
+
+### Testing
+- 沙盒内 `reg.exe import` 至 `HKEY_CLASSES_ROOT` 实测返回 `exit=0` 且读取值正确。
+- `cargo test`：**6 passed; 0 failed**（新增 `test_build_chrome_profile_reg_content` 覆盖 `MSEdgeHTM` 劫持、路径转义与无墓碑清除模式）。
+- Release 链接产物（`target\release\deps\AntigravityBoxManager.exe`，4,170,752 字节）已部署至根目录 `AntigravityBoxManager.exe`（`target\release\AntigravityBoxManager.exe` 因宿主机运行占用未能原地替换，需用户关闭旧窗口后直接运行根目录 `AntigravityBoxManager.exe` 验证）。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 新增 `read_reg_named_str` 与 `detect_url_progids()` 动态探测系统 `UserChoice`/`UserChoiceLatest` ProgId
+  - `src/sandboxie.rs`: 新增 `build_chrome_profile_reg_content`、UTF-16LE `.reg` 编码与单次 `reg.exe import` 导入逻辑，补齐对应单元测试
+  - `progress.md`: 追加本轮修复与验证日志
+- 回滚方式：`git revert HEAD`

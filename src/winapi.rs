@@ -210,8 +210,13 @@ pub fn run_elevated_self(args: &[String]) -> Result<u32, String> {
     }
 }
 
-fn read_reg_default_str(root: HKEY, subkey: &str) -> Option<String> {
+fn read_reg_named_str(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
     let wsub = to_wide(subkey);
+    let wval_name = value_name.map(to_wide);
+    let val_ptr = wval_name
+        .as_ref()
+        .map(|v| v.as_ptr())
+        .unwrap_or(ptr::null());
     unsafe {
         let mut hkey: HKEY = ptr::null_mut();
         if RegOpenKeyExW(root, wsub.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
@@ -221,13 +226,13 @@ fn read_reg_default_str(root: HKEY, subkey: &str) -> Option<String> {
         let mut byte_len: u32 = 0;
         let rc = RegQueryValueExW(
             hkey,
-            ptr::null(),
+            val_ptr,
             ptr::null_mut(),
             &mut data_type,
             ptr::null_mut(),
             &mut byte_len,
         );
-        if rc != 0 || byte_len == 0 || (data_type != REG_SZ) {
+        if rc != 0 || byte_len == 0 || data_type != REG_SZ {
             RegCloseKey(hkey);
             return None;
         }
@@ -236,7 +241,7 @@ fn read_reg_default_str(root: HKEY, subkey: &str) -> Option<String> {
         let mut actual_len = (u16_len * 2) as u32;
         let rc2 = RegQueryValueExW(
             hkey,
-            ptr::null(),
+            val_ptr,
             ptr::null_mut(),
             &mut data_type,
             buf.as_mut_ptr() as *mut u8,
@@ -256,6 +261,30 @@ fn read_reg_default_str(root: HKEY, subkey: &str) -> Option<String> {
             .to_string();
         if s.is_empty() { None } else { Some(s) }
     }
+}
+
+fn read_reg_default_str(root: HKEY, subkey: &str) -> Option<String> {
+    read_reg_named_str(root, subkey, None)
+}
+
+/// Detects the current Windows 10/11 URL association ProgIds (e.g. `MSEdgeHTM`, `ChromeHTML`)
+/// from `UserChoice` and `UserChoiceLatest\ProgId` for http/https.
+pub fn detect_url_progids() -> Vec<String> {
+    let subkeys = [
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice",
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoiceLatest\ProgId",
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoiceLatest\ProgId",
+    ];
+    let mut out = Vec::new();
+    for sk in subkeys {
+        if let Some(pid) = read_reg_named_str(HKEY_CURRENT_USER, sk, Some("ProgId")) {
+            if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&pid)) {
+                out.push(pid);
+            }
+        }
+    }
+    out
 }
 
 pub fn detect_chrome_exe() -> Option<String> {
