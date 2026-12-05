@@ -103,3 +103,16 @@
   - `src/ui.rs`: 更新按钮文案为「保存并应用绑定」及运行中/空闲提示
   - `docs/ARCHITECTURE_AND_GUIDE.md` & `progress.md`: 同步文档与验证日志
 - 回滚方式：`git revert HEAD`
+
+## 2026-12-06 - Task: 宿主机验收通过并合并 `fix/audit-hardening` 至 `main` (v1.1.0)
+
+### What was done
+- 用户在宿主机完成 v1.1.0 全部功能与 C1 方案 2 验收，批准将开发分支 `fix/audit-hardening` 合并至 `main`。
+
+### Testing
+- 合并前与合并后于 `main` 执行 `cargo test` 验证全量通过（`6 passed; 0 failed`）。
+
+### Notes
+- 改动文件清单：
+  - `progress.md`: 记录验收通过与合入 `main`
+- 回滚方式：在 `main` 上执行 `git revert -m 1 <merge-commit>` 或 `git reset --hard 2db02da`（v1.0.0 基线）
