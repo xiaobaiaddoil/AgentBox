@@ -18,9 +18,10 @@
 - **插件、MCP、Skills 与扩展**：`.gemini\config\{plugins,sidecars,node_modules,mcp_config.json}`、`.gemini\antigravity\{plugin_data,sidecar_data,theme-patch,mcp}`、`.gemini\{extensions,hooks,GEMINI.md,settings.json,projects.json,trustedFolders.json}`、`.agents`、`.antigravity-ide`
 - **用户代码目录**：`config.json` 中 `projectDirs` 列表
 
-### 只读保护与冲突屏蔽（B3 / B7）
+### 只读保护、冲突屏蔽与自动回收（B3 / B7）
 - **安装目录只读（`ReadFilePath`，可在设置页开关）**：保护 Agent / IDE 安装目录，防止沙盒内触发自动更新生成约 600 MB 的私有副本导致版本分叉。
 - **冲突 DLL 屏蔽（`ClosedFilePath`）**：按 `config.json` 中 `conflictDllDirs` 配置生成（如 `D:\OS\MacType\*`），不再硬编码本机路径。
+- **孤儿主题守护进程自动回收（`LingerProcess=node.exe`）**：当沙盒内 Agent 与 IDE 均退出后，Sandboxie 自动回收残留的 `node.exe` 主题守护进程，使沙盒干净归零；只要 Agent 或 IDE 仍在运行，不影响沙盒终端里的 `node.exe`。
 
 ---
 

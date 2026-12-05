@@ -12,6 +12,17 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use crate::config::AppConfig;
 use crate::winapi;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoxRunningState {
+    pub total_pids: usize,
+    pub agent_running: bool,
+    pub agent_visible: bool,
+    pub ide_running: bool,
+    pub ide_visible: bool,
+    pub agent_pids: Vec<u32>,
+    pub ide_pids: Vec<u32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SandboxInfo {
     pub name: String,
@@ -19,6 +30,10 @@ pub struct SandboxInfo {
     pub account: String,
     pub account_warning: Option<String>,
     pub running_pids: usize,
+    pub agent_running: bool,
+    pub agent_visible: bool,
+    pub ide_running: bool,
+    pub ide_visible: bool,
     pub shadow_count: usize,
     pub missing_count: usize,
     pub trailing_slash_count: usize,
@@ -51,10 +66,32 @@ impl SandboxInfo {
     }
 
     pub fn run_status_text(&self) -> String {
-        if self.running_pids > 0 {
-            format!("运行中 ({})", self.running_pids)
+        if self.running_pids == 0 {
+            return "未启动".to_string();
+        }
+        let agent_tag = if self.agent_running {
+            if self.agent_visible {
+                Some("Agent")
+            } else {
+                Some("Agent后台")
+            }
         } else {
-            "未启动".to_string()
+            None
+        };
+        let ide_tag = if self.ide_running {
+            if self.ide_visible {
+                Some("IDE")
+            } else {
+                Some("IDE后台")
+            }
+        } else {
+            None
+        };
+        match (agent_tag, ide_tag) {
+            (Some(a), Some(i)) => format!("运行中 ({a}+{i} · {})", self.running_pids),
+            (Some(a), None) => format!("运行中 ({a} · {})", self.running_pids),
+            (None, Some(i)) => format!("运行中 ({i} · {})", self.running_pids),
+            (None, None) => format!("运行中 ({})", self.running_pids),
         }
     }
 }
@@ -504,6 +541,85 @@ pub fn resolve_box_data_dir(cfg: &AppConfig, lines: &[String], box_name: &str) -
     Path::new(&cfg.sandbox_root_dir).join(box_name)
 }
 
+pub fn parse_listpids_output(text: &str) -> (usize, Vec<u32>) {
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return (0, Vec::new());
+    };
+    let Ok(count) = first.trim().parse::<usize>() else {
+        return (0, Vec::new());
+    };
+    if count == 0 {
+        return (0, Vec::new());
+    }
+    let pids: Vec<u32> = lines
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .filter(|&pid| pid != 0)
+        .collect();
+    (count, pids)
+}
+
+pub fn get_box_running_state(cfg: &AppConfig, box_name: &str) -> BoxRunningState {
+    let start_exe = cfg.start_exe();
+    if !start_exe.exists() {
+        return BoxRunningState::default();
+    }
+    let output = Command::new(&start_exe)
+        .args([format!("/box:{box_name}"), "/listpids".to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let Ok(out) = output else {
+        return BoxRunningState::default();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (total_pids, pids) = parse_listpids_output(&text);
+    if total_pids == 0 {
+        return BoxRunningState::default();
+    }
+
+    let agent_name = cfg
+        .resolve_agent_exe()
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Antigravity.exe".to_string());
+    let ide_name = Path::new(&cfg.ide_exe)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Antigravity IDE.exe".to_string());
+
+    let mut agent_pids = Vec::new();
+    let mut ide_pids = Vec::new();
+    for pid in pids {
+        if let Some(exe_name) = winapi::get_process_exe_name(pid) {
+            if exe_name.eq_ignore_ascii_case(&agent_name) {
+                agent_pids.push(pid);
+            }
+            if exe_name.eq_ignore_ascii_case(&ide_name) {
+                ide_pids.push(pid);
+            }
+        }
+    }
+
+    let agent_running = !agent_pids.is_empty();
+    let ide_running = !ide_pids.is_empty();
+    let agent_visible = agent_running && winapi::has_visible_main_window(&agent_pids);
+    let ide_visible = ide_running && winapi::has_visible_main_window(&ide_pids);
+
+    BoxRunningState {
+        total_pids,
+        agent_running,
+        agent_visible,
+        ide_running,
+        ide_visible,
+        agent_pids,
+        ide_pids,
+    }
+}
+
 pub fn get_box_running_pid_count(cfg: &AppConfig, box_name: &str) -> usize {
     let start_exe = cfg.start_exe();
     if !start_exe.exists() {
@@ -518,11 +634,7 @@ pub fn get_box_running_pid_count(cfg: &AppConfig, box_name: &str) -> usize {
 
     if let Ok(out) = output {
         let text = String::from_utf8_lossy(&out.stdout);
-        if let Some(first) = text.lines().next() {
-            if let Ok(n) = first.trim().parse::<usize>() {
-                return n;
-            }
-        }
+        return parse_listpids_output(&text).0;
     }
     0
 }
@@ -698,6 +810,9 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
         if !norm_set.contains("breakoutprocess=chrome.exe") {
             missing_count += 1;
         }
+        if !norm_set.contains("lingerprocess=node.exe") {
+            missing_count += 1;
+        }
 
         let mut stale_removed_count = 0usize;
         for rp in &cfg.removed_project_dirs {
@@ -720,7 +835,7 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
             }
         }
 
-        let running_pids = get_box_running_pid_count(cfg, &name);
+        let running_state = get_box_running_state(cfg, &name);
         let account = read_account_from_user_root(&box_user)
             .unwrap_or_else(|| "未登录 / 待首次登录".to_string());
         let quarantine_dir = find_latest_quarantine_dir(&box_data_dir);
@@ -731,7 +846,11 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
             border_color: color,
             account,
             account_warning: None,
-            running_pids,
+            running_pids: running_state.total_pids,
+            agent_running: running_state.agent_running,
+            agent_visible: running_state.agent_visible,
+            ide_running: running_state.ide_running,
+            ide_visible: running_state.ide_visible,
             shadow_count,
             missing_count,
             trailing_slash_count,
@@ -1015,6 +1134,8 @@ fn apply_sync_rules_in_memory(
         req_entries.push(format!("ClosedFilePath={p}"));
     }
     req_entries.push("BreakoutProcess=chrome.exe".to_string());
+    // Auto-reap orphan theme daemon node.exe once both Agent and IDE exit the sandbox
+    req_entries.push("LingerProcess=node.exe".to_string());
 
     let bad_keys: HashSet<&str> = [
         "fakeadminrights=y",
@@ -1504,6 +1625,37 @@ pub fn launch_in_box(cfg: &AppConfig, box_name: &str, mode: LaunchMode) -> Resul
         return Err(format!("找不到 Start.exe: {}", start_exe.display()));
     }
 
+    // Backend duplicate-launch guard (protects against rapid double clicks between UI polls)
+    let running = get_box_running_state(cfg, box_name);
+    match mode {
+        LaunchMode::Agent if running.agent_running => {
+            return Err(format!(
+                "沙盒 [{box_name}] 中已在运行 Antigravity Agent，无需重复启动。"
+            ));
+        }
+        LaunchMode::Ide if running.ide_running => {
+            return Err(format!(
+                "沙盒 [{box_name}] 中已在运行 Antigravity IDE，无需重复启动。"
+            ));
+        }
+        LaunchMode::Both if running.agent_running && running.ide_running => {
+            return Err(format!(
+                "沙盒 [{box_name}] 中 Agent 与 IDE 均已在运行，无需重复启动。"
+            ));
+        }
+        LaunchMode::Both if running.agent_running => {
+            return Err(format!(
+                "沙盒 [{box_name}] 中 Agent 已在运行，请单独点击「启动 Antigravity IDE」。"
+            ));
+        }
+        LaunchMode::Both if running.ide_running => {
+            return Err(format!(
+                "沙盒 [{box_name}] 中 IDE 已在运行，请单独点击「启动 Agent (桌面端)」。"
+            ));
+        }
+        _ => {}
+    }
+
     let agent_exe = cfg.resolve_agent_exe();
     let ide_exe = PathBuf::from(&cfg.ide_exe);
 
@@ -1565,6 +1717,63 @@ pub fn launch_in_box(cfg: &AppConfig, box_name: &str, mode: LaunchMode) -> Resul
     }
 
     Ok(())
+}
+
+/// Brings a background/tray-hidden Agent or IDE window in `box_name` back to the foreground.
+/// First tries Win32 `ShowWindow`/`SetForegroundWindow`; if the Electron BrowserWindow was closed
+/// while the main process stayed alive in tray, triggers a single-instance wake via `Start.exe`.
+pub fn wake_background_in_box(
+    cfg: &AppConfig,
+    box_name: &str,
+    mode: LaunchMode,
+) -> Result<String, String> {
+    let running = get_box_running_state(cfg, box_name);
+    let (is_running, pids, exe_path, label) = match mode {
+        LaunchMode::Agent => (
+            running.agent_running,
+            running.agent_pids,
+            cfg.resolve_agent_exe(),
+            "Antigravity Agent",
+        ),
+        LaunchMode::Ide => (
+            running.ide_running,
+            running.ide_pids,
+            PathBuf::from(&cfg.ide_exe),
+            "Antigravity IDE",
+        ),
+        LaunchMode::Both => {
+            return Err("不支持同时唤起，请单独选择 Agent 或 IDE。".to_string());
+        }
+    };
+
+    if !is_running {
+        return Ok(format!(
+            "沙盒 [{box_name}] 中的 {label} 已退出，状态已刷新，现在可直接重新启动。"
+        ));
+    }
+
+    if winapi::restore_and_focus_window_for_pids(&pids) {
+        return Ok(format!("已将沙盒 [{box_name}] 的 {label} 窗口唤起至前台。"));
+    }
+
+    let start_exe = cfg.start_exe();
+    if !start_exe.exists() || !exe_path.exists() {
+        return Err(format!("无法唤起 {label}：找不到 Start.exe 或目标可执行文件。"));
+    }
+
+    Command::new(&start_exe)
+        .args([
+            format!("/box:{box_name}"),
+            exe_path.to_string_lossy().into_owned(),
+            "--no-sandbox".to_string(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("唤起后台 {label} 失败: {e}"))?;
+
+    Ok(format!(
+        "已向沙盒 [{box_name}] 的后台 {label} 发送唤起指令。"
+    ))
 }
 
 #[cfg(test)]
@@ -1675,6 +1884,8 @@ mod tests {
         assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity-cli\conversations") && l.starts_with("OpenFilePath=")));
         assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity-cli\installation_id") && l.starts_with("WriteFilePath=")));
         assert!(b1_slice.iter().any(|l| l == r"OpenFilePath=E:\中文项目"));
+        assert!(b1_slice.iter().any(|l| l == "LingerProcess=node.exe"));
+        assert!(!u_slice.iter().any(|l| l == "LingerProcess=node.exe"));
         assert!(!b1_slice.iter().any(|l| l == "FakeAdminRights=y"));
         assert!(!b1_slice.iter().any(|l| l.contains("OldRemoved")));
 
@@ -1909,5 +2120,47 @@ mod tests {
         let msg = apply_box_chrome_profile_smart(&cfg, "wwcc671", Some("Default")).unwrap();
         assert!(msg.contains("下次「启动 Agent / IDE」时自动生效"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_parse_listpids_and_run_status_text() {
+        assert_eq!(parse_listpids_output("0\r\n"), (0, vec![]));
+        assert_eq!(
+            parse_listpids_output("3\r\n10976\r\n13612\r\n33896\r\n"),
+            (3, vec![10976, 13612, 33896])
+        );
+        assert_eq!(parse_listpids_output(""), (0, vec![]));
+
+        let mut info = SandboxInfo {
+            name: "box1".to_string(),
+            border_color: "#00cc66".to_string(),
+            account: "a@b.com".to_string(),
+            account_warning: None,
+            running_pids: 0,
+            agent_running: false,
+            agent_visible: false,
+            ide_running: false,
+            ide_visible: false,
+            shadow_count: 0,
+            missing_count: 0,
+            trailing_slash_count: 0,
+            stale_removed_count: 0,
+            quarantine_dir: None,
+            chrome_profile: None,
+        };
+        assert_eq!(info.run_status_text(), "未启动");
+        info.running_pids = 12;
+        info.agent_running = true;
+        assert_eq!(info.run_status_text(), "运行中 (Agent后台 · 12)");
+        info.agent_visible = true;
+        assert_eq!(info.run_status_text(), "运行中 (Agent · 12)");
+        info.ide_running = true;
+        info.ide_visible = true;
+        assert_eq!(info.run_status_text(), "运行中 (Agent+IDE · 12)");
+        info.agent_running = false;
+        info.agent_visible = false;
+        assert_eq!(info.run_status_text(), "运行中 (IDE · 12)");
+        info.ide_visible = false;
+        assert_eq!(info.run_status_text(), "运行中 (IDE后台 · 12)");
     }
 }

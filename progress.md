@@ -116,3 +116,58 @@
 - 改动文件清单：
   - `progress.md`: 记录验收通过与合入 `main`
 - 回滚方式：在 `main` 上执行 `git revert -m 1 <merge-commit>` 或 `git reset --hard 2db02da`（v1.0.0 基线）
+
+## 2026-12-06 - Task: 防止同一沙盒重复启动已运行程序（按钮灰显禁用 + 后端二次校验，分支 `feature/prevent-duplicate-launch`）
+
+### What was done
+- **精准识别沙盒内已运行程序**：在 `src/winapi.rs` 新增 `get_process_exe_name(pid)`（基于 Win32 `OpenProcess` + `QueryFullProcessImageNameW`），在 `src/sandboxie.rs` 解析 `/listpids` 的全部 PID 并分别判定当前沙盒内 `Antigravity.exe`（Agent）与 `Antigravity IDE.exe`（IDE）是否已在运行。
+- **运行状态明细化**：列表「运行状态」列细化显示为 `运行中 (Agent · N)` / `运行中 (IDE · N)` / `运行中 (Agent+IDE · N)` / `未启动`。
+- **界面按钮灰显禁用 + 后端防抖兜底**：
+  - Agent 已运行时，「启动 Agent (已运行)」与「同时启动 Agent + IDE」自动灰显不可互动（悬停提示原因），仍可单独启动未运行的 IDE；
+  - IDE 已运行时，「启动 IDE (已运行)」与「同时启动 Agent + IDE」灰显禁用；
+  - 两者均已运行时，三个启动按钮全部灰显禁用；沙盒未启动时「关闭该沙盒进程」同样灰显禁用；
+  - `launch_in_box` 启动前实时二次校验运行状态，防止轮询间隙连点造成重复启动。
+
+### Testing
+- `cargo test`：**7 passed; 0 failed**（新增 `test_parse_listpids_and_run_status_text` 覆盖 `/listpids` 解析与四态状态文案）。
+- `cargo build --release`：**零错误、零警告**完成 Release 编译。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 新增 `get_process_exe_name(pid)`
+  - `src/sandboxie.rs`: 新增 `BoxRunningState`、`parse_listpids_output`、`get_box_running_state`，扩展 `SandboxInfo` 与 `launch_in_box` 重复启动拦截，补充单元测试
+  - `src/ui.rs`: 新增 `styled_btn_enabled`，按运行状态灰显禁用启动/关闭按钮并拓宽运行状态列
+  - `progress.md`: 追加本轮日志
+- 回滚方式：`git checkout main` 或 `git revert HEAD`
+
+## 2026-12-06 - Task: 区分前景可见/后台托盘一键唤起、1.5 秒轮询与 `LingerProcess=node.exe` 自动回收
+
+### What was done
+- **前景可见 vs 后台托盘一键唤起**：在 `src/winapi.rs` 新增 `has_visible_main_window` 与 `restore_and_focus_window_for_pids`（基于 `EnumWindows` / `IsWindowVisible` / `ShowWindow` / `SetForegroundWindow`），在 `src/sandboxie.rs` 新增 `wake_background_in_box`（先尝试 Win32 还原置顶，若 Electron 窗口已销毁则通过单实例唤起）；界面上前景可见时按钮灰显禁用，后台隐藏时切换为青绿色可点击的「唤起 Agent/IDE (后台)」，列表状态细化显示 `Agent后台` / `IDE后台`。
+- **加快退出状态同步**：将 `src/ui.rs` 后台自动轮询间隔从 `3s` 缩短为 `1.5s`，关闭窗口后状态几乎秒级更新。
+- **自动回收孤儿主题守护进程**：为托管沙盒新增 `LingerProcess=node.exe` 同步规则与缺失检测（非托管沙盒不受影响），Agent 与 IDE 全部退出后由 Sandboxie 自动结束残留 `node.exe` 主题守护进程，使沙盒干净归零。
+
+### Testing
+- `cargo test`：**7 passed; 0 failed**（覆盖 `LingerProcess=node.exe` 仅写入托管沙盒、前台/后台四态文案与 `/listpids` 解析）。
+- `cargo build --release`：**零错误、零警告**完成编译。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 新增 `has_visible_main_window` 与 `restore_and_focus_window_for_pids`
+  - `src/sandboxie.rs`: 扩展 `BoxRunningState`/`SandboxInfo` 可见性字段，新增 `wake_background_in_box` 与 `LingerProcess=node.exe` 规则，更新单测
+  - `src/ui.rs`: 新增 `trigger_wake`、三态启动/唤起/禁用按钮与 1.5 秒后台轮询
+  - `docs/ARCHITECTURE_AND_GUIDE.md` & `progress.md`: 同步文档与验证日志
+- 回滚方式：`git checkout main` 或 `git revert HEAD`
+
+## 2026-12-06 - Task: 验收通过并合并 `feature/prevent-duplicate-launch` 至 `main`
+
+### What was done
+- 用户完成宿主机验收，批准将分支 `feature/prevent-duplicate-launch`（重复启动按钮禁用、前台/后台一键唤起、1.5 秒轮询、`LingerProcess=node.exe` 自动回收）合并至 `main`。
+
+### Testing
+- 合并后于 `main` 执行 `cargo test` 全量通过（`7 passed; 0 failed`）。
+
+### Notes
+- 改动文件清单：
+  - `progress.md`: 记录验收通过与合入 `main`
+- 回滚方式：在 `main` 上执行 `git revert -m 1 <merge-commit>`
