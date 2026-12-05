@@ -158,3 +158,16 @@
   - `src/ui.rs`: 新增 `trigger_wake`、三态启动/唤起/禁用按钮与 1.5 秒后台轮询
   - `docs/ARCHITECTURE_AND_GUIDE.md` & `progress.md`: 同步文档与验证日志
 - 回滚方式：`git checkout main` 或 `git revert HEAD`
+
+## 2026-12-06 - Task: 验收通过并合并 `feature/prevent-duplicate-launch` 至 `main`
+
+### What was done
+- 用户完成宿主机验收，批准将分支 `feature/prevent-duplicate-launch`（重复启动按钮禁用、前台/后台一键唤起、1.5 秒轮询、`LingerProcess=node.exe` 自动回收）合并至 `main`。
+
+### Testing
+- 合并后于 `main` 执行 `cargo test` 全量通过（`7 passed; 0 failed`）。
+
+### Notes
+- 改动文件清单：
+  - `progress.md`: 记录验收通过与合入 `main`
+- 回滚方式：在 `main` 上执行 `git revert -m 1 <merge-commit>`
