@@ -1,0 +1,10 @@
+# Project Memory Index
+
+本目录为项目本地共同记忆根目录（参见 `.agents/skills/project-memory/SKILL.md`）。
+
+## 目录结构
+- `INDEX.md`：本索引文件，记录所有长期记忆主题入口。
+- `notes/YYYY-MM-DD-<topic>.md`：按主题拆分的长期记忆笔记。
+
+## 记忆索引
+<!-- 新增笔记后在此追加条目，格式：- [YYYY-MM-DD - 主题](./notes/YYYY-MM-DD-topic.md)：一句话摘要 -->

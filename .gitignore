@@ -1,0 +1,5 @@
+/target
+*.bak
+*.exe
+config.json
+config.json.corrupt-*
