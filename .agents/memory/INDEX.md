@@ -8,3 +8,4 @@
 
 ## 记忆索引
 <!-- 新增笔记后在此追加条目，格式：- [YYYY-MM-DD - 主题](./notes/YYYY-MM-DD-topic.md)：一句话摘要 -->
+- [2026-12-06 - 架构审计与安全加固 (v1.1.0)](./notes/2026-12-06-audit-hardening.md)：托管白名单、daemon/presence 防串号隔离、无损隔离区迁移、无副作用同步与沙盒开发约束。

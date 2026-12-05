@@ -1,20 +1,25 @@
 use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, SYSTEMTIME,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegSetValueExW,
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
 };
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetExitCodeProcess, INFINITE, WaitForSingleObject,
 };
@@ -30,6 +35,38 @@ fn to_wide(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+pub fn local_timestamp_compact() -> String {
+    unsafe {
+        let mut st: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut st);
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    }
+}
+
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+    let wsrc = to_wide(&src.to_string_lossy());
+    let wdst = to_wide(&dst.to_string_lossy());
+    unsafe {
+        let ok = MoveFileExW(
+            wsrc.as_ptr(),
+            wdst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        );
+        if ok == 0 {
+            let err = GetLastError();
+            return Err(format!(
+                "原子替换文件失败 ({} -> {}): Win32 错误码 {err}",
+                src.display(),
+                dst.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn is_admin() -> bool {
@@ -173,14 +210,115 @@ pub fn run_elevated_self(args: &[String]) -> Result<u32, String> {
     }
 }
 
-fn set_hkcu_default_str(subkey: &str, value: &str) -> Result<(), String> {
+fn read_reg_named_str(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+    let wsub = to_wide(subkey);
+    let wval_name = value_name.map(to_wide);
+    let val_ptr = wval_name
+        .as_ref()
+        .map(|v| v.as_ptr())
+        .unwrap_or(ptr::null());
+    unsafe {
+        let mut hkey: HKEY = ptr::null_mut();
+        if RegOpenKeyExW(root, wsub.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut data_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey,
+            val_ptr,
+            ptr::null_mut(),
+            &mut data_type,
+            ptr::null_mut(),
+            &mut byte_len,
+        );
+        if rc != 0 || byte_len == 0 || data_type != REG_SZ {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let u16_len = (byte_len as usize).div_ceil(2);
+        let mut buf: Vec<u16> = vec![0; u16_len];
+        let mut actual_len = (u16_len * 2) as u32;
+        let rc2 = RegQueryValueExW(
+            hkey,
+            val_ptr,
+            ptr::null_mut(),
+            &mut data_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut actual_len,
+        );
+        RegCloseKey(hkey);
+        if rc2 != 0 {
+            return None;
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let s = std::ffi::OsString::from_wide(&buf)
+            .to_string_lossy()
+            .trim()
+            .trim_matches('"')
+            .to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+fn read_reg_default_str(root: HKEY, subkey: &str) -> Option<String> {
+    read_reg_named_str(root, subkey, None)
+}
+
+/// Detects the current Windows 10/11 URL association ProgIds (e.g. `MSEdgeHTM`, `ChromeHTML`)
+/// from `UserChoice` and `UserChoiceLatest\ProgId` for http/https.
+pub fn detect_url_progids() -> Vec<String> {
+    let subkeys = [
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice",
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoiceLatest\ProgId",
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoiceLatest\ProgId",
+    ];
+    let mut out = Vec::new();
+    for sk in subkeys {
+        if let Some(pid) = read_reg_named_str(HKEY_CURRENT_USER, sk, Some("ProgId")) {
+            if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&pid)) {
+                out.push(pid);
+            }
+        }
+    }
+    out
+}
+
+pub fn detect_chrome_exe() -> Option<String> {
+    let subkey = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe";
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        if let Some(p) = read_reg_default_str(root, subkey) {
+            if Path::new(&p).exists() {
+                return Some(p);
+            }
+        }
+    }
+    let mut fallbacks = vec![
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe".to_string(),
+    ];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        fallbacks.push(format!(r"{local}\Google\Chrome\Application\chrome.exe"));
+    }
+    for cand in fallbacks {
+        if Path::new(&cand).exists() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn set_reg_default_str(root: HKEY, subkey: &str, value: &str) -> Result<(), String> {
     let wsub = to_wide(subkey);
     let wval = to_wide(value);
     let byte_len = (wval.len() * std::mem::size_of::<u16>()) as u32;
     unsafe {
         let mut hkey: HKEY = ptr::null_mut();
         let rc = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
+            root,
             wsub.as_ptr(),
             0,
             ptr::null_mut(),
@@ -209,11 +347,29 @@ fn set_hkcu_default_str(subkey: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn ensure_chrome_url_handlers() {
-    let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
-    if Path::new(chrome).exists() {
-        let cmd = format!("\"{chrome}\" -- \"%1\"");
-        let _ = set_hkcu_default_str(r"Software\Classes\http\shell\open\command", &cmd);
-        let _ = set_hkcu_default_str(r"Software\Classes\https\shell\open\command", &cmd);
+/// Writes `HKEY_CLASSES_ROOT\<subkey>` default string value.
+/// Used exclusively inside a sandboxed process to override URL ProgIds in the sandbox's virtual `RegHive`.
+pub fn set_hkcr_default_str(subkey: &str, value: &str) -> Result<(), String> {
+    set_reg_default_str(HKEY_CLASSES_ROOT, subkey, value)
+}
+
+/// Explicitly writes HKCU http/https open commands to Chrome.
+/// Only invoked when the user clicks the manual repair button (never during sync or tests).
+pub fn ensure_chrome_url_handlers(chrome_exe: &str) -> Result<(), String> {
+    let chrome = chrome_exe.trim();
+    if chrome.is_empty() || !Path::new(chrome).exists() {
+        return Err(format!("找不到 Chrome 可执行文件: {chrome}"));
     }
+    let cmd = format!("\"{chrome}\" -- \"%1\"");
+    set_reg_default_str(
+        HKEY_CURRENT_USER,
+        r"Software\Classes\http\shell\open\command",
+        &cmd,
+    )?;
+    set_reg_default_str(
+        HKEY_CURRENT_USER,
+        r"Software\Classes\https\shell\open\command",
+        &cmd,
+    )?;
+    Ok(())
 }
