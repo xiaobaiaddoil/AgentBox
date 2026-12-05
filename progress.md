@@ -65,3 +65,19 @@
   - `src/sandboxie.rs`: 新增 `build_chrome_profile_reg_content`、UTF-16LE `.reg` 编码与单次 `reg.exe import` 导入逻辑，补齐对应单元测试
   - `progress.md`: 追加本轮修复与验证日志
 - 回滚方式：`git revert HEAD`
+
+## 2026-12-06 - Task: 消除冷启动空闲沙盒绑定 Profile 时的 `Start.exe` 管道触发 `SBIE2308`
+
+### What was done
+- 查验 `wwcc671\RegHive` 与 `runaanis06\RegHive` 确认 `MSEdgeHTM` 与对应 `--profile-directory` 已成功写入。
+- 移除 `apply_box_chrome_profile_in_sandbox` 中对 GUI 子系统程序 `Start.exe` 附加的 `.stdout(Stdio::piped()).stderr(Stdio::piped())` 匿名管道句柄，改用与正常启动一致的无管道 `.status()` 调用，避免空闲沙盒冷初始化对象目录时弹出非致命 `SBIE2308 [41 / C0000024]` 通知。
+
+### Testing
+- `cargo test`：**6 passed; 0 failed**。
+- `cargo build --release`：**零错误、零警告**完成编译。
+
+### Notes
+- 改动文件清单：
+  - `src/sandboxie.rs`: 移除 `apply_box_chrome_profile_in_sandbox` 对 `Start.exe` 的管道重定向
+  - `progress.md`: 追加本轮日志
+- 回滚方式：`git revert HEAD`

@@ -1427,7 +1427,9 @@ pub fn apply_box_chrome_profile_in_sandbox(
     fs::write(&temp_reg, encode_utf16le_bom(&reg_text))
         .map_err(|e| format!("生成临时注册表文件失败: {e}"))?;
 
-    let output = Command::new(&start_exe)
+    // Do NOT attach Stdio::piped() handles to Start.exe (GUI subsystem):
+    // redirected pipe handles on a cold sandbox can trigger harmless-but-noisy SBIE2308 [41 / C0000024].
+    let status = Command::new(&start_exe)
         .args([
             format!("/box:{box_name}"),
             "/wait".to_string(),
@@ -1435,24 +1437,18 @@ pub fn apply_box_chrome_profile_in_sandbox(
             "import".to_string(),
             temp_reg.to_string_lossy().into_owned(),
         ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
-        .output();
+        .status();
 
     let _ = fs::remove_file(&temp_reg);
 
-    let output = output.map_err(|e| format!("执行沙盒内 reg.exe import 失败: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let code = output
-            .status
+    let status = status.map_err(|e| format!("执行沙盒内 reg.exe import 失败: {e}"))?;
+    if !status.success() {
+        let code = status
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "unknown".to_string());
-        return Err(format!(
-            "写入沙盒 [{box_name}] 内部注册表失败 (exit={code}): {stderr}"
-        ));
+        return Err(format!("写入沙盒 [{box_name}] 内部注册表失败 (exit={code})"));
     }
 
     let targets_str = targets.join(", ");
