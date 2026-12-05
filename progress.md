@@ -139,3 +139,22 @@
   - `src/ui.rs`: 新增 `styled_btn_enabled`，按运行状态灰显禁用启动/关闭按钮并拓宽运行状态列
   - `progress.md`: 追加本轮日志
 - 回滚方式：`git checkout main` 或 `git revert HEAD`
+
+## 2026-12-06 - Task: 区分前景可见/后台托盘一键唤起、1.5 秒轮询与 `LingerProcess=node.exe` 自动回收
+
+### What was done
+- **前景可见 vs 后台托盘一键唤起**：在 `src/winapi.rs` 新增 `has_visible_main_window` 与 `restore_and_focus_window_for_pids`（基于 `EnumWindows` / `IsWindowVisible` / `ShowWindow` / `SetForegroundWindow`），在 `src/sandboxie.rs` 新增 `wake_background_in_box`（先尝试 Win32 还原置顶，若 Electron 窗口已销毁则通过单实例唤起）；界面上前景可见时按钮灰显禁用，后台隐藏时切换为青绿色可点击的「唤起 Agent/IDE (后台)」，列表状态细化显示 `Agent后台` / `IDE后台`。
+- **加快退出状态同步**：将 `src/ui.rs` 后台自动轮询间隔从 `3s` 缩短为 `1.5s`，关闭窗口后状态几乎秒级更新。
+- **自动回收孤儿主题守护进程**：为托管沙盒新增 `LingerProcess=node.exe` 同步规则与缺失检测（非托管沙盒不受影响），Agent 与 IDE 全部退出后由 Sandboxie 自动结束残留 `node.exe` 主题守护进程，使沙盒干净归零。
+
+### Testing
+- `cargo test`：**7 passed; 0 failed**（覆盖 `LingerProcess=node.exe` 仅写入托管沙盒、前台/后台四态文案与 `/listpids` 解析）。
+- `cargo build --release`：**零错误、零警告**完成编译。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 新增 `has_visible_main_window` 与 `restore_and_focus_window_for_pids`
+  - `src/sandboxie.rs`: 扩展 `BoxRunningState`/`SandboxInfo` 可见性字段，新增 `wake_background_in_box` 与 `LingerProcess=node.exe` 规则，更新单测
+  - `src/ui.rs`: 新增 `trigger_wake`、三态启动/唤起/禁用按钮与 1.5 秒后台轮询
+  - `docs/ARCHITECTURE_AND_GUIDE.md` & `progress.md`: 同步文档与验证日志
+- 回滚方式：`git checkout main` 或 `git revert HEAD`

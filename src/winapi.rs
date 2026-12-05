@@ -4,7 +4,7 @@ use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, SYSTEMTIME,
+    BOOL, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, SYSTEMTIME,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -28,7 +28,9 @@ use windows_sys::Win32::UI::Shell::{
     IsUserAnAdmin, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MessageBoxW, SW_HIDE,
+    EnumWindows, GW_OWNER, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MessageBoxW,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
 };
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -102,6 +104,90 @@ pub fn get_process_exe_name(pid: u32) -> Option<String> {
         Path::new(&full)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
+    }
+}
+
+struct WindowSearchCtx {
+    pids: std::collections::HashSet<u32>,
+    visible_hwnd: HWND,
+    hidden_hwnd: HWND,
+}
+
+unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam as *mut WindowSearchCtx) };
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if !ctx.pids.contains(&pid) {
+        return 1;
+    }
+    let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+    if !owner.is_null() {
+        return 1;
+    }
+    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+    if title_len <= 0 {
+        return 1;
+    }
+    let visible = unsafe { IsWindowVisible(hwnd) != 0 };
+    if visible {
+        if ctx.visible_hwnd.is_null() {
+            ctx.visible_hwnd = hwnd;
+        }
+    } else if ctx.hidden_hwnd.is_null() {
+        ctx.hidden_hwnd = hwnd;
+    }
+    1
+}
+
+/// Checks whether any of the given PIDs owns a visible top-level titled application window.
+pub fn has_visible_main_window(pids: &[u32]) -> bool {
+    if pids.is_empty() {
+        return false;
+    }
+    let mut ctx = WindowSearchCtx {
+        pids: pids.iter().copied().collect(),
+        visible_hwnd: ptr::null_mut(),
+        hidden_hwnd: ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(enum_windows_proc), &mut ctx as *mut WindowSearchCtx as LPARAM);
+    }
+    !ctx.visible_hwnd.is_null()
+}
+
+/// Attempts to show/restore and foreground a top-level titled window belonging to `pids`.
+/// Returns `true` if a window was found and activated.
+pub fn restore_and_focus_window_for_pids(pids: &[u32]) -> bool {
+    if pids.is_empty() {
+        return false;
+    }
+    let mut ctx = WindowSearchCtx {
+        pids: pids.iter().copied().collect(),
+        visible_hwnd: ptr::null_mut(),
+        hidden_hwnd: ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(enum_windows_proc), &mut ctx as *mut WindowSearchCtx as LPARAM);
+        let target = if !ctx.visible_hwnd.is_null() {
+            ctx.visible_hwnd
+        } else {
+            ctx.hidden_hwnd
+        };
+        if target.is_null() {
+            return false;
+        }
+        if IsWindowVisible(target) == 0 {
+            ShowWindow(target, SW_SHOW);
+        }
+        if IsIconic(target) != 0 {
+            ShowWindow(target, SW_RESTORE);
+        } else {
+            ShowWindow(target, SW_SHOW);
+        }
+        SetForegroundWindow(target);
+        true
     }
 }
 

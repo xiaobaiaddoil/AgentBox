@@ -543,6 +543,42 @@ impl BoxManagerApp {
         });
     }
 
+    fn trigger_wake(&mut self, ctx: &egui::Context, mode: LaunchMode) {
+        if self.is_busy {
+            return;
+        }
+        let Some(box_name) = self.selected_box.clone() else {
+            self.status_text = "请先在列表中选择一个沙盒。".to_string();
+            return;
+        };
+
+        self.is_busy = true;
+        self.busy_label = format!("正在唤起沙盒 [{box_name}] 的后台窗口...");
+        let cfg = self.cfg.clone();
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let ev = match sandboxie::wake_background_in_box(&cfg, &box_name, mode) {
+                Ok(msg) => {
+                    thread::sleep(Duration::from_millis(250));
+                    WorkerEvent::ActionFinished {
+                        status: msg,
+                        alert: None,
+                        trigger_refresh: true,
+                    }
+                }
+                Err(e) => WorkerEvent::ActionFinished {
+                    status: e.clone(),
+                    alert: Some(("唤起窗口失败".to_string(), e)),
+                    trigger_refresh: true,
+                },
+            };
+            let _ = tx.send(ev);
+            ctx_clone.request_repaint();
+        });
+    }
+
     fn trigger_stop_box(&mut self, ctx: &egui::Context, box_name: String) {
         if self.is_busy {
             return;
@@ -688,11 +724,11 @@ impl eframe::App for BoxManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events(ctx);
 
-        // B1: Periodic background polling every 3s while idle and no modal open
+        // B1: Periodic background polling every 1.5s while idle and no modal open
         if !self.is_busy
             && !self.refresh_in_flight
             && matches!(self.modal, ModalState::None)
-            && self.last_poll_at.elapsed() >= Duration::from_secs(3)
+            && self.last_poll_at.elapsed() >= Duration::from_millis(1500)
         {
             self.spawn_refresh(ctx, false);
         }
@@ -700,7 +736,7 @@ impl eframe::App for BoxManagerApp {
         if self.is_busy || self.refresh_in_flight {
             ctx.request_repaint_after(Duration::from_millis(200));
         } else {
-            ctx.request_repaint_after(Duration::from_secs(3));
+            ctx.request_repaint_after(Duration::from_millis(1500));
         }
 
         // Footer
@@ -1092,57 +1128,64 @@ impl BoxManagerApp {
                     .cloned();
                 let has_sel = sel_info.is_some();
                 let agent_running = sel_info.as_ref().map(|s| s.agent_running).unwrap_or(false);
+                let agent_visible = sel_info.as_ref().map(|s| s.agent_visible).unwrap_or(false);
                 let ide_running = sel_info.as_ref().map(|s| s.ide_running).unwrap_or(false);
+                let ide_visible = sel_info.as_ref().map(|s| s.ide_visible).unwrap_or(false);
                 let any_running = sel_info
                     .as_ref()
                     .map(|s| s.running_pids > 0)
                     .unwrap_or(false);
 
-                let can_launch_agent = !self.is_busy && has_sel && !agent_running;
-                let can_launch_ide = !self.is_busy && has_sel && !ide_running;
+                let agent_bg_hidden = agent_running && !agent_visible;
+                let ide_bg_hidden = ide_running && !ide_visible;
+
+                let agent_btn_enabled = !self.is_busy && has_sel && (!agent_running || agent_bg_hidden);
+                let ide_btn_enabled = !self.is_busy && has_sel && (!ide_running || ide_bg_hidden);
                 let can_launch_both = !self.is_busy && has_sel && !agent_running && !ide_running;
                 let can_stop = !self.is_busy && has_sel && any_running;
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let agent_label = if agent_running {
-                        "启动 Agent (已运行)"
+                    let (agent_label, agent_fill) = if !agent_running {
+                        ("启动 Agent (桌面端)", egui::Color32::from_rgb(37, 99, 235))
+                    } else if agent_bg_hidden {
+                        ("唤起 Agent (后台)", egui::Color32::from_rgb(13, 148, 136))
                     } else {
-                        "启动 Agent (桌面端)"
+                        ("启动 Agent (已运行)", egui::Color32::from_rgb(37, 99, 235))
                     };
-                    let agent_resp = styled_btn_enabled(
-                        ui,
-                        agent_label,
-                        egui::Color32::from_rgb(37, 99, 235),
-                        can_launch_agent,
-                    )
-                    .on_disabled_hover_text(if agent_running {
-                        "当前选中的沙盒已在运行 Antigravity Agent，不可重复启动"
-                    } else {
-                        "请先选择一个沙盒"
-                    });
+                    let agent_resp = styled_btn_enabled(ui, agent_label, agent_fill, agent_btn_enabled)
+                        .on_disabled_hover_text(if agent_running && agent_visible {
+                            "当前选中的沙盒已有可见的 Antigravity Agent 窗口在运行，不可重复启动"
+                        } else {
+                            "请先选择一个沙盒"
+                        });
                     if agent_resp.clicked() {
-                        self.trigger_launch(ctx, LaunchMode::Agent);
+                        if agent_bg_hidden {
+                            self.trigger_wake(ctx, LaunchMode::Agent);
+                        } else {
+                            self.trigger_launch(ctx, LaunchMode::Agent);
+                        }
                     }
 
-                    let ide_label = if ide_running {
-                        "启动 IDE (已运行)"
+                    let (ide_label, ide_fill) = if !ide_running {
+                        ("启动 Antigravity IDE", egui::Color32::from_rgb(37, 99, 235))
+                    } else if ide_bg_hidden {
+                        ("唤起 IDE (后台)", egui::Color32::from_rgb(13, 148, 136))
                     } else {
-                        "启动 Antigravity IDE"
+                        ("启动 IDE (已运行)", egui::Color32::from_rgb(37, 99, 235))
                     };
-                    let ide_resp = styled_btn_enabled(
-                        ui,
-                        ide_label,
-                        egui::Color32::from_rgb(37, 99, 235),
-                        can_launch_ide,
-                    )
-                    .on_disabled_hover_text(if ide_running {
-                        "当前选中的沙盒已在运行 Antigravity IDE，不可重复启动"
-                    } else {
-                        "请先选择一个沙盒"
-                    });
+                    let ide_resp = styled_btn_enabled(ui, ide_label, ide_fill, ide_btn_enabled)
+                        .on_disabled_hover_text(if ide_running && ide_visible {
+                            "当前选中的沙盒已有可见的 Antigravity IDE 窗口在运行，不可重复启动"
+                        } else {
+                            "请先选择一个沙盒"
+                        });
                     if ide_resp.clicked() {
-                        self.trigger_launch(ctx, LaunchMode::Ide);
+                        if ide_bg_hidden {
+                            self.trigger_wake(ctx, LaunchMode::Ide);
+                        } else {
+                            self.trigger_launch(ctx, LaunchMode::Ide);
+                        }
                     }
 
                     let both_label = if agent_running && ide_running {
@@ -1157,7 +1200,7 @@ impl BoxManagerApp {
                         can_launch_both,
                     )
                     .on_disabled_hover_text(if agent_running || ide_running {
-                        "当前沙盒已有程序在运行，请单独启动未运行的程序"
+                        "当前沙盒已有程序在运行，请单独启动或唤起对应程序"
                     } else {
                         "请先选择一个沙盒"
                     });
