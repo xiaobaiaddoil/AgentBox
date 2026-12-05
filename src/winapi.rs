@@ -11,7 +11,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
     REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW,
     RegQueryValueExW, RegSetValueExW,
 };
@@ -311,14 +311,14 @@ pub fn detect_chrome_exe() -> Option<String> {
     None
 }
 
-fn set_hkcu_default_str(subkey: &str, value: &str) -> Result<(), String> {
+fn set_reg_default_str(root: HKEY, subkey: &str, value: &str) -> Result<(), String> {
     let wsub = to_wide(subkey);
     let wval = to_wide(value);
     let byte_len = (wval.len() * std::mem::size_of::<u16>()) as u32;
     unsafe {
         let mut hkey: HKEY = ptr::null_mut();
         let rc = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
+            root,
             wsub.as_ptr(),
             0,
             ptr::null_mut(),
@@ -347,6 +347,12 @@ fn set_hkcu_default_str(subkey: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Writes `HKEY_CLASSES_ROOT\<subkey>` default string value.
+/// Used exclusively inside a sandboxed process to override URL ProgIds in the sandbox's virtual `RegHive`.
+pub fn set_hkcr_default_str(subkey: &str, value: &str) -> Result<(), String> {
+    set_reg_default_str(HKEY_CLASSES_ROOT, subkey, value)
+}
+
 /// Explicitly writes HKCU http/https open commands to Chrome.
 /// Only invoked when the user clicks the manual repair button (never during sync or tests).
 pub fn ensure_chrome_url_handlers(chrome_exe: &str) -> Result<(), String> {
@@ -355,7 +361,15 @@ pub fn ensure_chrome_url_handlers(chrome_exe: &str) -> Result<(), String> {
         return Err(format!("找不到 Chrome 可执行文件: {chrome}"));
     }
     let cmd = format!("\"{chrome}\" -- \"%1\"");
-    set_hkcu_default_str(r"Software\Classes\http\shell\open\command", &cmd)?;
-    set_hkcu_default_str(r"Software\Classes\https\shell\open\command", &cmd)?;
+    set_reg_default_str(
+        HKEY_CURRENT_USER,
+        r"Software\Classes\http\shell\open\command",
+        &cmd,
+    )?;
+    set_reg_default_str(
+        HKEY_CURRENT_USER,
+        r"Software\Classes\https\shell\open\command",
+        &cmd,
+    )?;
     Ok(())
 }

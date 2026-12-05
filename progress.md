@@ -81,3 +81,25 @@
   - `src/sandboxie.rs`: 移除 `apply_box_chrome_profile_in_sandbox` 对 `Start.exe` 的管道重定向
   - `progress.md`: 追加本轮日志
 - 回滚方式：`git revert HEAD`
+
+## 2026-12-06 - Task: 落地 C1 方案 2（原生 Win32 沙盒内写入 + 空闲沙盒启动时自动自愈）
+
+### What was done
+- **移除 `reg.exe import` 与临时 `.reg` 文件**：在 `src/winapi.rs` 新增 `set_hkcr_default_str`，在 `src/main.rs` 新增无窗口子命令 `--action apply-chrome-profile-in-box`（带 `is_in_sandbox()` 硬保护，绝不在宿主机执行），在沙盒内直接调用原生 Win32 API 写入 `HKEY_CLASSES_ROOT\<ProgId>\shell\open\command`。
+- **彻底规避 `Start.exe` 空格参数截断**：外部仅传递无空格的 `--box <name> --progids <csv>`，沙盒内子进程直接从 `config.json` 读取完整的 `chromeExe` 与 `boxChromeProfiles[box_name]`（即使路径或 Profile 含空格/中文也能完整保留）。
+- **彻底根治空闲沙盒 `SBIE2308` 弹窗**：`apply_box_chrome_profile_smart` 对运行中沙盒即时热应用；对未启动沙盒仅保存配置、不冷启空沙盒，并在 `launch_in_box` 启动 Agent/IDE 时自动顺手应用（清空沙盒内容后下次启动亦可自动自愈）。
+- 同步更新 `docs/ARCHITECTURE_AND_GUIDE.md` 与界面说明文案。
+
+### Testing
+- `cargo test`：**6 passed; 0 failed**（含 `test_chrome_profile_helpers_and_idle_smart_apply` 验证空闲沙盒不冷启、ProgId 去重与命令拼装）。
+- 沙盒内端到端实测：`AntigravityBoxManager.exe --action apply-chrome-profile-in-box --box maquisnoeleen --progids http,https,ChromeHTML,MSEdgeHTM` 执行后，`HKCR\MSEdgeHTM` / `https` / `ChromeHTML` 及 `AssocQueryString("https")` 全部精准返回 `"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Profile 16" -- "%1"`。
+- Release 成品已部署至项目根目录 `AntigravityBoxManager.exe`（`4,170,240` 字节）。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 抽取 `set_reg_default_str` 并新增 `set_hkcr_default_str`
+  - `src/sandboxie.rs`: 用原生 Win32 写入与 `apply_box_chrome_profile_smart` + `launch_in_box` 启动自愈替换 `reg.exe import`，更新单元测试
+  - `src/main.rs`: 支持 `--action apply-chrome-profile-in-box` 从 `config.json` 读取完整路径与 Profile
+  - `src/ui.rs`: 更新按钮文案为「保存并应用绑定」及运行中/空闲提示
+  - `docs/ARCHITECTURE_AND_GUIDE.md` & `progress.md`: 同步文档与验证日志
+- 回滚方式：`git revert HEAD`

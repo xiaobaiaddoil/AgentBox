@@ -589,13 +589,13 @@ impl BoxManagerApp {
         }
 
         self.is_busy = true;
-        self.busy_label = format!("正在写入沙盒 [{box_name}] 内部 Chrome Profile 绑定...");
+        self.busy_label = format!("正在保存/应用沙盒 [{box_name}] 的 Chrome Profile 绑定...");
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
-            let ev = match sandboxie::apply_box_chrome_profile_in_sandbox(
+            let ev = match sandboxie::apply_box_chrome_profile_smart(
                 &cfg,
                 &box_name,
                 profile.as_deref(),
@@ -1311,9 +1311,9 @@ impl BoxManagerApp {
                 ui.separator();
                 ui.add_space(6.0);
 
-                // C1: Experimental per-box Chrome Profile binding (sandbox-internal RegHive only!)
+                // C1: Native Win32 per-box Chrome Profile binding (hot-apply when running, auto-apply on launch when idle)
                 ui.label(
-                    egui::RichText::new("Chrome Profile 绑定 (C1 实验功能 · 仅写沙盒内部虚拟注册表，不改宿主机)")
+                    egui::RichText::new("Chrome Profile 绑定 (原生 Win32 写入 · 运行中即时生效 / 未启动时随启动自动应用，不改宿主机)")
                         .size(12.5)
                         .strong()
                         .color(egui::Color32::from_rgb(147, 197, 253)),
@@ -1351,7 +1351,7 @@ impl BoxManagerApp {
 
                         if styled_btn(
                             ui,
-                            "应用绑定到沙盒",
+                            "保存并应用绑定",
                             egui::Color32::from_rgb(5, 150, 105),
                         )
                         .clicked()
@@ -1370,7 +1370,7 @@ impl BoxManagerApp {
                             "测试沙盒打开链接",
                             egui::Color32::from_rgb(38, 43, 54),
                         )
-                        .on_hover_text("从该沙盒内触发打开 https://accounts.google.com，验证是否自动落到目标 Chrome Profile")
+                        .on_hover_text("从运行中的沙盒内触发打开 https://accounts.google.com，验证是否自动落到目标 Chrome Profile")
                         .clicked()
                         {
                             let target = self.edit_target_box.clone();

@@ -41,6 +41,9 @@ struct CliArgs {
     close_running: bool,
     user_home: Option<String>,
     config_path: Option<PathBuf>,
+    chrome: Option<String>,
+    profile: Option<String>,
+    progids: Option<String>,
 }
 
 fn parse_cli_args() -> CliArgs {
@@ -53,6 +56,9 @@ fn parse_cli_args() -> CliArgs {
         close_running: false,
         user_home: None,
         config_path: None,
+        chrome: None,
+        profile: None,
+        progids: None,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -73,6 +79,9 @@ fn parse_cli_args() -> CliArgs {
                     out.config_path = Some(PathBuf::from(v));
                 }
             }
+            "--chrome" => out.chrome = iter.next(),
+            "--profile" => out.profile = iter.next(),
+            "--progids" => out.progids = iter.next(),
             _ => {}
         }
     }
@@ -122,13 +131,41 @@ fn notify_sync_side_notes(res: &sandboxie::SyncResult) {
 }
 
 fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
+    let action = cli.action.as_deref().unwrap_or("");
+
+    // In-sandbox native Win32 Chrome Profile writer (zero reg.exe / temp files / UAC / space-splitting)
+    if action == "apply-chrome-profile-in-box" {
+        let cfg = AppConfig::load(&cfg_path, cli.user_home.as_deref());
+        let box_name = cli.box_name.as_deref().unwrap_or("");
+        let chrome = cli
+            .chrome
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&cfg.chrome_exe);
+        let profile = cli
+            .profile
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cfg.get_box_chrome_profile(box_name));
+        let progids: Vec<String> = cli
+            .progids
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        return match sandboxie::apply_chrome_profile_in_current_process(chrome, profile, &progids) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::from(1),
+        };
+    }
+
     let mut cfg = AppConfig::load(&cfg_path, cli.user_home.as_deref());
     if let Some(ref err) = cfg.load_error {
         winapi::show_message_box("Antigravity 多账号沙盒管理器 - 配置异常", err, "error");
         return ExitCode::from(1);
     }
-
-    let action = cli.action.as_deref().unwrap_or("");
 
     let result = match action {
         "sync-all" => sandboxie::sync_all_sandboxes(

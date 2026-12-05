@@ -31,7 +31,9 @@
 3. **时间戳备份与原子写入（A4）**：每次改写 `Sandboxie.ini` 前生成独立时间戳备份 `Sandboxie.ini.<YYYYMMDD-HHMMSS>.bak`（保留最新 10 份），编辑+同步合并为单次内存修改，写入采用临时文件 + `MoveFileExW` 原子替换。
 4. **损坏配置保护（A5）**：`config.json` 解析失败时自动备份为 `config.json.corrupt-<时间戳>` 并禁止自动保存，直到用户修复或主动点击重置。
 5. **可选 CDP 调试端口（C2）**：启动页可按需勾选/取消「加载主题/汉化/统计（需开启本地 CDP 调试端口）」，默认开启以保持兼容；追求更高隔离时可取消勾选。
-6. **Chrome Profile 绑定（C1 实验功能）**：在「编辑 / 新建与托管名单」中可为单个沙盒选择对应的 Chrome Profile，点击「应用绑定到沙盒」后仅通过 `Start.exe /box:<name> reg.exe` 写入该沙盒内部虚拟注册表，不影响宿主机。
+6. **Chrome Profile 绑定（C1 原生 Win32 写入 + 启动自愈）**：在「编辑 / 新建与托管名单」中可为单个沙盒选择对应的 Chrome Profile，点击「保存并应用绑定」后：
+   - 沙盒**正在运行**时，通过内置原生 Win32 子命令（`--action apply-chrome-profile-in-box`）直接写入该沙盒虚拟 `HKCR\<ProgId>\shell\open\command`（动态覆盖系统 `UserChoice` 如 `MSEdgeHTM`、以及 `ChromeHTML`/`http`/`https`），零 `reg.exe`、零临时文件、不碰宿主机；
+   - 沙盒**未启动**时，仅写入 `config.json`，不冷启空沙盒（根治 `SBIE2308`），待每次「启动 Agent / IDE」拉起该沙盒时自动顺手写入并自愈（清空沙盒内容后下次启动也能自动恢复绑定）。
 
 ---
 

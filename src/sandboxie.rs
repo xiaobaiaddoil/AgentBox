@@ -1341,35 +1341,7 @@ pub fn remove_existing_sandbox(
     Ok(())
 }
 
-fn escape_reg_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 16);
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str(r"\\"),
-            '"' => out.push_str(r#"\""#),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn encode_utf16le_bom(text: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(text.len() * 2 + 2);
-    bytes.extend_from_slice(&[0xFF, 0xFE]);
-    for u in text.encode_utf16() {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    bytes
-}
-
-/// Builds a `.reg` payload targeting `HKEY_CLASSES_ROOT\<ProgId>\shell\open\command`
-/// (which works inside Sandboxie's isolated `RegHive` where `HKCU\Software\Classes` returns Access Denied,
-/// and intercepts Windows 10/11 `UserChoice` ProgIds such as `MSEdgeHTM`).
-pub fn build_chrome_profile_reg_content(
-    chrome_exe: &str,
-    profile_dir: Option<&str>,
-    extra_progids: &[String],
-) -> (String, Vec<String>) {
+pub fn chrome_profile_target_progids(extra_progids: &[String]) -> Vec<String> {
     let mut progids: Vec<String> = vec![
         "http".to_string(),
         "https".to_string(),
@@ -1381,32 +1353,48 @@ pub fn build_chrome_profile_reg_content(
             progids.push(t.to_string());
         }
     }
-
-    let cmd_val = match profile_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(prof) => format!("\"{chrome_exe}\" --profile-directory=\"{prof}\" -- \"%1\""),
-        None => format!("\"{chrome_exe}\" -- \"%1\""),
-    };
-    let escaped = escape_reg_str(&cmd_val);
-
-    let mut reg = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
-    for pid in &progids {
-        reg.push_str(&format!(
-            "[HKEY_CLASSES_ROOT\\{pid}\\shell\\open\\command]\r\n@=\"{escaped}\"\r\n\r\n"
-        ));
-    }
-    (reg, progids)
+    progids
 }
 
-/// C1 (Experimental): Write or reset per-box Chrome Profile URL handler strictly inside the sandbox's
-/// isolated virtual registry (`RegHive`) in a SINGLE `Start.exe /wait reg.exe import` call.
-/// Single invocation eliminates the Sandboxie `SBIE2308 [41 / C0000024]` teardown race on idle boxes,
-/// and writing `HKEY_CLASSES_ROOT\<UserChoiceProgId>` avoids `HKCU\Software\Classes` Access Denied
-/// and intercepts Windows 11 `MSEdgeHTM` UserChoice without touching the host registry.
-pub fn apply_box_chrome_profile_in_sandbox(
+pub fn chrome_profile_command_value(chrome_exe: &str, profile_dir: Option<&str>) -> String {
+    match profile_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prof) => format!("\"{chrome_exe}\" --profile-directory=\"{prof}\" -- \"%1\""),
+        None => format!("\"{chrome_exe}\" -- \"%1\""),
+    }
+}
+
+/// Runs INSIDE the target sandbox (`AntigravityBoxManager.exe --action apply-chrome-profile-in-box ...`).
+/// Uses native Win32 Registry API (`HKEY_CLASSES_ROOT`) with ZERO `reg.exe` / temp `.reg` files.
+/// Refuses to run outside a sandbox so the host registry can never be modified by accident.
+pub fn apply_chrome_profile_in_current_process(
+    chrome_exe: &str,
+    profile_dir: Option<&str>,
+    progids: &[String],
+) -> Result<(), String> {
+    if !winapi::is_in_sandbox() {
+        return Err("安全保护：apply-chrome-profile-in-box 仅允许在沙盒内部进程执行，已拒绝写入宿主机注册表。".to_string());
+    }
+    let chrome = chrome_exe.trim();
+    if chrome.is_empty() {
+        return Err("Chrome 路径为空".to_string());
+    }
+    let cmd_val = chrome_profile_command_value(chrome, profile_dir);
+    let targets = chrome_profile_target_progids(progids);
+    for pid in targets {
+        let subkey = format!(r"{pid}\shell\open\command");
+        winapi::set_hkcr_default_str(&subkey, &cmd_val)?;
+    }
+    Ok(())
+}
+
+/// Spawns our own native GUI executable inside `box_name` to write HKCR URL overrides directly via Win32 API.
+/// Only passes space-free arguments (`--box <name> --progids <csv>`); the in-box helper reads the exact
+/// `chromeExe` and `boxChromeProfiles[box_name]` from `config.json`, completely avoiding `Start.exe`
+/// space/quote mangling on paths like `C:\Program Files\...` or `Profile 16`.
+pub fn spawn_in_box_chrome_profile_apply(
     cfg: &AppConfig,
     box_name: &str,
-    profile_dir: Option<&str>,
-) -> Result<String, String> {
+) -> Result<Vec<String>, String> {
     let start_exe = cfg.start_exe();
     if !start_exe.exists() {
         return Err(format!("找不到 Start.exe: {}", start_exe.display()));
@@ -1415,58 +1403,78 @@ pub fn apply_box_chrome_profile_in_sandbox(
     if chrome.is_empty() || !Path::new(chrome).exists() {
         return Err(format!("找不到 Chrome 可执行文件: {chrome}"));
     }
+    let self_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    let targets = chrome_profile_target_progids(&winapi::detect_url_progids());
 
-    let extra_progids = winapi::detect_url_progids();
-    let (reg_text, targets) = build_chrome_profile_reg_content(chrome, profile_dir, &extra_progids);
+    let args = vec![
+        format!("/box:{box_name}"),
+        self_exe.to_string_lossy().into_owned(),
+        "--action".to_string(),
+        "apply-chrome-profile-in-box".to_string(),
+        "--box".to_string(),
+        box_name.to_string(),
+        "--progids".to_string(),
+        targets.join(","),
+    ];
 
-    let temp_reg = std::env::temp_dir().join(format!(
-        "agbm_chrome_prof_{}_{}.reg",
-        box_name,
-        std::process::id()
-    ));
-    fs::write(&temp_reg, encode_utf16le_bom(&reg_text))
-        .map_err(|e| format!("生成临时注册表文件失败: {e}"))?;
-
-    // Do NOT attach Stdio::piped() handles to Start.exe (GUI subsystem):
-    // redirected pipe handles on a cold sandbox can trigger harmless-but-noisy SBIE2308 [41 / C0000024].
-    let status = Command::new(&start_exe)
-        .args([
-            format!("/box:{box_name}"),
-            "/wait".to_string(),
-            "reg.exe".to_string(),
-            "import".to_string(),
-            temp_reg.to_string_lossy().into_owned(),
-        ])
+    Command::new(&start_exe)
+        .args(&args)
         .creation_flags(CREATE_NO_WINDOW)
-        .status();
+        .spawn()
+        .map_err(|e| format!("在沙盒 [{box_name}] 内拉起原生绑定写入器失败: {e}"))?;
 
-    let _ = fs::remove_file(&temp_reg);
+    Ok(targets)
+}
 
-    let status = status.map_err(|e| format!("执行沙盒内 reg.exe import 失败: {e}"))?;
-    if !status.success() {
-        let code = status
-            .code()
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "unknown".to_string());
-        return Err(format!("写入沙盒 [{box_name}] 内部注册表失败 (exit={code})"));
+/// C1 (Option 2): Hot-apply via native Win32 helper if sandbox is currently running;
+/// if sandbox is idle, do NOT cold-start it (eliminates cold-box `SBIE2308` completely) —
+/// the saved binding in `config.json` is automatically self-applied whenever `launch_in_box` starts it.
+pub fn apply_box_chrome_profile_smart(
+    cfg: &AppConfig,
+    box_name: &str,
+    profile_dir: Option<&str>,
+) -> Result<String, String> {
+    let chrome = cfg.chrome_exe.trim();
+    if chrome.is_empty() || !Path::new(chrome).exists() {
+        return Err(format!("找不到 Chrome 可执行文件: {chrome}"));
     }
 
-    let targets_str = targets.join(", ");
-    match profile_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(prof) => Ok(format!(
-            "已在沙盒 [{box_name}] 内部注册表绑定 Chrome Profile [{prof}]（覆盖 {targets_str}，不影响宿主机）。"
-        )),
-        None => Ok(format!(
-            "已将沙盒 [{box_name}] 内部链接恢复为默认 Chrome（未绑定特定 Profile，覆盖 {targets_str}）。"
-        )),
+    let prof_clean = profile_dir.map(str::trim).filter(|s| !s.is_empty());
+    let is_running = get_box_running_pid_count(cfg, box_name) > 0;
+
+    if is_running {
+        let targets = spawn_in_box_chrome_profile_apply(cfg, box_name)?;
+        let targets_str = targets.join(", ");
+        match prof_clean {
+            Some(prof) => Ok(format!(
+                "已保存并在运行中的沙盒 [{box_name}] 即时应用 Chrome Profile [{prof}]（原生 Win32 覆盖 {targets_str}，不影响宿主机）。"
+            )),
+            None => Ok(format!(
+                "已清除绑定并在运行中的沙盒 [{box_name}] 即时恢复默认 Chrome（覆盖 {targets_str}）。"
+            )),
+        }
+    } else {
+        match prof_clean {
+            Some(prof) => Ok(format!(
+                "已保存沙盒 [{box_name}] → Chrome Profile [{prof}]。该沙盒当前未运行，将在下次「启动 Agent / IDE」时自动生效（不冷启空沙盒，零弹窗）。"
+            )),
+            None => Ok(format!(
+                "已清除沙盒 [{box_name}] 的 Chrome Profile 绑定配置；下次启动时将使用默认 Chrome。"
+            )),
+        }
     }
 }
 
-/// C1 (Experimental): Trigger a test URL open from inside the sandbox to verify Chrome Profile breakout.
+/// C1: Trigger a test URL open from inside an already-running sandbox to verify Chrome Profile breakout.
 pub fn test_box_chrome_breakout(cfg: &AppConfig, box_name: &str, url: &str) -> Result<(), String> {
     let start_exe = cfg.start_exe();
     if !start_exe.exists() {
         return Err(format!("找不到 Start.exe: {}", start_exe.display()));
+    }
+    if get_box_running_pid_count(cfg, box_name) == 0 {
+        return Err(format!(
+            "沙盒 [{box_name}] 当前未运行。请先在首页启动该沙盒（启动时会自动应用 Chrome Profile 绑定），再点击测试。"
+        ));
     }
     Command::new(&start_exe)
         .args([
@@ -1546,6 +1554,14 @@ pub fn launch_in_box(cfg: &AppConfig, box_name: &str, mode: LaunchMode) -> Resul
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("启动 IDE 失败: {e}"))?;
+    }
+
+    // C1 auto-apply & self-heal: ensure this box's Chrome Profile binding is applied inside its virtual RegHive
+    if !cfg.chrome_exe.trim().is_empty()
+        && Path::new(cfg.chrome_exe.trim()).exists()
+        && cfg.get_box_chrome_profile(box_name).is_some()
+    {
+        let _ = spawn_in_box_chrome_profile_apply(cfg, box_name);
     }
 
     Ok(())
@@ -1852,26 +1868,46 @@ mod tests {
     }
 
     #[test]
-    fn test_build_chrome_profile_reg_content() {
+    fn test_chrome_profile_helpers_and_idle_smart_apply() {
         let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
-        let (reg, targets) = build_chrome_profile_reg_content(
-            chrome,
-            Some("Profile 16"),
-            &["MSEdgeHTM".to_string(), "ChromeHTML".to_string()],
-        );
+        let targets = chrome_profile_target_progids(&[
+            "MSEdgeHTM".to_string(),
+            "ChromeHTML".to_string(),
+            "msedgehtm".to_string(),
+        ]);
         assert_eq!(targets, vec!["http", "https", "ChromeHTML", "MSEdgeHTM"]);
-        assert!(reg.contains("[HKEY_CLASSES_ROOT\\MSEdgeHTM\\shell\\open\\command]"));
-        assert!(reg.contains("[HKEY_CLASSES_ROOT\\https\\shell\\open\\command]"));
-        assert!(reg.contains(
-            r#"@="\"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\" --profile-directory=\"Profile 16\" -- \"%1\"""#
-        ));
 
-        let (reg_clear, _) =
-            build_chrome_profile_reg_content(chrome, None, &["MSEdgeHTM".to_string()]);
-        assert!(!reg_clear.contains("--profile-directory"));
-        assert!(!reg_clear.contains("[-HKEY_CLASSES_ROOT"));
-        assert!(reg_clear.contains(
-            r#"@="\"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\" -- \"%1\"""#
-        ));
+        assert_eq!(
+            chrome_profile_command_value(chrome, Some("Profile 16")),
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Profile 16" -- "%1""#
+        );
+        assert_eq!(
+            chrome_profile_command_value(chrome, None),
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" -- "%1""#
+        );
+
+        // Idle box should NOT fail or cold-start Start.exe; should defer cleanly to next launch
+        let tmp = make_temp_test_dir("c1_idle");
+        let fake_chrome = tmp.join("chrome.exe");
+        fs::write(&fake_chrome, b"stub").unwrap();
+        let cfg = AppConfig {
+            user_home: tmp.to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: tmp.to_string_lossy().into_owned(),
+            ide_exe: String::new(),
+            agent_candidates: vec![],
+            project_dirs: vec![],
+            removed_project_dirs: vec![],
+            managed_boxes: Some(vec!["wwcc671".to_string()]),
+            conflict_dll_dirs: vec![],
+            chrome_exe: fake_chrome.to_string_lossy().into_owned(),
+            enable_cdp_theme_daemon: true,
+            protect_install_dirs: false,
+            box_chrome_profiles: HashMap::new(),
+            load_error: None,
+        };
+        let msg = apply_box_chrome_profile_smart(&cfg, "wwcc671", Some("Default")).unwrap();
+        assert!(msg.contains("下次「启动 Agent / IDE」时自动生效"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
