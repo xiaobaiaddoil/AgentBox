@@ -906,7 +906,7 @@ impl BoxManagerApp {
                         ),
                     );
                     ui.add_sized(
-                        [245.0, 18.0],
+                        [220.0, 18.0],
                         egui::Label::new(
                             egui::RichText::new("已登录 Google 账号 / 隔离状态")
                                 .size(12.0)
@@ -914,7 +914,7 @@ impl BoxManagerApp {
                         ),
                     );
                     ui.add_sized(
-                        [105.0, 18.0],
+                        [160.0, 18.0],
                         egui::Label::new(
                             egui::RichText::new("运行状态")
                                 .size(12.0)
@@ -981,7 +981,7 @@ impl BoxManagerApp {
                                     );
 
                                     ui.allocate_ui_with_layout(
-                                        egui::vec2(245.0, 20.0),
+                                        egui::vec2(220.0, 20.0),
                                         egui::Layout::top_down(egui::Align::LEFT),
                                         |ui| {
                                             ui.label(
@@ -1017,7 +1017,7 @@ impl BoxManagerApp {
                                         egui::Color32::from_rgb(107, 114, 128)
                                     };
                                     ui.add_sized(
-                                        [105.0, 20.0],
+                                        [160.0, 20.0],
                                         egui::Label::new(
                                             egui::RichText::new(box_info.run_status_text())
                                                 .size(12.5)
@@ -1085,49 +1085,101 @@ impl BoxManagerApp {
                     }
                 });
 
-                ui.add_space(6.0);
-                ui.add_enabled_ui(!self.is_busy, |ui| {
-                    ui.horizontal(|ui| {
-                        if styled_btn(
-                            ui,
-                            "启动 Agent (桌面端)",
-                            egui::Color32::from_rgb(37, 99, 235),
-                        )
-                        .clicked()
-                        {
-                            self.trigger_launch(ctx, LaunchMode::Agent);
-                        }
-                        if styled_btn(
-                            ui,
-                            "启动 Antigravity IDE",
-                            egui::Color32::from_rgb(37, 99, 235),
-                        )
-                        .clicked()
-                        {
-                            self.trigger_launch(ctx, LaunchMode::Ide);
-                        }
-                        if styled_btn(
-                            ui,
-                            "同时启动 Agent + IDE",
-                            egui::Color32::from_rgb(38, 43, 54),
-                        )
-                        .clicked()
-                        {
-                            self.trigger_launch(ctx, LaunchMode::Both);
-                        }
-                        if styled_btn(
-                            ui,
-                            "关闭该沙盒进程",
-                            egui::Color32::from_rgb(153, 27, 27),
-                        )
-                        .clicked()
-                        {
-                            if let Some(bn) = self.selected_box.clone() {
-                                self.trigger_stop_box(ctx, bn);
-                            }
-                        }
+                let sel_info = self
+                    .selected_box
+                    .as_deref()
+                    .and_then(|n| self.sandboxes.iter().find(|s| s.name == n))
+                    .cloned();
+                let has_sel = sel_info.is_some();
+                let agent_running = sel_info.as_ref().map(|s| s.agent_running).unwrap_or(false);
+                let ide_running = sel_info.as_ref().map(|s| s.ide_running).unwrap_or(false);
+                let any_running = sel_info
+                    .as_ref()
+                    .map(|s| s.running_pids > 0)
+                    .unwrap_or(false);
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_launch_agent = !self.is_busy && has_sel && !agent_running;
+                let can_launch_ide = !self.is_busy && has_sel && !ide_running;
+                let can_launch_both = !self.is_busy && has_sel && !agent_running && !ide_running;
+                let can_stop = !self.is_busy && has_sel && any_running;
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let agent_label = if agent_running {
+                        "启动 Agent (已运行)"
+                    } else {
+                        "启动 Agent (桌面端)"
+                    };
+                    let agent_resp = styled_btn_enabled(
+                        ui,
+                        agent_label,
+                        egui::Color32::from_rgb(37, 99, 235),
+                        can_launch_agent,
+                    )
+                    .on_disabled_hover_text(if agent_running {
+                        "当前选中的沙盒已在运行 Antigravity Agent，不可重复启动"
+                    } else {
+                        "请先选择一个沙盒"
+                    });
+                    if agent_resp.clicked() {
+                        self.trigger_launch(ctx, LaunchMode::Agent);
+                    }
+
+                    let ide_label = if ide_running {
+                        "启动 IDE (已运行)"
+                    } else {
+                        "启动 Antigravity IDE"
+                    };
+                    let ide_resp = styled_btn_enabled(
+                        ui,
+                        ide_label,
+                        egui::Color32::from_rgb(37, 99, 235),
+                        can_launch_ide,
+                    )
+                    .on_disabled_hover_text(if ide_running {
+                        "当前选中的沙盒已在运行 Antigravity IDE，不可重复启动"
+                    } else {
+                        "请先选择一个沙盒"
+                    });
+                    if ide_resp.clicked() {
+                        self.trigger_launch(ctx, LaunchMode::Ide);
+                    }
+
+                    let both_label = if agent_running && ide_running {
+                        "Agent + IDE 均已运行"
+                    } else {
+                        "同时启动 Agent + IDE"
+                    };
+                    let both_resp = styled_btn_enabled(
+                        ui,
+                        both_label,
+                        egui::Color32::from_rgb(38, 43, 54),
+                        can_launch_both,
+                    )
+                    .on_disabled_hover_text(if agent_running || ide_running {
+                        "当前沙盒已有程序在运行，请单独启动未运行的程序"
+                    } else {
+                        "请先选择一个沙盒"
+                    });
+                    if both_resp.clicked() {
+                        self.trigger_launch(ctx, LaunchMode::Both);
+                    }
+
+                    let stop_resp = styled_btn_enabled(
+                        ui,
+                        "关闭该沙盒进程",
+                        egui::Color32::from_rgb(153, 27, 27),
+                        can_stop,
+                    )
+                    .on_disabled_hover_text("当前沙盒未运行任何进程");
+                    if stop_resp.clicked() {
+                        if let Some(bn) = self.selected_box.clone() {
+                            self.trigger_stop_box(ctx, bn);
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_enabled_ui(!self.is_busy, |ui| {
                             if styled_btn(
                                 ui,
                                 "Sandboxie 面板",
@@ -2089,15 +2141,29 @@ fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn styled_btn(ui: &mut egui::Ui, label: &str, fill: egui::Color32) -> egui::Response {
-    ui.add(
-        egui::Button::new(
-            egui::RichText::new(label)
-                .size(13.0)
-                .color(egui::Color32::from_rgb(249, 250, 251)),
+    styled_btn_enabled(ui, label, fill, true)
+}
+
+fn styled_btn_enabled(
+    ui: &mut egui::Ui,
+    label: &str,
+    active_fill: egui::Color32,
+    enabled: bool,
+) -> egui::Response {
+    let (fill, text_col) = if enabled {
+        (active_fill, egui::Color32::from_rgb(249, 250, 251))
+    } else {
+        (
+            egui::Color32::from_rgb(45, 50, 60),
+            egui::Color32::from_rgb(115, 122, 134),
         )
-        .fill(fill)
-        .corner_radius(6.0)
-        .min_size(egui::vec2(0.0, 30.0)),
+    };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(label).size(13.0).color(text_col))
+            .fill(fill)
+            .corner_radius(6.0)
+            .min_size(egui::vec2(0.0, 30.0)),
     )
 }
 

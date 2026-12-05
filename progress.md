@@ -116,3 +116,26 @@
 - 改动文件清单：
   - `progress.md`: 记录验收通过与合入 `main`
 - 回滚方式：在 `main` 上执行 `git revert -m 1 <merge-commit>` 或 `git reset --hard 2db02da`（v1.0.0 基线）
+
+## 2026-12-06 - Task: 防止同一沙盒重复启动已运行程序（按钮灰显禁用 + 后端二次校验，分支 `feature/prevent-duplicate-launch`）
+
+### What was done
+- **精准识别沙盒内已运行程序**：在 `src/winapi.rs` 新增 `get_process_exe_name(pid)`（基于 Win32 `OpenProcess` + `QueryFullProcessImageNameW`），在 `src/sandboxie.rs` 解析 `/listpids` 的全部 PID 并分别判定当前沙盒内 `Antigravity.exe`（Agent）与 `Antigravity IDE.exe`（IDE）是否已在运行。
+- **运行状态明细化**：列表「运行状态」列细化显示为 `运行中 (Agent · N)` / `运行中 (IDE · N)` / `运行中 (Agent+IDE · N)` / `未启动`。
+- **界面按钮灰显禁用 + 后端防抖兜底**：
+  - Agent 已运行时，「启动 Agent (已运行)」与「同时启动 Agent + IDE」自动灰显不可互动（悬停提示原因），仍可单独启动未运行的 IDE；
+  - IDE 已运行时，「启动 IDE (已运行)」与「同时启动 Agent + IDE」灰显禁用；
+  - 两者均已运行时，三个启动按钮全部灰显禁用；沙盒未启动时「关闭该沙盒进程」同样灰显禁用；
+  - `launch_in_box` 启动前实时二次校验运行状态，防止轮询间隙连点造成重复启动。
+
+### Testing
+- `cargo test`：**7 passed; 0 failed**（新增 `test_parse_listpids_and_run_status_text` 覆盖 `/listpids` 解析与四态状态文案）。
+- `cargo build --release`：**零错误、零警告**完成 Release 编译。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 新增 `get_process_exe_name(pid)`
+  - `src/sandboxie.rs`: 新增 `BoxRunningState`、`parse_listpids_output`、`get_box_running_state`，扩展 `SandboxInfo` 与 `launch_in_box` 重复启动拦截，补充单元测试
+  - `src/ui.rs`: 新增 `styled_btn_enabled`，按运行状态灰显禁用启动/关闭按钮并拓宽运行状态列
+  - `progress.md`: 追加本轮日志
+- 回滚方式：`git checkout main` 或 `git revert HEAD`

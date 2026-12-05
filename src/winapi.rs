@@ -21,7 +21,8 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    CreateMutexW, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     IsUserAnAdmin, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -76,6 +77,32 @@ pub fn is_admin() -> bool {
 pub fn is_in_sandbox() -> bool {
     let dll = to_wide("SbieDll.dll");
     unsafe { !GetModuleHandleW(dll.as_ptr()).is_null() }
+}
+
+/// Returns the executable basename (e.g. `Antigravity.exe`) for a given Windows PID
+/// using `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW`.
+pub fn get_process_exe_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf: Vec<u16> = vec![0; 1024];
+        let mut size: u32 = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+        CloseHandle(handle);
+        if ok == 0 || size == 0 {
+            return None;
+        }
+        buf.truncate(size as usize);
+        let full = std::ffi::OsString::from_wide(&buf);
+        Path::new(&full)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+    }
 }
 
 pub fn is_sbie_service_running() -> bool {
