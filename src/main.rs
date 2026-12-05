@@ -79,39 +79,80 @@ fn parse_cli_args() -> CliArgs {
     out
 }
 
+fn notify_sync_side_notes(res: &sandboxie::SyncResult) {
+    if !res.locked_boxes.is_empty() {
+        winapi::show_message_box(
+            "部分影子目录被占用",
+            &format!(
+                "Sandboxie.ini 已同步重载，但以下沙盒仍在运行导致旧影子目录无法移入隔离区：\n{}\n\n请先关闭这些沙盒窗口，再点一次「一键同步全部配置」。",
+                res.locked_boxes.join(", ")
+            ),
+            "warning",
+        );
+    }
+    if !res.quarantined_conflicts.is_empty() {
+        let preview: Vec<String> = res
+            .quarantined_conflicts
+            .iter()
+            .take(8)
+            .map(|c| format!("[{}] {}", c.box_name, c.rel_path))
+            .collect();
+        let more = if res.quarantined_conflicts.len() > 8 {
+            format!("\n... 共 {} 项冲突", res.quarantined_conflicts.len())
+        } else {
+            String::new()
+        };
+        let q_dir = res.quarantined_conflicts[0]
+            .quarantine_root
+            .display()
+            .to_string();
+        winapi::show_message_box(
+            "影子文件已安全移入隔离区（未覆盖宿主机）",
+            &format!(
+                "已无损补回 {} 个宿主机缺失文件；以下 {} 个文件因宿主机已存在而未覆盖，已保留在各自沙盒的 _agbm_quarantine 隔离区：\n{}{}\n\n示例位置：{}\n可按需手动检查或清理。",
+                res.rescued_files,
+                res.quarantined_conflicts.len(),
+                preview.join("\n"),
+                more,
+                q_dir
+            ),
+            "info",
+        );
+    }
+}
+
 fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
     let mut cfg = AppConfig::load(&cfg_path, cli.user_home.as_deref());
+    if let Some(ref err) = cfg.load_error {
+        winapi::show_message_box("Antigravity 多账号沙盒管理器 - 配置异常", err, "error");
+        return ExitCode::from(1);
+    }
+
     let action = cli.action.as_deref().unwrap_or("");
 
     let result = match action {
-        "sync-all" => {
-            sandboxie::sync_all_sandboxes(&mut cfg, &cfg_path, None, &cli.color, cli.close_running)
-                .map(|res| {
-                    if !res.locked_boxes.is_empty() {
-                        winapi::show_message_box(
-                            "部分影子目录被占用",
-                            &format!(
-                                "Sandboxie.ini 已同步重载，但以下沙盒仍在运行导致旧影子目录无法清理：\n{}\n\n请先关闭这些沙盒窗口，再点一次「一键同步全部配置」。",
-                                res.locked_boxes.join(", ")
-                            ),
-                            "warning",
-                        );
-                    }
-                })
-        }
+        "sync-all" => sandboxie::sync_all_sandboxes(
+            &mut cfg,
+            &cfg_path,
+            None,
+            &cli.color,
+            cli.close_running,
+        )
+        .map(|res| notify_sync_side_notes(&res)),
         "create-box" => {
             let bn = cli.box_name.as_deref().unwrap_or("");
             sandboxie::sync_all_sandboxes(&mut cfg, &cfg_path, Some(bn), &cli.color, false)
-                .map(|_| ())
+                .map(|res| notify_sync_side_notes(&res))
         }
         "edit-box" => {
             let bn = cli.box_name.as_deref().unwrap_or("");
             let nn = cli.new_name.as_deref().unwrap_or("");
-            sandboxie::update_existing_sandbox(&mut cfg, &cfg_path, bn, nn, &cli.color).map(|_| ())
+            sandboxie::update_existing_sandbox(&mut cfg, &cfg_path, bn, nn, &cli.color)
+                .map(|res| notify_sync_side_notes(&res))
         }
         "delete-box" => {
             let bn = cli.box_name.as_deref().unwrap_or("");
-            sandboxie::remove_existing_sandbox(&cfg, bn, cli.delete_files)
+            sandboxie::remove_existing_sandbox(&mut cfg, &cfg_path, bn, cli.delete_files)
         }
         other => Err(format!("未知操作: {other}")),
     };
@@ -154,13 +195,13 @@ fn main() -> ExitCode {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([920.0, 660.0])
-            .with_min_inner_size([820.0, 560.0]),
+            .with_inner_size([980.0, 700.0])
+            .with_min_inner_size([860.0, 600.0]),
         ..Default::default()
     };
 
     if let Err(e) = eframe::run_native(
-        "Antigravity 多账号沙盒管理器",
+        "Antigravity 多账号沙盒管理器 v1.1.0",
         options,
         Box::new(move |cc| Ok(Box::new(ui::BoxManagerApp::new(cc, cfg_path)))),
     ) {

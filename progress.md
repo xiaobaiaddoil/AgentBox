@@ -1,0 +1,48 @@
+# Progress Log
+
+## 2026-12-06 - Task: 架构审计加固与优化落地 (v1.1.0，分支 `fix/audit-hardening`)
+
+### What was done
+- **Git 基线与工程规范（C5）**：初始化 Git 仓库并在 `main` 建立 v1.0.0 基线提交（`2db02da`），切出开发分支 `fix/audit-hardening`；补齐 `docs/ARCHITECTURE_AND_GUIDE.md`、`config.example.json`、`progress.md` 与项目共同记忆笔记；更新 `.gitignore` 排除个人 `config.json` 与编译产物 `.exe`；版本升级至 `1.1.0`。
+- **P0 隔离与数据安全修复（A1–A6）**：
+  - **A1**：新增 `.gemini\antigravity\daemon` 与 `.gemini\antigravity\presence`（以及 CLI 的 `installation_id`、`jetski_state.pbtxt`、`presence`）的 `WriteFilePath` 隔离，阻断沙盒读取宿主机 `hub_*.json` (`csrfToken`) 造成跨账号复用。
+  - **A2**：彻底移除影子目录直接删除逻辑，改为整路径 `rename` 移入 `<沙盒目录>\_agbm_quarantine\<时间戳>\`；仅对宿主机不存在的文件做只增不覆补回，宿主机已有冲突文件绝不覆盖并弹窗/提供「打开隔离区」入口。
+  - **A3**：新增 `managedBoxes` 托管白名单（首次升级自动迁入现有非系统沙盒），仅对白名单内沙盒执行同步、监控与清理，非托管沙盒逐字不碰；界面支持手动「纳入管理 / 移出托管名单」。
+  - **A4**：实现带时间戳的 `Sandboxie.ini.<YYYYMMDD-HHMMSS>.bak` 轮转备份（保留最新 10 份）、编辑与同步单次内存合并写入，以及临时文件 + Win32 `MoveFileExW` 原子替换。
+  - **A5**：`config.json` 解析失败时自动备份为 `config.json.corrupt-<时间戳>` 并启用写入保护，禁止静默覆盖，需用户修复或在界面主动重置。
+  - **A6**：彻底移除同步流程中的隐式注册表修改与硬编码路径，确保单元测试零宿主机副作用。
+- **P1 稳定性与适配（B1–B9）**：
+  - **B1**：为特权操作、进程关闭、启动与 3 秒周期轮询接入后台线程与 `mpsc` 通道，执行期间展示 Spinner 并禁用按钮，消除界面卡死。
+  - **B2**：管理员模式下在启动页展示警告提示，提醒日常普通权限运行以免沙盒进程继承管理员令牌。
+  - **B3**：移除硬编码路径，支持通过注册表自动探测 Chrome 路径并在 `config.json` 维护 `conflictDllDirs` 与 `chromeExe`。
+  - **B4**：解析 `Sandboxie.ini` 中的 `FileRootPath`（展开 `%SANDBOX%`/`%USER%`/`%SystemDrive%`）定位真实沙盒目录，`sandboxRootDir` 仅作兜底。
+  - **B5**：重命名时先确认进程完全退出、支持仅改大小写重命名，且 INI 写入失败时自动回滚目录名。
+  - **B6**：将宿主机 HKCU `http/https` 注册表写入从同步流程剥离，改为设置页带明确说明的手动确认按钮。
+  - **B7**：新增 `protectInstallDirs`（默认开启），为 Agent/IDE 安装目录添加 `ReadFilePath` 只读保护。
+  - **B8**：按用户确认共享 `.gemini\antigravity-cli` 历史/对话与 `.gemini\antigravity-ide`（同时隔离 CLI 实例标识与锁），并在界面与文档标注多开并发写入注意事项。
+  - **B9**：读取宿主机及各托管沙盒账号，自动标红提示与宿主机或与其他沙盒重复登录的账号。
+- **P2 已落地项（C1 实验功能 + C2）**：
+  - **C2**：在启动页新增「加载主题/汉化/统计（需开启本地 CDP 调试端口）」开关（默认开启，持久化到 `config.json`）。
+  - **C1（实验）**：自动读取 Chrome `Local State` Profile 列表，支持在编辑页为单个沙盒写入**沙盒内部虚拟注册表**绑定指定 Chrome Profile（不影响宿主机），并提供「测试沙盒打开链接」一键验证按钮。
+
+### Testing
+- `cargo test`：**5 passed; 0 failed**（覆盖规则校验、损坏配置防覆盖、非托管沙盒逐字不变、单次时间戳备份、无损隔离区不覆盖宿主机、重命名与仅大小写重命名、重复账号告警与 `FileRootPath` 解析；零宿主机注册表副作用）。
+- `cargo build --release`：**零错误、零警告**完成 Release 编译，产物位于 `target\release\AntigravityBoxManager.exe`（因宿主机正运行旧版 `AntigravityBoxManager.exe` 占用根目录文件，覆盖根目录 `.exe` 被系统锁住，需用户关闭旧窗口后覆盖或直接运行 `target\release\AntigravityBoxManager.exe`）。
+- **验证缺口说明**：当前开发会话运行在 `maquisnoeleen` 沙盒内（进程加载了 `SbieDll.dll`），无法直接修改宿主机 `Sandboxie.ini` 或进行真实宿主机端到端运行测试；宿主机验收步骤已整理在 `docs/ARCHITECTURE_AND_GUIDE.md` 第 4 节，需由用户在宿主机直接运行 `AntigravityBoxManager.exe` 完成最终验收。
+
+### Notes
+- 改动文件清单：
+  - `Cargo.toml`: 版本升至 `1.1.0`，新增 `Win32_Storage_FileSystem` 与 `Win32_System_SystemInformation` 特性
+  - `.gitignore`: 忽略个人 `config.json`、`config.json.corrupt-*` 与编译产物 `*.exe`
+  - `config.example.json`: 新增便携示例配置模板
+  - `src/winapi.rs`: 新增本地时间戳、Win32 原子替换文件、Chrome 注册表自动探测，并将 HKCU 注册表修复改为显式参数化接口
+  - `src/config.rs`: 新增 `managedBoxes`、`conflictDllDirs`、`chromeExe`、`enableCdpThemeDaemon`、`protectInstallDirs`、`boxChromeProfiles`、损坏配置保护与 Chrome `Local State` 解析
+  - `src/sandboxie.rs`: 重构同步/编辑/删除引擎，实现 A1–A6、B3–B9、C1 沙盒内 Profile 绑定与 C2 可选 CDP，并补齐 5 项无副作用单元测试
+  - `src/main.rs`: 适配新接口并在提权模式汇报隔离区冲突与配置损坏保护
+  - `src/ui.rs`: 全面升级为后台异步工作线程 + 3 秒自动轮询、托管白名单管理、账号重复标红、隔离区快捷入口、CDP 开关、只读保护与冲突目录设置、手动 HKCU 修复确认与 C1 实验面板
+  - `docs/ARCHITECTURE_AND_GUIDE.md`: 新增架构、隔离边界、多开注意与宿主机验收指南
+  - `.agents/memory/notes/2026-12-06-audit-hardening.md` & `.agents/memory/INDEX.md`: 沉淀长期安全与隔离约定
+  - `progress.md`: 新增进度日志
+- 回滚方式：
+  - 源码回滚：`git checkout main`（基线提交 `2db02da`）或 `git revert <commit>`
+  - `Sandboxie.ini` 回滚：从 `D:\Program Files\Sandboxie-Plus\Sandboxie.ini.<时间戳>.bak` 覆盖恢复后执行 `Start.exe /reload`

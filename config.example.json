@@ -1,0 +1,25 @@
+{
+  "userHome": "C:\\Users\\YourName",
+  "sandboxieDir": "C:\\Program Files\\Sandboxie-Plus",
+  "sandboxRootDir": "C:\\Sandbox",
+  "ideExe": "C:\\Program Files\\Antigravity IDE\\Antigravity IDE.exe",
+  "agentCandidates": [
+    "C:\\Users\\YourName\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe"
+  ],
+  "projectDirs": [
+    "D:\\Projects"
+  ],
+  "removedProjectDirs": [],
+  "managedBoxes": [
+    "AG_Pro_1",
+    "AG_Pro_2"
+  ],
+  "conflictDllDirs": [],
+  "chromeExe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "enableCdpThemeDaemon": true,
+  "protectInstallDirs": true,
+  "boxChromeProfiles": {
+    "AG_Pro_1": "Default",
+    "AG_Pro_2": "Profile 1"
+  }
+}
