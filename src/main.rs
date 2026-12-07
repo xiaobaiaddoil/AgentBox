@@ -204,6 +204,15 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
     }
 }
 
+fn load_app_icon() -> egui::IconData {
+    const ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
+    egui::IconData {
+        rgba: ICON_RGBA.to_vec(),
+        width: 64,
+        height: 64,
+    }
+}
+
 fn main() -> ExitCode {
     let cli = parse_cli_args();
     let cfg_path = cli
@@ -231,7 +240,8 @@ fn main() -> ExitCode {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1020.0, 720.0])
-            .with_min_inner_size([880.0, 620.0]),
+            .with_min_inner_size([880.0, 620.0])
+            .with_icon(load_app_icon()),
         ..Default::default()
     };
 
@@ -245,4 +255,17 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_icon_bytes_match_64x64_rgba() {
+        let icon = load_app_icon();
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+    }
 }
