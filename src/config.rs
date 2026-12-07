@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::agents::{self, BUILTIN_PRESETS};
 use crate::winapi;
 
 #[derive(Debug, Clone)]
@@ -19,7 +20,10 @@ impl ChromeProfileInfo {
         if self.user_email.is_empty() {
             format!("{} ({})", self.dir_name, self.display_name)
         } else {
-            format!("{} ({} · {})", self.dir_name, self.display_name, self.user_email)
+            format!(
+                "{} ({} · {})",
+                self.dir_name, self.display_name, self.user_email
+            )
         }
     }
 }
@@ -42,38 +46,68 @@ pub struct AppConfig {
     #[serde(default)]
     pub removed_project_dirs: Vec<String>,
 
-    /// A3: Explicit allowlist of managed sandboxes.
+    /// Explicit allowlist of managed sandboxes.
     /// `None` means legacy config before allowlist migration (will migrate existing non-system boxes once).
     #[serde(default)]
     pub managed_boxes: Option<Vec<String>>,
 
-    /// B3: Conflict DLL directories blocked inside managed sandboxes via ClosedFilePath=<dir>\*
+    /// Conflict DLL directories blocked inside managed sandboxes via ClosedFilePath=<dir>\*
     #[serde(default = "default_conflict_dll_dirs")]
     pub conflict_dll_dirs: Vec<String>,
 
-    /// B3: Detected/configured Chrome executable path
+    /// Detected/configured Chrome executable path
     #[serde(default = "default_chrome_exe")]
     pub chrome_exe: String,
 
-    /// C2: Optional toggle for launching Agent with `--remote-debugging-port=0` + theme/localization daemon
+    /// Optional toggle for launching Antigravity Agent with `--remote-debugging-port=0` + theme daemon
     #[serde(default = "default_true")]
     pub enable_cdp_theme_daemon: bool,
 
-    /// B7: Mark Agent/IDE install directories as ReadFilePath to prevent sandbox-private auto-update copies
+    /// Mark GUI Agent/IDE install directories as ReadFilePath to prevent sandbox-private auto-update copies
     #[serde(default = "default_true")]
     pub protect_install_dirs: bool,
 
-    /// C1 (experimental): Per-box Chrome profile directory name (e.g., "Default", "Profile 14")
+    /// Per-box Chrome profile directory name (e.g., "Default", "Profile 14")
     #[serde(default)]
     pub box_chrome_profiles: HashMap<String, String>,
 
-    /// A5: Set when existing config.json failed to parse; prevents silent overwrite on save.
+    /// v2: Enabled AI Agent preset IDs (defaults to `["antigravity"]` when upgrading from v1 config.json
+    /// so existing sandboxes stay 100% compatible without unexpected rule diffs).
+    #[serde(default = "default_legacy_enabled_agents")]
+    pub enabled_agents: Vec<String>,
+
+    /// v2: Optional custom executable path overrides keyed by target_id (`cursor`, `windsurf`, `claude_cli`, `codex_cli`, `gemini_cli`, etc.)
+    #[serde(default)]
+    pub custom_tool_paths: HashMap<String, String>,
+
+    /// Set when existing config.json failed to parse; prevents silent overwrite on save.
     #[serde(skip)]
     pub load_error: Option<String>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_legacy_enabled_agents() -> Vec<String> {
+    vec!["antigravity".to_string()]
+}
+
+fn default_fresh_enabled_agents(user_home: &str) -> Vec<String> {
+    let mut detected = Vec::new();
+    for preset in BUILTIN_PRESETS {
+        let any_installed = preset
+            .targets
+            .iter()
+            .any(|t| agents::auto_detect_target_path(t.id, user_home).is_some());
+        if any_installed {
+            detected.push(preset.id.to_string());
+        }
+    }
+    if detected.is_empty() {
+        detected.push("antigravity".to_string());
+    }
+    detected
 }
 
 fn default_user_home() -> String {
@@ -104,22 +138,10 @@ fn default_sandbox_root_dir() -> String {
 }
 
 fn default_ide_exe() -> String {
-    let mut candidates = vec![
-        r"D:\Program Files\Antigravity IDE\Antigravity IDE.exe".to_string(),
-        r"C:\Program Files\Antigravity IDE\Antigravity IDE.exe".to_string(),
-    ];
     let home = default_user_home();
-    if !home.is_empty() {
-        candidates.push(format!(
-            r"{home}\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe"
-        ));
-    }
-    for c in &candidates {
-        if Path::new(c).exists() {
-            return c.clone();
-        }
-    }
-    String::new()
+    agents::auto_detect_target_path("ag_ide", &home)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 fn default_agent_candidates() -> Vec<String> {
@@ -154,8 +176,10 @@ fn default_chrome_exe() -> String {
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let user_home = default_user_home();
+        let enabled_agents = default_fresh_enabled_agents(&user_home);
         Self {
-            user_home: default_user_home(),
+            user_home,
             sandboxie_dir: default_sandboxie_dir(),
             sandbox_root_dir: default_sandbox_root_dir(),
             ide_exe: default_ide_exe(),
@@ -168,6 +192,8 @@ impl Default for AppConfig {
             enable_cdp_theme_daemon: true,
             protect_install_dirs: true,
             box_chrome_profiles: HashMap::new(),
+            enabled_agents,
+            custom_tool_paths: HashMap::new(),
             load_error: None,
         }
     }
@@ -220,6 +246,9 @@ impl AppConfig {
         if cfg.chrome_exe.trim().is_empty() {
             cfg.chrome_exe = default_chrome_exe();
         }
+        if cfg.enabled_agents.is_empty() {
+            cfg.enabled_agents.push("antigravity".to_string());
+        }
         cfg
     }
 
@@ -245,6 +274,23 @@ impl AppConfig {
             return Err(format!("保存 config.json 失败: {e}"));
         }
         Ok(())
+    }
+
+    pub fn is_agent_enabled(&self, preset_id: &str) -> bool {
+        self.enabled_agents
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(preset_id))
+    }
+
+    pub fn set_agent_enabled(&mut self, preset_id: &str, enabled: bool) {
+        if enabled {
+            if !self.is_agent_enabled(preset_id) {
+                self.enabled_agents.push(preset_id.to_string());
+            }
+        } else {
+            self.enabled_agents
+                .retain(|id| !id.eq_ignore_ascii_case(preset_id));
+        }
     }
 
     pub fn is_box_managed(&self, box_name: &str) -> bool {
@@ -363,10 +409,50 @@ impl AppConfig {
         }
         fallback
     }
+
+    /// Resolves the executable/wrapper path for any `LaunchTargetSpec` (`ag_agent`, `ag_ide`, `cursor`, `windsurf`, `claude_cli`, `codex_cli`, `gemini_cli`).
+    pub fn resolve_target_exe(&self, target_id: &str) -> Option<PathBuf> {
+        if let Some(custom) = self.custom_tool_paths.get(target_id) {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        match target_id {
+            "ag_agent" => {
+                let p = self.resolve_agent_exe();
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            "ag_ide" => {
+                let trimmed = self.ide_exe.trim();
+                if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                    return Some(PathBuf::from(trimmed));
+                }
+            }
+            _ => {}
+        }
+        agents::auto_detect_target_path(target_id, &self.user_home)
+    }
+
+    pub fn default_cli_workdir(&self) -> PathBuf {
+        for d in &self.project_dirs {
+            let trimmed = d.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if !self.user_home.trim().is_empty() && Path::new(&self.user_home).is_dir() {
+            return PathBuf::from(&self.user_home);
+        }
+        PathBuf::from(".")
+    }
 }
 
 pub fn list_chrome_profiles(user_home: &str) -> Vec<ChromeProfileInfo> {
-    let local_state = Path::new(user_home).join(r"AppData\Local\Google\Chrome\User Data\Local State");
+    let local_state =
+        Path::new(user_home).join(r"AppData\Local\Google\Chrome\User Data\Local State");
     let Ok(raw) = fs::read_to_string(&local_state) else {
         return Vec::new();
     };

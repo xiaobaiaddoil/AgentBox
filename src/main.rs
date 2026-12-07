@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agents;
 mod config;
 mod sandboxie;
 mod ui;
@@ -91,9 +92,9 @@ fn parse_cli_args() -> CliArgs {
 fn notify_sync_side_notes(res: &sandboxie::SyncResult) {
     if !res.locked_boxes.is_empty() {
         winapi::show_message_box(
-            "部分影子目录被占用",
+            "AgentBox - 部分影子目录被占用",
             &format!(
-                "Sandboxie.ini 已同步重载，但以下沙盒仍在运行导致旧影子目录无法移入隔离区：\n{}\n\n请先关闭这些沙盒窗口，再点一次「一键同步全部配置」。",
+                "Sandboxie.ini 已同步重载，但以下沙盒仍在运行导致旧影子目录无法移入隔离区：\n{}\n\n请先关闭这些沙盒窗口，再点一次「一键同步托管配置」。",
                 res.locked_boxes.join(", ")
             ),
             "warning",
@@ -116,7 +117,7 @@ fn notify_sync_side_notes(res: &sandboxie::SyncResult) {
             .display()
             .to_string();
         winapi::show_message_box(
-            "影子文件已安全移入隔离区（未覆盖宿主机）",
+            "AgentBox - 影子文件已安全移入隔离区（未覆盖宿主机）",
             &format!(
                 "已无损补回 {} 个宿主机缺失文件；以下 {} 个文件因宿主机已存在而未覆盖，已保留在各自沙盒的 _agbm_quarantine 隔离区：\n{}{}\n\n示例位置：{}\n可按需手动检查或清理。",
                 res.rescued_files,
@@ -163,7 +164,7 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
 
     let mut cfg = AppConfig::load(&cfg_path, cli.user_home.as_deref());
     if let Some(ref err) = cfg.load_error {
-        winapi::show_message_box("Antigravity 多账号沙盒管理器 - 配置异常", err, "error");
+        winapi::show_message_box("AgentBox - 配置异常", err, "error");
         return ExitCode::from(1);
     }
 
@@ -197,7 +198,7 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            winapi::show_message_box("Antigravity 多账号沙盒管理器 - 操作失败", &e, "error");
+            winapi::show_message_box("AgentBox - 操作失败", &e, "error");
             ExitCode::from(1)
         }
     }
@@ -210,20 +211,17 @@ fn main() -> ExitCode {
         .clone()
         .unwrap_or_else(resolve_default_config_path);
 
-    // Headless elevated worker mode (invoked by self via Win32 ShellExecuteExW "runas")
     if cli.action.is_some() {
         return run_elevated_worker(cli, cfg_path);
     }
 
-    // Single-instance guard for GUI mode
-    let _guard = match winapi::SingleInstanceGuard::try_acquire(
-        "Local\\AntigravityBoxManager_Rust_SingleInstance",
-    ) {
+    let _guard = match winapi::SingleInstanceGuard::try_acquire("Local\\AgentBox_SingleInstance_v2")
+    {
         Some(g) => g,
         None => {
             winapi::show_message_box(
-                "提示",
-                "Antigravity 多账号沙盒管理器已经在运行中，请检查任务栏。",
+                "AgentBox",
+                "AgentBox 已经在运行中，请检查任务栏。",
                 "info",
             );
             return ExitCode::SUCCESS;
@@ -232,21 +230,17 @@ fn main() -> ExitCode {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 700.0])
-            .with_min_inner_size([860.0, 600.0]),
+            .with_inner_size([1020.0, 720.0])
+            .with_min_inner_size([880.0, 620.0]),
         ..Default::default()
     };
 
     if let Err(e) = eframe::run_native(
-        "Antigravity 多账号沙盒管理器 v1.1.0",
+        "AgentBox — 多账号 AI Agent 沙箱管理器 v2.0.0",
         options,
         Box::new(move |cc| Ok(Box::new(ui::BoxManagerApp::new(cc, cfg_path)))),
     ) {
-        winapi::show_message_box(
-            "Antigravity 多账号沙盒管理器",
-            &format!("启动 GUI 失败: {e}"),
-            "error",
-        );
+        winapi::show_message_box("AgentBox", &format!("启动 GUI 失败: {e}"), "error");
         return ExitCode::from(1);
     }
 

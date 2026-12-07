@@ -171,3 +171,31 @@
 - 改动文件清单：
   - `progress.md`: 记录验收通过与合入 `main`
 - 回滚方式：在 `main` 上执行 `git revert -m 1 <merge-commit>`
+
+## 2026-12-07 - Task: 项目重命名与泛化升级为 AgentBox v2.0.0（分支 `feature/agentbox-v2`）
+
+### What was done
+- **项目重命名**：包名升级为 `agent-box` v2.0.0，成品可执行文件更名为 `AgentBox.exe`，窗口标题与单实例互斥锁统一更名为 `AgentBox`。
+- **声明式多 Agent 预设架构 (`src/agents.rs`)**：新增内置 6 套主流 AI Agent 预设——**Google Antigravity (Agent + IDE + CLI)、Cursor IDE、Windsurf IDE、Claude Code (CLI)、OpenAI Codex (CLI)、Gemini CLI**，统一声明共享路径、隔离路径、驻留回收进程、可执行文件自动探测（支持 PATH 查找）与只读账号识别探针。
+- **v1 → v2 无损向后兼容 (`src/config.rs`)**：保留全部原有 `config.json` 字段，升级加载旧版配置时默认 `enabledAgents: ["antigravity"]`，确保现有 4 个已登录沙盒与 Chrome Profile 绑定零中断；新增 `customToolPaths` 支持各工具自定义路径。
+- **动态多目标引擎与界面 (`src/sandboxie.rs`, `src/ui.rs`)**：
+  - 规则同步按已启用预设自动汇总去重 `OpenFilePath` / `WriteFilePath` / `ReadFilePath` / `LingerProcess`（`ReadFilePath` 明确跳过 `nodejs`/`npm`/`bin` 等共享 CLI 目录）；
+  - 首页启动栏按已启用预设动态渲染：GUI 工具支持「启动 / 后台一键唤起 / 已运行灰显禁用」三态，CLI 工具自动在带彩色边框的隔离 PowerShell 终端中拉起并定位到项目根目录；
+  - 跨预设按账号维度的宿主机/跨盒撞号标红告警；新增独立 **「适配 Agent 预设」** 标签页支持勾选与路径定制。
+- **文档与致谢**：新建根目录 `README.md` 详细说明零反代架构、6 套 Agent 隔离边界并正式致谢开源项目 **Sandboxie-Plus**；同步更新 `config.example.json` 与 `docs/ARCHITECTURE_AND_GUIDE.md`。
+
+### Testing
+- `cargo test`：**8 passed; 0 failed**（新增 `test_v1_config_migration_preserves_antigravity_rules`、`test_multi_agent_presets_and_unmanaged_box_untouched`、`test_duplicate_account_detection_across_presets`、`test_parse_listpids_and_multi_target_status_text`）。
+- `cargo build --release`：**零错误、零警告**生成并部署 `AgentBox.exe`。
+- **验证缺口**：宿主机真实启动与各第三方 CLI/GUI 沙盒端到端运行需用户在宿主机直接双击 `AgentBox.exe` 按 `docs/ARCHITECTURE_AND_GUIDE.md` 第 3 节验收。
+
+### Notes
+- 改动文件清单：
+  - `Cargo.toml` & `Cargo.lock`: 重命名为 `agent-box` v2.0.0，二进制目标 `AgentBox`
+  - `src/agents.rs`: 新增 6 套主流 AI Agent 声明式预设与路径/账号探针
+  - `src/config.rs`: 新增 `enabledAgents` / `customToolPaths` 与 v1 无损兼容升级
+  - `src/sandboxie.rs`: 改造为预设驱动的多目标同步、查重、GUI/CLI 启动与后台唤起引擎
+  - `src/main.rs` & `src/ui.rs`: 升级为 `AgentBox v2.0.0` 四标签页动态界面
+  - `README.md`, `config.example.json`, `docs/ARCHITECTURE_AND_GUIDE.md`, `progress.md`: 新增 README（含 Sandboxie-Plus 致谢）并同步全部文档与日志
+  - `.agents/memory/notes/2026-12-07-agentbox-v2.md` & `INDEX.md`: 沉淀 v2.0.0 泛化架构决策记忆
+- 回滚方式：`git checkout main`（v1.1.0 合并点 `b139c38`）

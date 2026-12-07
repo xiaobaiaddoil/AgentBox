@@ -1,4 +1,5 @@
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -6,13 +7,15 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::agents::{BUILTIN_PRESETS, TargetKind};
 use crate::config::{AppConfig, ChromeProfileInfo};
-use crate::sandboxie::{self, LaunchMode, SandboxInfo, SandboxSnapshot};
+use crate::sandboxie::{self, SandboxInfo, SandboxSnapshot};
 use crate::winapi;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Launch,
+    Agents,
     ManageBoxes,
     Paths,
 }
@@ -60,7 +63,7 @@ pub struct BoxManagerApp {
     is_admin: bool,
 
     active_tab: ActiveTab,
-    host_account: Option<String>,
+    host_accounts: HashMap<String, String>,
     sandboxes: Vec<SandboxInfo>,
     unmanaged_boxes: Vec<String>,
     chrome_profiles: Vec<ChromeProfileInfo>,
@@ -84,12 +87,10 @@ pub struct BoxManagerApp {
     // Paths tab state
     path_sbie_dir: String,
     path_root_dir: String,
-    path_ide_exe: String,
-    path_agent_exe: String,
     path_chrome_exe: String,
     path_protect_install_dirs: bool,
 
-    // Async worker & polling state (B1)
+    // Async worker & polling state
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
     is_busy: bool,
@@ -107,7 +108,6 @@ impl BoxManagerApp {
         setup_dark_style(&cc.egui_ctx);
 
         let mut cfg = AppConfig::load(&cfg_path, None);
-        // A3: One-time legacy migration of managedBoxes if Sandboxie.ini is readable
         if cfg.managed_boxes.is_none() && cfg.load_error.is_none() {
             if let Ok(lines) = sandboxie::read_ini_lines_auto(&cfg.ini_path()) {
                 sandboxie::ensure_managed_boxes_migrated(&mut cfg, &cfg_path, &lines);
@@ -130,8 +130,6 @@ impl BoxManagerApp {
         let mut app = Self {
             path_sbie_dir: cfg.sandboxie_dir.clone(),
             path_root_dir: cfg.sandbox_root_dir.clone(),
-            path_ide_exe: cfg.ide_exe.clone(),
-            path_agent_exe: cfg.resolve_agent_exe().to_string_lossy().into_owned(),
             path_chrome_exe: cfg.chrome_exe.clone(),
             path_protect_install_dirs: cfg.protect_install_dirs,
             cfg,
@@ -139,7 +137,7 @@ impl BoxManagerApp {
             in_sandbox,
             is_admin,
             active_tab: ActiveTab::Launch,
-            host_account: None,
+            host_accounts: HashMap::new(),
             sandboxes: Vec::new(),
             unmanaged_boxes: Vec::new(),
             chrome_profiles: Vec::new(),
@@ -159,7 +157,7 @@ impl BoxManagerApp {
             busy_label: String::new(),
             refresh_in_flight: false,
             last_poll_at: Instant::now() - Duration::from_secs(10),
-            status_text: "正在加载沙盒状态...".to_string(),
+            status_text: "正在加载沙盒与 Agent 预设状态...".to_string(),
             modal: initial_modal,
         };
         app.spawn_refresh(&cc.egui_ctx, true);
@@ -204,7 +202,7 @@ impl BoxManagerApp {
         sync_path_fields: bool,
     ) {
         self.cfg = cfg;
-        self.host_account = snapshot.host_account;
+        self.host_accounts = snapshot.host_accounts;
         self.sandboxes = snapshot.managed;
         self.unmanaged_boxes = snapshot.unmanaged_names;
         self.chrome_profiles = chrome_profiles;
@@ -238,8 +236,6 @@ impl BoxManagerApp {
         if sync_path_fields {
             self.path_sbie_dir = self.cfg.sandboxie_dir.clone();
             self.path_root_dir = self.cfg.sandbox_root_dir.clone();
-            self.path_ide_exe = self.cfg.ide_exe.clone();
-            self.path_agent_exe = self.cfg.resolve_agent_exe().to_string_lossy().into_owned();
             self.path_chrome_exe = self.cfg.chrome_exe.clone();
             self.path_protect_install_dirs = self.cfg.protect_install_dirs;
         }
@@ -265,9 +261,9 @@ impl BoxManagerApp {
                 } => {
                     self.refresh_in_flight = false;
                     self.apply_snapshot(cfg, snapshot, chrome_profiles, sync_path_fields);
-                    if self.status_text == "正在加载沙盒状态..." {
+                    if self.status_text == "正在加载沙盒与 Agent 预设状态..." {
                         self.status_text =
-                            "就绪：选择一个托管沙盒后点击启动，或切换到「编辑 / 新建沙盒」管理配置。"
+                            "就绪：选择托管沙盒并启动对应 Agent，或在「适配 Agent 预设」勾选更多工具。"
                                 .to_string();
                     }
                 }
@@ -306,7 +302,7 @@ impl BoxManagerApp {
         if self.in_sandbox {
             self.modal = ModalState::Alert {
                 title: "无法在沙盒内修改配置".to_string(),
-                message: "当前管理器正运行在沙盒内部，无法修改宿主机 Sandboxie.ini。\n请关闭本窗口，直接从宿主机双击 AntigravityBoxManager.exe。".to_string(),
+                message: "当前 AgentBox 正运行在沙盒内部，无法修改宿主机 Sandboxie.ini。\n请关闭本窗口，直接从宿主机双击 AgentBox.exe。".to_string(),
             };
             return;
         }
@@ -343,7 +339,7 @@ impl BoxManagerApp {
 
         self.is_busy = true;
         self.busy_label = match action {
-            "sync-all" => "正在同步托管沙盒配置并重载 Sandboxie...".to_string(),
+            "sync-all" => "正在同步托管沙盒规则并重载 Sandboxie-Plus...".to_string(),
             "create-box" => "正在创建新沙盒并同步规则...".to_string(),
             "edit-box" => "正在更新沙盒配置...".to_string(),
             "delete-box" => "正在删除沙盒...".to_string(),
@@ -420,7 +416,6 @@ impl BoxManagerApp {
                     },
                 }
             } else {
-                // Not admin: elevate self cleanly via Win32 ShellExecuteExW("runas") in worker thread (B1)
                 let mut args = vec![
                     "--action".to_string(),
                     action_owned,
@@ -491,7 +486,7 @@ impl BoxManagerApp {
         }
     }
 
-    fn trigger_launch(&mut self, ctx: &egui::Context, mode: LaunchMode) {
+    fn trigger_launch_target(&mut self, ctx: &egui::Context, target_id: String) {
         if self.is_busy {
             return;
         }
@@ -511,23 +506,11 @@ impl BoxManagerApp {
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
-            let ev = match sandboxie::launch_in_box(&cfg, &box_name, mode) {
-                Ok(()) => {
-                    let mode_str = match mode {
-                        LaunchMode::Agent => "Agent (桌面端)",
-                        LaunchMode::Ide => "Antigravity IDE",
-                        LaunchMode::Both => "Agent + IDE",
-                    };
-                    let cdp_note = if cfg.enable_cdp_theme_daemon
-                        && matches!(mode, LaunchMode::Agent | LaunchMode::Both)
-                    {
-                        " [已启用主题/汉化 CDP]"
-                    } else {
-                        ""
-                    };
+            let ev = match sandboxie::launch_target_in_box(&cfg, &box_name, &target_id) {
+                Ok(msg) => {
                     thread::sleep(Duration::from_millis(350));
                     WorkerEvent::ActionFinished {
-                        status: format!("已在沙盒 [{box_name}] 中启动 {mode_str}{cdp_note}。"),
+                        status: msg,
                         alert: None,
                         trigger_refresh: true,
                     }
@@ -543,7 +526,7 @@ impl BoxManagerApp {
         });
     }
 
-    fn trigger_wake(&mut self, ctx: &egui::Context, mode: LaunchMode) {
+    fn trigger_wake_target(&mut self, ctx: &egui::Context, target_id: String) {
         if self.is_busy {
             return;
         }
@@ -559,7 +542,7 @@ impl BoxManagerApp {
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
-            let ev = match sandboxie::wake_background_in_box(&cfg, &box_name, mode) {
+            let ev = match sandboxie::wake_target_in_box(&cfg, &box_name, &target_id) {
                 Ok(msg) => {
                     thread::sleep(Duration::from_millis(250));
                     WorkerEvent::ActionFinished {
@@ -724,7 +707,6 @@ impl eframe::App for BoxManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events(ctx);
 
-        // B1: Periodic background polling every 1.5s while idle and no modal open
         if !self.is_busy
             && !self.refresh_in_flight
             && matches!(self.modal, ModalState::None)
@@ -768,9 +750,9 @@ impl eframe::App for BoxManagerApp {
                         let badge = if self.in_sandbox {
                             "环境: 沙盒内(受限)"
                         } else if self.is_admin {
-                            "权限: 管理员 (建议普通权限启动沙盒)"
+                            "权限: 管理员 (建议普通权限启动)"
                         } else {
-                            "权限: 普通模式 (改配置自动提权 · Rust 原生 v1.1.0)"
+                            "AgentBox v2.0.0 · Powered by Sandboxie-Plus"
                         };
                         ui.label(
                             egui::RichText::new(badge)
@@ -795,7 +777,7 @@ impl eframe::App for BoxManagerApp {
                         egui::Color32::from_rgb(127, 29, 29),
                         egui::Color32::from_rgb(239, 68, 68),
                         egui::Color32::from_rgb(254, 202, 202),
-                        "警告：当前管理器运行在沙盒内部！无法修改宿主机 Sandboxie.ini，请从宿主机文件管理器直接双击 AntigravityBoxManager.exe。",
+                        "警告：当前 AgentBox 运行在沙盒内部！无法修改宿主机 Sandboxie.ini，请从宿主机直接双击 AgentBox.exe。",
                     );
                     ui.add_space(6.0);
                 }
@@ -836,18 +818,20 @@ impl eframe::App for BoxManagerApp {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(
-                                    egui::RichText::new("Antigravity 多账号沙盒管理器")
+                                    egui::RichText::new("AgentBox · 多账号 AI Agent 沙箱管理器")
                                         .size(19.0)
                                         .strong()
                                         .color(egui::Color32::WHITE),
                                 );
-                                let host_info = match &self.host_account {
-                                    Some(acc) => format!("宿主机账号: {acc} · "),
-                                    None => String::new(),
-                                };
+                                let enabled_names: Vec<&str> = BUILTIN_PRESETS
+                                    .iter()
+                                    .filter(|p| self.cfg.is_agent_enabled(p.id))
+                                    .map(|p| p.short_name)
+                                    .collect();
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "{host_info}托管白名单隔离 · 无损隔离区 · daemon/presence 隔离 · 项目/对话/CLI/插件共享"
+                                        "基于 Sandboxie-Plus 零反代内核隔离 · 已启用预设: {} · 托管白名单 + 无损隔离区",
+                                        enabled_names.join(" / ")
                                     ))
                                     .size(12.0)
                                     .color(egui::Color32::from_rgb(156, 163, 175)),
@@ -883,14 +867,15 @@ impl eframe::App for BoxManagerApp {
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    tab_btn(ui, &mut self.active_tab, ActiveTab::Launch, "账号沙盒启动");
+                    tab_btn(ui, &mut self.active_tab, ActiveTab::Launch, "账号沙箱启动");
+                    tab_btn(ui, &mut self.active_tab, ActiveTab::Agents, "适配 Agent 预设");
                     tab_btn(
                         ui,
                         &mut self.active_tab,
                         ActiveTab::ManageBoxes,
                         "编辑 / 新建与托管名单",
                     );
-                    tab_btn(ui, &mut self.active_tab, ActiveTab::Paths, "程序路径与安全设置");
+                    tab_btn(ui, &mut self.active_tab, ActiveTab::Paths, "系统路径与安全设置");
                 });
             });
 
@@ -903,6 +888,7 @@ impl eframe::App for BoxManagerApp {
             )
             .show(ctx, |ui| match self.active_tab {
                 ActiveTab::Launch => self.ui_tab_launch(ctx, ui),
+                ActiveTab::Agents => self.ui_tab_agents(ctx, ui),
                 ActiveTab::ManageBoxes => self.ui_tab_manage(ctx, ui),
                 ActiveTab::Paths => self.ui_tab_paths(ctx, ui),
             });
@@ -919,7 +905,7 @@ impl BoxManagerApp {
                 egui::Color32::from_rgb(113, 63, 18),
                 egui::Color32::from_rgb(245, 158, 11),
                 egui::Color32::from_rgb(254, 243, 199),
-                "提示 (B2)：当前管理器以管理员权限运行，直接启动的沙盒进程会继承管理员令牌。建议日常以普通权限打开管理器（修改配置时会自动按需 UAC 提权）。",
+                "提示：当前 AgentBox 以管理员权限运行，直接启动的沙盒进程会继承管理员令牌。建议日常以普通权限打开（修改配置时自动按需 UAC 提权）。",
             );
             ui.add_space(6.0);
         }
@@ -934,7 +920,7 @@ impl BoxManagerApp {
                 ui.horizontal(|ui| {
                     ui.add_space(26.0);
                     ui.add_sized(
-                        [145.0, 18.0],
+                        [140.0, 18.0],
                         egui::Label::new(
                             egui::RichText::new("托管沙盒")
                                 .size(12.0)
@@ -942,15 +928,15 @@ impl BoxManagerApp {
                         ),
                     );
                     ui.add_sized(
-                        [220.0, 18.0],
+                        [245.0, 18.0],
                         egui::Label::new(
-                            egui::RichText::new("已登录 Google 账号 / 隔离状态")
+                            egui::RichText::new("已登录账号 / 隔离状态")
                                 .size(12.0)
                                 .color(egui::Color32::from_rgb(156, 163, 175)),
                         ),
                     );
                     ui.add_sized(
-                        [160.0, 18.0],
+                        [180.0, 18.0],
                         egui::Label::new(
                             egui::RichText::new("运行状态")
                                 .size(12.0)
@@ -965,7 +951,7 @@ impl BoxManagerApp {
                 });
                 ui.separator();
 
-                let avail_h = (ui.available_height() - 106.0).max(140.0);
+                let avail_h = (ui.available_height() - 135.0).max(140.0);
                 egui::ScrollArea::vertical().max_height(avail_h).show(ui, |ui| {
                     if self.sandboxes.is_empty() {
                         ui.add_space(24.0);
@@ -1007,7 +993,7 @@ impl BoxManagerApp {
                                     ui.add_space(8.0);
 
                                     ui.add_sized(
-                                        [145.0, 20.0],
+                                        [140.0, 20.0],
                                         egui::Label::new(
                                             egui::RichText::new(&box_info.name)
                                                 .size(14.0)
@@ -1017,11 +1003,11 @@ impl BoxManagerApp {
                                     );
 
                                     ui.allocate_ui_with_layout(
-                                        egui::vec2(220.0, 20.0),
+                                        egui::vec2(245.0, 20.0),
                                         egui::Layout::top_down(egui::Align::LEFT),
                                         |ui| {
                                             ui.label(
-                                                egui::RichText::new(&box_info.account)
+                                                egui::RichText::new(&box_info.account_summary)
                                                     .size(12.5)
                                                     .color(if box_info.account_warning.is_some() {
                                                         egui::Color32::from_rgb(252, 165, 165)
@@ -1053,7 +1039,7 @@ impl BoxManagerApp {
                                         egui::Color32::from_rgb(107, 114, 128)
                                     };
                                     ui.add_sized(
-                                        [160.0, 20.0],
+                                        [180.0, 20.0],
                                         egui::Label::new(
                                             egui::RichText::new(box_info.run_status_text())
                                                 .size(12.5)
@@ -1106,20 +1092,23 @@ impl BoxManagerApp {
                 });
 
                 ui.add_space(8.0);
-                // C2: Optional CDP toggle right above launch buttons
-                ui.horizontal(|ui| {
-                    let prev = self.cfg.enable_cdp_theme_daemon;
-                    ui.checkbox(
-                        &mut self.cfg.enable_cdp_theme_daemon,
-                        "启动 Agent 时加载主题/汉化/统计（需开启本地 CDP 调试端口）",
-                    )
-                    .on_hover_text(
-                        "开启时会传入 --remote-debugging-port=0 并同沙盒拉起主题/汉化/统计守护进程。\n注意：CDP 端口在本机无鉴权，如需更严格隔离可取消勾选。",
-                    );
-                    if self.cfg.enable_cdp_theme_daemon != prev && self.cfg.load_error.is_none() {
-                        let _ = self.cfg.save(&self.cfg_path);
-                    }
-                });
+                if self.cfg.is_agent_enabled("antigravity") {
+                    ui.horizontal(|ui| {
+                        let prev = self.cfg.enable_cdp_theme_daemon;
+                        ui.checkbox(
+                            &mut self.cfg.enable_cdp_theme_daemon,
+                            "启动 Antigravity Agent 时加载主题/汉化/统计（需开启本地 CDP 调试端口）",
+                        )
+                        .on_hover_text(
+                            "开启时会传入 --remote-debugging-port=0 并同沙盒拉起主题/汉化/统计守护进程。\n注意：CDP 端口在本机无鉴权，如需更严格隔离可取消勾选。",
+                        );
+                        if self.cfg.enable_cdp_theme_daemon != prev && self.cfg.load_error.is_none()
+                        {
+                            let _ = self.cfg.save(&self.cfg_path);
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
 
                 let sel_info = self
                     .selected_box
@@ -1127,87 +1116,75 @@ impl BoxManagerApp {
                     .and_then(|n| self.sandboxes.iter().find(|s| s.name == n))
                     .cloned();
                 let has_sel = sel_info.is_some();
-                let agent_running = sel_info.as_ref().map(|s| s.agent_running).unwrap_or(false);
-                let agent_visible = sel_info.as_ref().map(|s| s.agent_visible).unwrap_or(false);
-                let ide_running = sel_info.as_ref().map(|s| s.ide_running).unwrap_or(false);
-                let ide_visible = sel_info.as_ref().map(|s| s.ide_visible).unwrap_or(false);
                 let any_running = sel_info
                     .as_ref()
                     .map(|s| s.running_pids > 0)
                     .unwrap_or(false);
 
-                let agent_bg_hidden = agent_running && !agent_visible;
-                let ide_bg_hidden = ide_running && !ide_visible;
-
-                let agent_btn_enabled = !self.is_busy && has_sel && (!agent_running || agent_bg_hidden);
-                let ide_btn_enabled = !self.is_busy && has_sel && (!ide_running || ide_bg_hidden);
-                let can_launch_both = !self.is_busy && has_sel && !agent_running && !ide_running;
-                let can_stop = !self.is_busy && has_sel && any_running;
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let (agent_label, agent_fill) = if !agent_running {
-                        ("启动 Agent (桌面端)", egui::Color32::from_rgb(37, 99, 235))
-                    } else if agent_bg_hidden {
-                        ("唤起 Agent (后台)", egui::Color32::from_rgb(13, 148, 136))
-                    } else {
-                        ("启动 Agent (已运行)", egui::Color32::from_rgb(37, 99, 235))
-                    };
-                    let agent_resp = styled_btn_enabled(ui, agent_label, agent_fill, agent_btn_enabled)
-                        .on_disabled_hover_text(if agent_running && agent_visible {
-                            "当前选中的沙盒已有可见的 Antigravity Agent 窗口在运行，不可重复启动"
-                        } else {
-                            "请先选择一个沙盒"
-                        });
-                    if agent_resp.clicked() {
-                        if agent_bg_hidden {
-                            self.trigger_wake(ctx, LaunchMode::Agent);
-                        } else {
-                            self.trigger_launch(ctx, LaunchMode::Agent);
+                // Dynamic launch buttons for all enabled Agent presets
+                ui.horizontal_wrapped(|ui| {
+                    for preset in BUILTIN_PRESETS {
+                        if !self.cfg.is_agent_enabled(preset.id) {
+                            continue;
+                        }
+                        for target in preset.targets {
+                            let st = sel_info
+                                .as_ref()
+                                .map(|s| s.target_state(target.id))
+                                .unwrap_or_default();
+                            match target.kind {
+                                TargetKind::ElectronGui { .. } => {
+                                    let bg_hidden = st.running && !st.visible;
+                                    let enabled =
+                                        !self.is_busy && has_sel && (!st.running || bg_hidden);
+                                    let (label, fill) = if !st.running {
+                                        (
+                                            format!("启动 {}", target.label),
+                                            egui::Color32::from_rgb(37, 99, 235),
+                                        )
+                                    } else if bg_hidden {
+                                        (
+                                            format!("唤起 {} (后台)", target.short_tag),
+                                            egui::Color32::from_rgb(13, 148, 136),
+                                        )
+                                    } else {
+                                        (
+                                            format!("{} (已运行)", target.short_tag),
+                                            egui::Color32::from_rgb(37, 99, 235),
+                                        )
+                                    };
+                                    let resp = styled_btn_enabled(ui, &label, fill, enabled)
+                                        .on_disabled_hover_text(if st.running && st.visible {
+                                            "当前选中沙盒已有该程序可见窗口在运行，不可重复启动"
+                                        } else {
+                                            "请先选择一个沙盒"
+                                        });
+                                    if resp.clicked() {
+                                        if bg_hidden {
+                                            self.trigger_wake_target(ctx, target.id.to_string());
+                                        } else {
+                                            self.trigger_launch_target(ctx, target.id.to_string());
+                                        }
+                                    }
+                                }
+                                TargetKind::TerminalCli => {
+                                    let enabled = !self.is_busy && has_sel;
+                                    let resp = styled_btn_enabled(
+                                        ui,
+                                        target.label,
+                                        egui::Color32::from_rgb(79, 70, 229),
+                                        enabled,
+                                    )
+                                    .on_hover_text("在当前选中沙盒内打开带彩色边框的隔离 PowerShell 终端并运行该 CLI 工具");
+                                    if resp.clicked() {
+                                        self.trigger_launch_target(ctx, target.id.to_string());
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    let (ide_label, ide_fill) = if !ide_running {
-                        ("启动 Antigravity IDE", egui::Color32::from_rgb(37, 99, 235))
-                    } else if ide_bg_hidden {
-                        ("唤起 IDE (后台)", egui::Color32::from_rgb(13, 148, 136))
-                    } else {
-                        ("启动 IDE (已运行)", egui::Color32::from_rgb(37, 99, 235))
-                    };
-                    let ide_resp = styled_btn_enabled(ui, ide_label, ide_fill, ide_btn_enabled)
-                        .on_disabled_hover_text(if ide_running && ide_visible {
-                            "当前选中的沙盒已有可见的 Antigravity IDE 窗口在运行，不可重复启动"
-                        } else {
-                            "请先选择一个沙盒"
-                        });
-                    if ide_resp.clicked() {
-                        if ide_bg_hidden {
-                            self.trigger_wake(ctx, LaunchMode::Ide);
-                        } else {
-                            self.trigger_launch(ctx, LaunchMode::Ide);
-                        }
-                    }
-
-                    let both_label = if agent_running && ide_running {
-                        "Agent + IDE 均已运行"
-                    } else {
-                        "同时启动 Agent + IDE"
-                    };
-                    let both_resp = styled_btn_enabled(
-                        ui,
-                        both_label,
-                        egui::Color32::from_rgb(38, 43, 54),
-                        can_launch_both,
-                    )
-                    .on_disabled_hover_text(if agent_running || ide_running {
-                        "当前沙盒已有程序在运行，请单独启动或唤起对应程序"
-                    } else {
-                        "请先选择一个沙盒"
-                    });
-                    if both_resp.clicked() {
-                        self.trigger_launch(ctx, LaunchMode::Both);
-                    }
-
+                    let can_stop = !self.is_busy && has_sel && any_running;
                     let stop_resp = styled_btn_enabled(
                         ui,
                         "关闭该沙盒进程",
@@ -1221,49 +1198,176 @@ impl BoxManagerApp {
                         }
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_enabled_ui(!self.is_busy, |ui| {
-                            if styled_btn(
-                                ui,
-                                "Sandboxie 面板",
-                                egui::Color32::from_rgb(38, 43, 54),
-                            )
+                    ui.add_enabled_ui(!self.is_busy, |ui| {
+                        if styled_btn(ui, "修改选中沙盒", egui::Color32::from_rgb(38, 43, 54))
                             .clicked()
-                            {
-                                let sm = self.cfg.sandman_exe();
-                                if sm.exists() {
-                                    let _ = Command::new(&sm).spawn();
-                                }
+                        {
+                            if let Some(sel) = self.selected_box.clone() {
+                                self.load_box_into_editor(&sel);
                             }
-                            if styled_btn(
-                                ui,
-                                "修改选中沙盒",
-                                egui::Color32::from_rgb(38, 43, 54),
-                            )
+                            self.active_tab = ActiveTab::ManageBoxes;
+                        }
+                        if styled_btn(ui, "Sandboxie 面板", egui::Color32::from_rgb(38, 43, 54))
                             .clicked()
-                            {
-                                if let Some(sel) = self.selected_box.clone() {
-                                    self.load_box_into_editor(&sel);
-                                }
-                                self.active_tab = ActiveTab::ManageBoxes;
+                        {
+                            let sm = self.cfg.sandman_exe();
+                            if sm.exists() {
+                                let _ = Command::new(&sm).spawn();
                             }
-                        });
+                        }
                     });
                 });
 
                 ui.add_space(6.0);
-                // B8: Multi-instance concurrent write notice
                 ui.label(
-                    egui::RichText::new("多开注意 (B8)：项目列表、对话历史、CLI 历史与配置文件多实例共享，请避免多窗口同时新建/修改项目、改设置或在同一条对话中并发发消息。")
+                    egui::RichText::new("多开注意：项目代码、Skills/MCP 与对话历史多实例共享，请避免多窗口在同一秒并发修改同一配置或同一对话。")
                         .size(11.5)
                         .color(egui::Color32::from_rgb(156, 163, 175)),
                 );
             });
     }
 
+    fn ui_tab_agents(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            card_frame(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("主流 AI Agent 适配预设（勾选后点击右上角「一键同步托管配置」即可将对应隔离与共享规则写入托管沙盒）")
+                        .size(14.0)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("每个托管沙盒是一个独立身份工作槽：同一沙盒内同时启动多个已勾选工具（例如 Antigravity + Claude Code + Codex），会共享代码与 Skills，同时严格隔离各自的账号凭据与设备标识。")
+                        .size(12.0)
+                        .color(egui::Color32::from_rgb(156, 163, 175)),
+                );
+            });
+
+            ui.add_space(10.0);
+
+            for preset in BUILTIN_PRESETS {
+                card_frame(ui, |ui| {
+                    let mut enabled = self.cfg.is_agent_enabled(preset.id);
+                    ui.horizontal(|ui| {
+                        let resp = ui.checkbox(
+                            &mut enabled,
+                            egui::RichText::new(preset.name)
+                                .size(14.5)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        if resp.changed() {
+                            // Keep at least one preset enabled
+                            if !enabled && self.cfg.enabled_agents.len() <= 1 {
+                                self.status_text = "至少保留启用 1 个 Agent 预设。".to_string();
+                            } else {
+                                self.cfg.set_agent_enabled(preset.id, enabled);
+                                match self.cfg.save(&self.cfg_path) {
+                                    Ok(()) => {
+                                        self.spawn_refresh(ctx, false);
+                                        self.status_text = format!(
+                                            "已{} [{}]，请点击右上角「一键同步托管配置」将规则应用到托管沙盒。",
+                                            if enabled { "启用" } else { "停用" },
+                                            preset.name
+                                        );
+                                    }
+                                    Err(e) => self.status_text = e,
+                                }
+                            }
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(host_acc) = self.host_accounts.get(preset.id) {
+                                ui.label(
+                                    egui::RichText::new(format!("宿主机: {host_acc}"))
+                                        .size(11.5)
+                                        .color(egui::Color32::from_rgb(147, 197, 253)),
+                                );
+                            }
+                        });
+                    });
+
+                    ui.label(
+                        egui::RichText::new(preset.summary)
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(156, 163, 175)),
+                    );
+                    ui.add_space(6.0);
+
+                    for target in preset.targets {
+                        let resolved = self.cfg.resolve_target_exe(target.id);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("· {}:", target.label))
+                                    .size(12.5)
+                                    .color(egui::Color32::from_rgb(209, 213, 219)),
+                            );
+                            match resolved {
+                                Some(ref p) => {
+                                    ui.label(
+                                        egui::RichText::new(format!("已检测到 ({})", p.display()))
+                                            .size(12.0)
+                                            .color(egui::Color32::from_rgb(52, 211, 153)),
+                                    );
+                                }
+                                None => {
+                                    ui.label(
+                                        egui::RichText::new("未自动检测到（可点右侧手动指定路径）")
+                                            .size(12.0)
+                                            .color(egui::Color32::from_rgb(156, 163, 175)),
+                                    );
+                                }
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("指定路径...").clicked() {
+                                        let mut dlg = rfd::FileDialog::new()
+                                            .set_title(format!("选择 {} 可执行文件", target.label));
+                                        dlg = match target.kind {
+                                            TargetKind::ElectronGui { .. } => {
+                                                dlg.add_filter("Executable", &["exe"])
+                                            }
+                                            TargetKind::TerminalCli => {
+                                                dlg.add_filter("CLI Executable", &["exe", "cmd", "bat"])
+                                            }
+                                        };
+                                        if let Some(p) = dlg.pick_file() {
+                                            let path_str = p.to_string_lossy().into_owned();
+                                            self.cfg
+                                                .custom_tool_paths
+                                                .insert(target.id.to_string(), path_str.clone());
+                                            if target.id == "ag_ide" {
+                                                self.cfg.ide_exe = path_str.clone();
+                                            } else if target.id == "ag_agent" {
+                                                self.cfg.agent_candidates.insert(0, path_str.clone());
+                                            }
+                                            match self.cfg.save(&self.cfg_path) {
+                                                Ok(()) => {
+                                                    self.spawn_refresh(ctx, false);
+                                                    self.status_text = format!(
+                                                        "已设置 {} 路径为 {}",
+                                                        target.label, path_str
+                                                    );
+                                                }
+                                                Err(e) => self.status_text = e,
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    }
+                });
+                ui.add_space(8.0);
+            }
+        });
+    }
+
     fn ui_tab_manage(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // Card 1: Edit Existing Sandbox + Experimental Chrome Profile Binding (C1)
+            // Card 1: Edit Existing Sandbox + Native Win32 Chrome Profile Binding
             card_frame(ui, |ui| {
                 ui.label(
                     egui::RichText::new("修改已有托管沙盒 (重命名自动停止进程、同步迁移目录，失败时自动回滚)")
@@ -1406,7 +1510,6 @@ impl BoxManagerApp {
                 ui.separator();
                 ui.add_space(6.0);
 
-                // C1: Native Win32 per-box Chrome Profile binding (hot-apply when running, auto-apply on launch when idle)
                 ui.label(
                     egui::RichText::new("Chrome Profile 绑定 (原生 Win32 写入 · 运行中即时生效 / 未启动时随启动自动应用，不改宿主机)")
                         .size(12.5)
@@ -1488,10 +1591,10 @@ impl BoxManagerApp {
 
             ui.add_space(10.0);
 
-            // Card 2: Create New Sandbox & Adopt Unmanaged Sandboxes (A3)
+            // Card 2: Create New Sandbox & Adopt Unmanaged Sandboxes
             card_frame(ui, |ui| {
                 ui.label(
-                    egui::RichText::new("新建托管账号沙盒 (自动加入白名单并继承全部共享与隔离规则)")
+                    egui::RichText::new("新建托管账号沙盒 (自动加入白名单并继承全部已启用 Agent 的隔离与共享规则)")
                         .size(14.0)
                         .strong()
                         .color(egui::Color32::WHITE),
@@ -1559,7 +1662,7 @@ impl BoxManagerApp {
                     ui.separator();
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("Sandboxie.ini 中未纳管的其他沙盒（本工具绝不会修改以下沙盒，如需作为反重力账号沙盒可手动纳入）：")
+                        egui::RichText::new("Sandboxie.ini 中未纳管的其他沙盒（AgentBox 绝不会修改以下沙盒，如需纳管可手动加入）：")
                             .size(12.0)
                             .color(egui::Color32::from_rgb(156, 163, 175)),
                     );
@@ -1567,10 +1670,7 @@ impl BoxManagerApp {
                     let unmanaged_clone = self.unmanaged_boxes.clone();
                     ui.horizontal_wrapped(|ui| {
                         for ub in unmanaged_clone {
-                            if ui
-                                .button(format!("+ 纳入管理: {ub}"))
-                                .clicked()
-                            {
+                            if ui.button(format!("+ 纳入管理: {ub}")).clicked() {
                                 self.cfg.add_managed_box(&ub);
                                 if let Err(e) = self.cfg.save(&self.cfg_path) {
                                     self.status_text = e;
@@ -1684,7 +1784,7 @@ impl BoxManagerApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             card_frame(ui, |ui| {
                 ui.label(
-                    egui::RichText::new("程序与沙盒路径配置 (保存到 config.json)")
+                    egui::RichText::new("Sandboxie-Plus 与系统路径配置 (保存到 config.json)")
                         .size(14.5)
                         .strong()
                         .color(egui::Color32::WHITE),
@@ -1730,40 +1830,7 @@ impl BoxManagerApp {
                         }
                         ui.end_row();
 
-                        ui.label("Antigravity IDE 路径:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.path_ide_exe).desired_width(500.0),
-                        );
-                        if styled_btn(ui, "浏览...", egui::Color32::from_rgb(38, 43, 54)).clicked()
-                        {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .set_title("选择 Antigravity IDE.exe")
-                                .add_filter("Executable", &["exe"])
-                                .pick_file()
-                            {
-                                self.path_ide_exe = p.to_string_lossy().into_owned();
-                            }
-                        }
-                        ui.end_row();
-
-                        ui.label("Agent 当前识别路径:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.path_agent_exe)
-                                .desired_width(500.0),
-                        );
-                        if styled_btn(ui, "浏览...", egui::Color32::from_rgb(38, 43, 54)).clicked()
-                        {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .set_title("选择 Antigravity.exe")
-                                .add_filter("Executable", &["exe"])
-                                .pick_file()
-                            {
-                                self.path_agent_exe = p.to_string_lossy().into_owned();
-                            }
-                        }
-                        ui.end_row();
-
-                        ui.label("Chrome 路径 (B3):");
+                        ui.label("Chrome 路径:");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.path_chrome_exe)
                                 .desired_width(500.0),
@@ -1784,7 +1851,7 @@ impl BoxManagerApp {
                 ui.add_space(10.0);
                 ui.checkbox(
                     &mut self.path_protect_install_dirs,
-                    "保护 Agent/IDE 安装目录为只读 (ReadFilePath · 防止沙盒内自动更新生成 600MB 私有副本)",
+                    "保护已启用 GUI 工具的安装目录为只读 (ReadFilePath · 防止沙盒内自动更新生成私有副本，不影响 Node/CLI 目录)",
                 );
 
                 ui.add_space(12.0);
@@ -1796,23 +1863,8 @@ impl BoxManagerApp {
                             self.path_sbie_dir.trim().trim_end_matches('\\').to_string();
                         self.cfg.sandbox_root_dir =
                             self.path_root_dir.trim().trim_end_matches('\\').to_string();
-                        self.cfg.ide_exe = self.path_ide_exe.trim().to_string();
                         self.cfg.chrome_exe = self.path_chrome_exe.trim().to_string();
                         self.cfg.protect_install_dirs = self.path_protect_install_dirs;
-
-                        let custom_agent = self.path_agent_exe.trim().to_string();
-                        let fallback_c = Path::new(&self.cfg.user_home)
-                            .join(r"AppData\Local\Programs\antigravity\Antigravity.exe")
-                            .to_string_lossy()
-                            .into_owned();
-                        let mut cands = Vec::new();
-                        if !custom_agent.is_empty() {
-                            cands.push(custom_agent);
-                        }
-                        if !cands.iter().any(|c| c.eq_ignore_ascii_case(&fallback_c)) {
-                            cands.push(fallback_c);
-                        }
-                        self.cfg.agent_candidates = cands;
 
                         match self.cfg.save(&self.cfg_path) {
                             Ok(()) => {
@@ -1831,7 +1883,7 @@ impl BoxManagerApp {
                         egui::Color32::from_rgb(38, 43, 54),
                     )
                     .on_hover_text(
-                        "写入当前登录用户的 HKCU\\Software\\Classes\\http(s)\\shell\\open\\command，解决沙盒内点链接回落到 Edge 的问题。\n默认同步不再自动改写注册表，仅在你手动点击并确认后执行。",
+                        "写入当前登录用户的 HKCU\\Software\\Classes\\http(s)\\shell\\open\\command。\n默认同步绝不自动改写宿主机注册表，仅在你手动点击并确认后执行。",
                     )
                     .clicked()
                     {
@@ -1842,7 +1894,6 @@ impl BoxManagerApp {
 
             ui.add_space(10.0);
 
-            // B3: Conflict DLL directories (ClosedFilePath)
             card_frame(ui, |ui| {
                 ui.label(
                     egui::RichText::new("沙盒内屏蔽的冲突 DLL 目录 (ClosedFilePath · 如 MacType 字体钩子目录)")
@@ -2080,7 +2131,8 @@ impl BoxManagerApp {
                                 self.cfg.load_error = None;
                                 match self.cfg.save(&self.cfg_path) {
                                     Ok(()) => {
-                                        self.status_text = "已重置 config.json 并解除保护。".to_string();
+                                        self.status_text =
+                                            "已重置 config.json 并解除保护。".to_string();
                                         self.spawn_refresh(ctx, true);
                                     }
                                     Err(e) => self.status_text = e,
@@ -2103,7 +2155,7 @@ impl BoxManagerApp {
                     .show(ctx, |ui| {
                         ui.set_width(470.0);
                         ui.label(format!(
-                            "即将修改当前登录用户的以下 2 个注册表默认值：\n• HKCU\\Software\\Classes\\http\\shell\\open\\command\n• HKCU\\Software\\Classes\\https\\shell\\open\\command\n\n写入值：\n\"{}\" -- \"%1\"\n\n作用：防止沙盒内程序打开网页链接时跳过系统设置回落到 Edge。\n确认执行吗？",
+                            "即将修改当前登录用户的以下 2 个注册表默认值：\n• HKCU\\Software\\Classes\\http\\shell\\open\\command\n• HKCU\\Software\\Classes\\https\\shell\\open\\command\n\n写入值：\n\"{}\" -- \"%1\"\n\n确认执行吗？",
                             self.path_chrome_exe.trim()
                         ));
                         ui.add_space(12.0);
@@ -2119,10 +2171,11 @@ impl BoxManagerApp {
                                 match winapi::ensure_chrome_url_handlers(&chrome) {
                                     Ok(()) => {
                                         self.status_text =
-                                            "已将当前用户的 http/https 打开命令写入为 Chrome。".to_string();
+                                            "已将当前用户的 http/https 打开命令写入为 Chrome。"
+                                                .to_string();
                                     }
                                     Err(e) => {
-                                        self.status_text = e.clone();
+                                        self.status_text = e;
                                     }
                                 }
                                 self.modal = ModalState::None;
