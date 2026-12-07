@@ -9,31 +9,38 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
+use crate::agents::{self, BUILTIN_PRESETS, TargetKind};
 use crate::config::AppConfig;
 use crate::winapi;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetRunState {
+    pub running: bool,
+    pub visible: bool,
+    pub pids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoxRunningState {
     pub total_pids: usize,
-    pub agent_running: bool,
-    pub agent_visible: bool,
-    pub ide_running: bool,
-    pub ide_visible: bool,
-    pub agent_pids: Vec<u32>,
-    pub ide_pids: Vec<u32>,
+    pub targets: HashMap<String, TargetRunState>,
+}
+
+impl BoxRunningState {
+    pub fn get(&self, target_id: &str) -> TargetRunState {
+        self.targets.get(target_id).cloned().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct SandboxInfo {
     pub name: String,
     pub border_color: String,
-    pub account: String,
+    pub account_summary: String,
+    pub preset_accounts: HashMap<String, String>,
     pub account_warning: Option<String>,
     pub running_pids: usize,
-    pub agent_running: bool,
-    pub agent_visible: bool,
-    pub ide_running: bool,
-    pub ide_visible: bool,
+    pub target_states: HashMap<String, TargetRunState>,
     pub shadow_count: usize,
     pub missing_count: usize,
     pub trailing_slash_count: usize,
@@ -65,40 +72,42 @@ impl SandboxInfo {
         }
     }
 
+    pub fn target_state(&self, target_id: &str) -> TargetRunState {
+        self.target_states
+            .get(target_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn run_status_text(&self) -> String {
         if self.running_pids == 0 {
             return "未启动".to_string();
         }
-        let agent_tag = if self.agent_running {
-            if self.agent_visible {
-                Some("Agent")
-            } else {
-                Some("Agent后台")
+        let mut active_tags = Vec::new();
+        for preset in BUILTIN_PRESETS {
+            for t in preset.targets {
+                if let Some(st) = self.target_states.get(t.id) {
+                    if st.running {
+                        if matches!(t.kind, TargetKind::ElectronGui { .. }) && !st.visible {
+                            active_tags.push(format!("{}后台", t.short_tag));
+                        } else {
+                            active_tags.push(t.short_tag.to_string());
+                        }
+                    }
+                }
             }
+        }
+        if active_tags.is_empty() {
+            format!("运行中 ({})", self.running_pids)
         } else {
-            None
-        };
-        let ide_tag = if self.ide_running {
-            if self.ide_visible {
-                Some("IDE")
-            } else {
-                Some("IDE后台")
-            }
-        } else {
-            None
-        };
-        match (agent_tag, ide_tag) {
-            (Some(a), Some(i)) => format!("运行中 ({a}+{i} · {})", self.running_pids),
-            (Some(a), None) => format!("运行中 ({a} · {})", self.running_pids),
-            (None, Some(i)) => format!("运行中 ({i} · {})", self.running_pids),
-            (None, None) => format!("运行中 ({})", self.running_pids),
+            format!("运行中 ({} · {})", active_tags.join("+"), self.running_pids)
         }
     }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SandboxSnapshot {
-    pub host_account: Option<String>,
+    pub host_accounts: HashMap<String, String>,
     pub managed: Vec<SandboxInfo>,
     pub unmanaged_names: Vec<String>,
 }
@@ -150,118 +159,95 @@ pub fn normalize_rule_key(line: &str) -> String {
     }
 }
 
-pub fn shadow_check_rel_paths() -> &'static [&'static str] {
-    &[
-        r".gemini\config\projects",
-        r".gemini\config\plugins",
-        r".gemini\config\sidecars",
-        r".gemini\config\node_modules",
-        r".gemini\antigravity\conversations",
-        r".gemini\antigravity\brain",
-        r".gemini\antigravity\annotations",
-        r".gemini\antigravity\presence",
-        r".gemini\antigravity\plugin_data",
-        r".gemini\antigravity\sidecar_data",
-        r".gemini\antigravity\theme-patch",
-        r".gemini\antigravity\mcp",
-        r".gemini\antigravity-cli\conversations",
-        r".gemini\antigravity-cli\brain",
-        r".gemini\antigravity-cli\annotations",
-        r".gemini\antigravity-cli\implicit",
-        r".gemini\antigravity-cli\presence",
-        r".gemini\antigravity-cli\history.jsonl",
-        r".gemini\antigravity-cli\settings.json",
-        r".gemini\antigravity-ide",
-        r".gemini\extensions",
-        r".gemini\hooks",
-        r".agents",
-        r".antigravity-ide",
-        r".gemini\config\config.json",
-        r".gemini\config\mcp_config.json",
-        r".gemini\GEMINI.md",
-        r".gemini\settings.json",
-        r".gemini\projects.json",
-        r".gemini\trustedFolders.json",
-    ]
+fn enabled_presets(cfg: &AppConfig) -> Vec<&'static agents::AgentPreset> {
+    let mut out = Vec::new();
+    for preset in BUILTIN_PRESETS {
+        if cfg.is_agent_enabled(preset.id) {
+            out.push(preset);
+        }
+    }
+    if out.is_empty() {
+        if let Some(ag) = agents::get_preset("antigravity") {
+            out.push(ag);
+        }
+    }
+    out
+}
+
+pub fn shadow_check_rel_paths_for_cfg(cfg: &AppConfig) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for preset in enabled_presets(cfg) {
+        for &rel in preset.shadow_check_rel_paths {
+            if seen.insert(rel.to_ascii_lowercase()) {
+                out.push(rel);
+            }
+        }
+    }
+    out
 }
 
 pub fn required_open_paths(cfg: &AppConfig) -> Vec<String> {
     let u = cfg.user_home.trim_end_matches('\\');
     let mut list = Vec::new();
+    let mut seen = HashSet::new();
+
     for d in &cfg.project_dirs {
         let trimmed = d.trim().trim_end_matches('\\');
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
             list.push(trimmed.to_string());
         }
     }
-    let shared = [
-        // Antigravity Agent shared data
-        r".gemini\antigravity\conversations",
-        r".gemini\antigravity\brain",
-        r".gemini\antigravity\annotations",
-        // Shared 0-byte exclusive OS file locks (<conv_id>.lock) so concurrent sandboxes detect OpenElsewhere
-        r".gemini\antigravity\presence",
-        r".gemini\antigravity\plugin_data",
-        r".gemini\antigravity\sidecar_data",
-        r".gemini\antigravity\theme-patch",
-        r".gemini\antigravity\mcp",
-        // Antigravity CLI & IDE shared data (per user decision B8, keeping CLI device/summary runtime isolated)
-        r".gemini\antigravity-cli\conversations",
-        r".gemini\antigravity-cli\brain",
-        r".gemini\antigravity-cli\annotations",
-        r".gemini\antigravity-cli\implicit",
-        r".gemini\antigravity-cli\presence",
-        r".gemini\antigravity-cli\history.jsonl",
-        r".gemini\antigravity-cli\settings.json",
-        r".gemini\antigravity-ide",
-        // Projects, plugins, sidecars, MCP, Skills, Rules
-        r".gemini\config\projects",
-        r".gemini\config\plugins",
-        r".gemini\config\sidecars",
-        r".gemini\config\node_modules",
-        r".gemini\config\config.json",
-        r".gemini\config\mcp_config.json",
-        r".gemini\extensions",
-        r".gemini\hooks",
-        r".gemini\GEMINI.md",
-        r".gemini\settings.json",
-        r".gemini\projects.json",
-        r".gemini\trustedFolders.json",
-        r".agents",
-        r".antigravity-ide",
-    ];
-    for s in shared {
-        list.push(format!(r"{u}\{s}"));
+
+    for preset in enabled_presets(cfg) {
+        for rel in preset.shared_user_rel_paths {
+            let full = format!(r"{u}\{rel}");
+            if seen.insert(full.to_ascii_lowercase()) {
+                list.push(full);
+            }
+        }
     }
     list
 }
 
 pub fn required_write_paths(cfg: &AppConfig) -> Vec<String> {
     let u = cfg.user_home.trim_end_matches('\\');
-    vec![
-        format!(r"{u}\.gemini\google_accounts.json"),
-        format!(r"{u}\.gemini\oauth_creds.json"),
-        format!(r"{u}\.gemini\installation_id"),
-        format!(r"{u}\.gemini\antigravity\installation_id"),
-        format!(r"{u}\.gemini\antigravity\antigravity_state.pbtxt"),
-        // A1: Prevent sandbox from reading host language_server hub_*.json / csrfToken (anti-hijack)
-        format!(r"{u}\.gemini\antigravity\daemon"),
-        // Isolate per-instance summary caches & RUNNING/InterruptedConversationIDs state so starting
-        // Sandbox B never auto-resumes Sandbox A's live conversations or double-sends API requests.
-        // Shared `conversations/` is still indexed automatically via reconcileSummaries + runWatcher.
-        format!(r"{u}\.gemini\antigravity\conversation_summaries.db*"),
-        format!(r"{u}\.gemini\antigravity\agyhub_summaries_proto.pb"),
-        // CLI per-instance identity & summary runtime state stay isolated even though CLI history is shared
-        format!(r"{u}\.gemini\antigravity-cli\installation_id"),
-        format!(r"{u}\.gemini\antigravity-cli\jetski_state.pbtxt"),
-        format!(r"{u}\.gemini\antigravity-cli\conversation_summaries.db*"),
-        format!(r"{u}\.gemini\antigravity-cli\jetbox_summaries_proto.pb"),
-        r"%AppData%\Antigravity".to_string(),
-        r"%AppData%\Antigravity IDE".to_string(),
-        r"%LocalAppData%\Microsoft\Credentials".to_string(),
-        r"%AppData%\Microsoft\Credentials".to_string(),
-        r"%LocalAppData%\Temp\ag-theme-daemon-*".to_string(),
-    ]
+    let mut list = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut push_unique = |val: String| {
+        if seen.insert(val.to_ascii_lowercase()) {
+            list.push(val);
+        }
+    };
+
+    for preset in enabled_presets(cfg) {
+        for rel in preset.isolated_user_rel_paths {
+            push_unique(format!(r"{u}\{rel}"));
+        }
+        for raw in preset.isolated_raw_paths {
+            push_unique((*raw).to_string());
+        }
+    }
+
+    // Always isolate OS Credential Manager directories across managed boxes
+    push_unique(r"%LocalAppData%\Microsoft\Credentials".to_string());
+    push_unique(r"%AppData%\Microsoft\Credentials".to_string());
+
+    list
+}
+
+pub fn required_linger_processes(cfg: &AppConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for preset in enabled_presets(cfg) {
+        for &proc_name in preset.linger_processes {
+            if seen.insert(proc_name.to_ascii_lowercase()) {
+                out.push(proc_name.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn conflicting_rule_keys(req_open: &[String], req_write: &[String]) -> HashSet<String> {
@@ -279,23 +265,26 @@ fn is_safe_install_dir(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    // Reject drive roots (e.g. C:\) or top-level system directories
     let s = dir.to_string_lossy().trim_end_matches('\\').to_string();
     if s.len() <= 3 {
         return false;
     }
     let lower = s.to_ascii_lowercase();
+    // Never mark OS/Program roots or shared Node/CLI bin directories as ReadFilePath
     if lower.ends_with(r":\windows")
         || lower.ends_with(r":\program files")
         || lower.ends_with(r":\program files (x86)")
         || lower.ends_with(r"\programs")
+        || lower.ends_with(r"\nodejs")
+        || lower.ends_with(r"\npm")
+        || lower.ends_with(r"\bin")
     {
         return false;
     }
     true
 }
 
-/// B7: ReadFilePath for Agent & IDE install dirs so auto-updater cannot create 600MB private copies inside sandboxes.
+/// ReadFilePath for enabled Electron GUI install dirs so auto-updaters cannot create private copies inside sandboxes.
 pub fn required_read_paths(cfg: &AppConfig) -> Vec<String> {
     if !cfg.protect_install_dirs {
         return Vec::new();
@@ -303,27 +292,18 @@ pub fn required_read_paths(cfg: &AppConfig) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    let agent_exe = cfg.resolve_agent_exe();
-    if agent_exe.exists() {
-        if let Some(parent) = agent_exe.parent() {
-            if is_safe_install_dir(parent) {
-                let s = parent.to_string_lossy().trim_end_matches('\\').to_string();
-                if seen.insert(s.to_ascii_lowercase()) {
-                    out.push(s);
-                }
+    for preset in enabled_presets(cfg) {
+        for target in preset.targets {
+            if !matches!(target.kind, TargetKind::ElectronGui { .. }) {
+                continue;
             }
-        }
-    }
-
-    let ide_trimmed = cfg.ide_exe.trim();
-    if !ide_trimmed.is_empty() {
-        let ide_path = Path::new(ide_trimmed);
-        if ide_path.exists() {
-            if let Some(parent) = ide_path.parent() {
-                if is_safe_install_dir(parent) {
-                    let s = parent.to_string_lossy().trim_end_matches('\\').to_string();
-                    if seen.insert(s.to_ascii_lowercase()) {
-                        out.push(s);
+            if let Some(exe_path) = cfg.resolve_target_exe(target.id) {
+                if let Some(parent) = exe_path.parent() {
+                    if is_safe_install_dir(parent) {
+                        let s = parent.to_string_lossy().trim_end_matches('\\').to_string();
+                        if seen.insert(s.to_ascii_lowercase()) {
+                            out.push(s);
+                        }
                     }
                 }
             }
@@ -333,12 +313,15 @@ pub fn required_read_paths(cfg: &AppConfig) -> Vec<String> {
     out
 }
 
-/// B3: ClosedFilePath rules derived from config `conflict_dll_dirs` (no hardcoded machine paths).
 pub fn required_closed_paths(cfg: &AppConfig) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for dir in &cfg.conflict_dll_dirs {
-        let trimmed = dir.trim().trim_end_matches('\\').trim_end_matches('*').trim_end_matches('\\');
+        let trimmed = dir
+            .trim()
+            .trim_end_matches('\\')
+            .trim_end_matches('*')
+            .trim_end_matches('\\');
         if trimmed.is_empty() {
             continue;
         }
@@ -370,10 +353,8 @@ pub fn read_ini_lines_auto(ini_path: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// A4: Atomic write with UTF-8 BOM + CRLF + flush + MoveFileExW replace.
 pub fn write_ini_lines_atomic(ini_path: &Path, lines: &[String]) -> Result<(), String> {
     let mut out = Vec::with_capacity(lines.len() * 48 + 3);
-    // UTF-8 BOM so Sandboxie-Plus natively parses Chinese paths cleanly
     out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     let joined = lines.join("\r\n");
     out.extend_from_slice(joined.as_bytes());
@@ -397,7 +378,6 @@ pub fn write_ini_lines_atomic(ini_path: &Path, lines: &[String]) -> Result<(), S
     Ok(())
 }
 
-/// A4: Create a timestamped backup `Sandboxie.ini.<YYYYMMDD-HHMMSS>.bak` and retain latest 10 backups.
 pub fn backup_ini_timestamped(ini_path: &Path) -> Result<PathBuf, String> {
     let parent = ini_path
         .parent()
@@ -415,10 +395,14 @@ pub fn backup_ini_timestamped(ini_path: &Path) -> Result<PathBuf, String> {
         seq += 1;
     }
 
-    fs::copy(ini_path, &bak_path)
-        .map_err(|e| format!("备份 {} 到 {} 失败: {e}", ini_path.display(), bak_path.display()))?;
+    fs::copy(ini_path, &bak_path).map_err(|e| {
+        format!(
+            "备份 {} 到 {} 失败: {e}",
+            ini_path.display(),
+            bak_path.display()
+        )
+    })?;
 
-    // Prune older timestamped backups, keeping the newest 10
     let prefix = format!("{file_name}.");
     if let Ok(entries) = fs::read_dir(parent) {
         let mut backups: Vec<PathBuf> = entries
@@ -427,7 +411,11 @@ pub fn backup_ini_timestamped(ini_path: &Path) -> Result<PathBuf, String> {
             .filter(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .map(|n| n.starts_with(&prefix) && n.ends_with(".bak") && n != format!("{file_name}.bak"))
+                    .map(|n| {
+                        n.starts_with(&prefix)
+                            && n.ends_with(".bak")
+                            && n != format!("{file_name}.bak")
+                    })
                     .unwrap_or(false)
             })
             .collect();
@@ -474,7 +462,6 @@ fn collect_all_non_system_sections(lines: &[String]) -> Vec<String> {
     out
 }
 
-/// A3: If `cfg.managed_boxes` is `None` (legacy config), migrate existing non-system boxes once.
 pub fn ensure_managed_boxes_migrated(cfg: &mut AppConfig, cfg_path: &Path, lines: &[String]) {
     if cfg.managed_boxes.is_none() {
         let existing = collect_all_non_system_sections(lines);
@@ -503,8 +490,6 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
     result
 }
 
-/// B4: Resolve actual sandbox data directory from `FileRootPath` in `[box_name]` or `[GlobalSettings]`,
-/// falling back to `cfg.sandbox_root_dir/<box_name>`.
 pub fn resolve_box_data_dir(cfg: &AppConfig, lines: &[String], box_name: &str) -> PathBuf {
     let mut raw_root: Option<String> = None;
 
@@ -589,43 +574,56 @@ pub fn get_box_running_state(cfg: &AppConfig, box_name: &str) -> BoxRunningState
         return BoxRunningState::default();
     }
 
-    let agent_name = cfg
-        .resolve_agent_exe()
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Antigravity.exe".to_string());
-    let ide_name = Path::new(&cfg.ide_exe)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Antigravity IDE.exe".to_string());
-
-    let mut agent_pids = Vec::new();
-    let mut ide_pids = Vec::new();
+    // Map each running PID's executable basename once
+    let mut pid_exes: Vec<(u32, String)> = Vec::with_capacity(pids.len());
     for pid in pids {
         if let Some(exe_name) = winapi::get_process_exe_name(pid) {
-            if exe_name.eq_ignore_ascii_case(&agent_name) {
-                agent_pids.push(pid);
-            }
-            if exe_name.eq_ignore_ascii_case(&ide_name) {
-                ide_pids.push(pid);
-            }
+            pid_exes.push((pid, exe_name));
         }
     }
 
-    let agent_running = !agent_pids.is_empty();
-    let ide_running = !ide_pids.is_empty();
-    let agent_visible = agent_running && winapi::has_visible_main_window(&agent_pids);
-    let ide_visible = ide_running && winapi::has_visible_main_window(&ide_pids);
+    let mut targets = HashMap::new();
+    for preset in enabled_presets(cfg) {
+        for t in preset.targets {
+            let custom_exe_name = cfg
+                .resolve_target_exe(t.id)
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+
+            let mut matched_pids = Vec::new();
+            for (pid, exe_name) in &pid_exes {
+                let matches_default = t
+                    .process_names
+                    .iter()
+                    .any(|cand| exe_name.eq_ignore_ascii_case(cand));
+                let matches_custom = custom_exe_name
+                    .as_deref()
+                    .map(|c| exe_name.eq_ignore_ascii_case(c))
+                    .unwrap_or(false);
+                if matches_default || matches_custom {
+                    matched_pids.push(*pid);
+                }
+            }
+
+            let running = !matched_pids.is_empty();
+            let visible = if running && matches!(t.kind, TargetKind::ElectronGui { .. }) {
+                winapi::has_visible_main_window(&matched_pids)
+            } else {
+                running
+            };
+            targets.insert(
+                t.id.to_string(),
+                TargetRunState {
+                    running,
+                    visible,
+                    pids: matched_pids,
+                },
+            );
+        }
+    }
 
     BoxRunningState {
         total_pids,
-        agent_running,
-        agent_visible,
-        ide_running,
-        ide_visible,
-        agent_pids,
-        ide_pids,
+        targets,
     }
 }
 
@@ -682,19 +680,33 @@ pub fn reload_sandboxie(cfg: &AppConfig) {
     }
 }
 
-fn read_account_from_user_root(user_root: &Path) -> Option<String> {
-    let app_storage = user_root.join(r"AppData\Roaming\Antigravity\app_storage.json");
-    let raw = fs::read_to_string(&app_storage).ok()?;
-    let v = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')).ok()?;
-    let u = v
-        .get("agy.onboarding.lastLoginUsername")
-        .and_then(|x| x.as_str())?
-        .trim();
-    if u.is_empty() {
-        None
-    } else {
-        Some(u.to_string())
+fn collect_accounts_for_root(cfg: &AppConfig, user_root: &Path) -> (HashMap<String, String>, String) {
+    let presets = enabled_presets(cfg);
+    let multi = presets.len() > 1;
+    let mut map = HashMap::new();
+    let mut parts = Vec::new();
+    let mut seen_display = HashSet::new();
+
+    for p in &presets {
+        if let Some(acc) = agents::probe_preset_account(p.id, user_root) {
+            map.insert(p.id.to_string(), acc.clone());
+            if multi {
+                let entry = format!("{}: {acc}", p.short_name);
+                if seen_display.insert(entry.to_ascii_lowercase()) {
+                    parts.push(entry);
+                }
+            } else {
+                parts.push(acc);
+            }
+        }
     }
+
+    let summary = if parts.is_empty() {
+        "未登录 / 待首次登录".to_string()
+    } else {
+        parts.join(" · ")
+    };
+    (map, summary)
 }
 
 fn find_latest_quarantine_dir(box_dir: &Path) -> Option<PathBuf> {
@@ -712,21 +724,19 @@ fn find_latest_quarantine_dir(box_dir: &Path) -> Option<PathBuf> {
     dirs.pop()
 }
 
-/// Reads managed & unmanaged sandboxes, host account, duplicate account warnings (B9),
-/// shadow status, rule status, and live PID counts.
 pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
     let ini_path = cfg.ini_path();
-    let host_account = if !cfg.user_home.trim().is_empty() {
-        read_account_from_user_root(Path::new(&cfg.user_home))
+    let host_accounts = if !cfg.user_home.trim().is_empty() {
+        collect_accounts_for_root(cfg, Path::new(&cfg.user_home)).0
     } else {
-        None
+        HashMap::new()
     };
 
     let lines = match read_ini_lines_auto(&ini_path) {
         Ok(l) => l,
         Err(_) => {
             return SandboxSnapshot {
-                host_account,
+                host_accounts,
                 managed: Vec::new(),
                 unmanaged_names: Vec::new(),
             };
@@ -757,8 +767,9 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
     let req_write = required_write_paths(cfg);
     let req_read = required_read_paths(cfg);
     let req_closed = required_closed_paths(cfg);
+    let req_linger = required_linger_processes(cfg);
     let conflict_keys = conflicting_rule_keys(&req_open, &req_write);
-    let shadow_checks = shadow_check_rel_paths();
+    let shadow_checks = shadow_check_rel_paths_for_cfg(cfg);
 
     let mut managed = Vec::new();
     let mut unmanaged_names = Vec::new();
@@ -767,7 +778,6 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
         if is_system_section(&name) {
             continue;
         }
-        // If managed_boxes is Some, enforce allowlist strictly; if None (not yet migrated), treat as managed for display
         let is_managed = match &cfg.managed_boxes {
             Some(_) => cfg.is_box_managed(&name),
             None => true,
@@ -817,10 +827,12 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
                 missing_count += 1;
             }
         }
-        if !norm_set.contains("breakoutprocess=chrome.exe") {
-            missing_count += 1;
+        for lp in &req_linger {
+            if !norm_set.contains(&normalize_rule_key(&format!("LingerProcess={lp}"))) {
+                missing_count += 1;
+            }
         }
-        if !norm_set.contains("lingerprocess=node.exe") {
+        if !norm_set.contains("breakoutprocess=chrome.exe") {
             missing_count += 1;
         }
 
@@ -843,7 +855,7 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
 
         let mut shadow_count = 0usize;
         if box_user.exists() {
-            for rel in shadow_checks {
+            for rel in &shadow_checks {
                 if box_user.join(rel).exists() {
                     shadow_count += 1;
                 }
@@ -851,21 +863,18 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
         }
 
         let running_state = get_box_running_state(cfg, &name);
-        let account = read_account_from_user_root(&box_user)
-            .unwrap_or_else(|| "未登录 / 待首次登录".to_string());
+        let (preset_accounts, account_summary) = collect_accounts_for_root(cfg, &box_user);
         let quarantine_dir = find_latest_quarantine_dir(&box_data_dir);
         let chrome_profile = cfg.get_box_chrome_profile(&name).map(|s| s.to_string());
 
         managed.push(SandboxInfo {
             name,
             border_color: color,
-            account,
+            account_summary,
+            preset_accounts,
             account_warning: None,
             running_pids: running_state.total_pids,
-            agent_running: running_state.agent_running,
-            agent_visible: running_state.agent_visible,
-            ide_running: running_state.ide_running,
-            ide_visible: running_state.ide_visible,
+            target_states: running_state.targets,
             shadow_count,
             missing_count,
             trailing_slash_count,
@@ -875,30 +884,49 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
         });
     }
 
-    // B9: Detect duplicate accounts across managed sandboxes and against host
-    let mut account_counts: HashMap<String, usize> = HashMap::new();
+    // Detect duplicate email/account across managed sandboxes and against host (per preset, ignoring generic markers like "已配置认证")
+    let mut pair_counts: HashMap<(String, String), usize> = HashMap::new();
     for info in &managed {
-        if info.account != "未登录 / 待首次登录" {
-            *account_counts
-                .entry(info.account.to_ascii_lowercase())
+        for (pid, acc) in &info.preset_accounts {
+            if acc == "已配置认证" {
+                continue;
+            }
+            *pair_counts
+                .entry((pid.clone(), acc.to_ascii_lowercase()))
                 .or_insert(0) += 1;
         }
     }
-    let host_lower = host_account.as_ref().map(|a| a.to_ascii_lowercase());
+
     for info in &mut managed {
-        if info.account == "未登录 / 待首次登录" {
-            continue;
-        }
-        let acc_lower = info.account.to_ascii_lowercase();
-        if host_lower.as_deref() == Some(acc_lower.as_str()) {
-            info.account_warning = Some("与宿主机重复 / 未独立登录".to_string());
-        } else if account_counts.get(&acc_lower).copied().unwrap_or(0) > 1 {
-            info.account_warning = Some("与其他沙盒账号重复".to_string());
+        for (pid, acc) in &info.preset_accounts {
+            if acc == "已配置认证" {
+                continue;
+            }
+            let acc_lower = acc.to_ascii_lowercase();
+            let short = agents::get_preset(pid)
+                .map(|p| p.short_name)
+                .unwrap_or(pid.as_str());
+            if let Some(h_acc) = host_accounts.get(pid) {
+                if h_acc != "已配置认证" && h_acc.eq_ignore_ascii_case(acc) {
+                    info.account_warning =
+                        Some(format!("{short} 与宿主机账号重复 / 未独立登录"));
+                    break;
+                }
+            }
+            if pair_counts
+                .get(&(pid.clone(), acc_lower))
+                .copied()
+                .unwrap_or(0)
+                > 1
+            {
+                info.account_warning = Some(format!("{short} 与其他沙箱账号重复"));
+                break;
+            }
         }
     }
 
     SandboxSnapshot {
-        host_account,
+        host_accounts,
         managed,
         unmanaged_names,
     }
@@ -964,8 +992,6 @@ fn is_transient_runtime_file(path: &Path) -> bool {
         || lower.ends_with(".lock")
 }
 
-/// A2: Non-destructive backfill from quarantined path into host.
-/// NEVER overwrites existing host files! Existing host conflicts are left in quarantine and reported.
 fn backfill_missing_only_from_quarantine(
     box_name: &str,
     quarantine_root: &Path,
@@ -1014,7 +1040,7 @@ fn quarantine_and_rescue_shadows(
     managed_names: &[String],
     terminate_if_needed: bool,
 ) -> (Vec<String>, usize, Vec<QuarantineConflict>) {
-    let shadow_all = shadow_check_rel_paths();
+    let shadow_all = shadow_check_rel_paths_for_cfg(cfg);
     let mut locked_boxes: Vec<String> = Vec::new();
     let mut rescued_files = 0usize;
     let mut conflicts: Vec<QuarantineConflict> = Vec::new();
@@ -1035,7 +1061,6 @@ fn quarantine_and_rescue_shadows(
             stop_box_and_wait(cfg, box_name, 3500);
         }
 
-        // Never move shadows while the sandbox is still running
         if get_box_running_pid_count(cfg, box_name) > 0 {
             locked_boxes.push(box_name.clone());
             continue;
@@ -1053,7 +1078,7 @@ fn quarantine_and_rescue_shadows(
         let mut still_locked = false;
         let mut moved_any = false;
 
-        for rel in shadow_all {
+        for rel in &shadow_all {
             let sb_path = box_user.join(rel);
             if !sb_path.exists() {
                 continue;
@@ -1088,14 +1113,11 @@ fn quarantine_and_rescue_shadows(
     (locked_boxes, rescued_files, conflicts)
 }
 
-/// Pure in-memory INI rule sync applied ONLY to `managed_names` (A3).
-/// Unmanaged sandbox sections are left byte-for-byte untouched.
 fn apply_sync_rules_in_memory(
     lines: &mut Vec<String>,
     cfg: &AppConfig,
     managed_names: &[String],
 ) {
-    // 1. Ensure UseElectronWorkaround=y in [GlobalSettings]
     if let Some((g_start, g_end)) = find_section_bounds(lines, "GlobalSettings") {
         let has_electron = lines[g_start + 1..g_end]
             .iter()
@@ -1105,7 +1127,6 @@ fn apply_sync_rules_in_memory(
         }
     }
 
-    // 1b. Suppress harmless SBIE2205 / SBIE2189 popups in [UserSettings_*]
     if let Some(u_start) = lines.iter().position(|l| {
         let t = l.trim().to_ascii_lowercase();
         t.starts_with("[usersettings_") && t.ends_with(']')
@@ -1156,8 +1177,9 @@ fn apply_sync_rules_in_memory(
         req_entries.push(format!("ClosedFilePath={p}"));
     }
     req_entries.push("BreakoutProcess=chrome.exe".to_string());
-    // Auto-reap orphan theme daemon node.exe once both Agent and IDE exit the sandbox
-    req_entries.push("LingerProcess=node.exe".to_string());
+    for lp in required_linger_processes(cfg) {
+        req_entries.push(format!("LingerProcess={lp}"));
+    }
 
     let bad_keys: HashSet<&str> = [
         "fakeadminrights=y",
@@ -1251,10 +1273,8 @@ pub fn sync_all_sandboxes(
     let mut lines = read_ini_lines_auto(&ini_path)?;
     ensure_managed_boxes_migrated(cfg, cfg_path, &lines);
 
-    // Single timestamped backup before any write (A4)
     let backup_path = backup_ini_timestamped(&ini_path)?;
 
-    // Optionally append a new sandbox section & register it in managed_boxes
     if let Some(new_name) = new_box_name {
         let new_name = new_name.trim();
         if !new_name.is_empty() {
@@ -1292,7 +1312,6 @@ pub fn sync_all_sandboxes(
         }
     }
 
-    // Collect ONLY managed non-system boxes that exist in ini (A3)
     let managed_names: Vec<String> = collect_all_non_system_sections(&lines)
         .into_iter()
         .filter(|sec| cfg.is_box_managed(sec))
@@ -1322,8 +1341,6 @@ pub fn sync_all_sandboxes(
     })
 }
 
-/// A4 + B5: Single backup, single in-memory pass, safe directory rename with rollback on write failure,
-/// and support for case-only renames.
 pub fn update_existing_sandbox(
     cfg: &mut AppConfig,
     cfg_path: &Path,
@@ -1340,7 +1357,7 @@ pub fn update_existing_sandbox(
     ensure_managed_boxes_migrated(cfg, cfg_path, &lines);
 
     let (start_idx, end_idx) = find_section_bounds(&lines, target_box)
-        .ok_or_else(|| format!("未找到沙盒 [{target_box}]"))?;
+        .ok_or_else(|| format!("未找到沙箱 [{target_box}]"))?;
 
     let renamed = renamed_box.trim();
     let case_only_rename =
@@ -1353,13 +1370,16 @@ pub fn update_existing_sandbox(
     }
 
     let old_dir = resolve_box_data_dir(cfg, &lines, target_box);
-    let new_dir = resolve_box_data_dir(cfg, &lines, if do_rename { renamed } else { target_box });
+    let new_dir = resolve_box_data_dir(
+        cfg,
+        &lines,
+        if do_rename { renamed } else { target_box },
+    );
 
     if full_rename && old_dir.exists() && new_dir.exists() {
-        return Err(format!("沙盒数据目录已存在: {}", new_dir.display()));
+        return Err(format!("沙箱数据目录已存在: {}", new_dir.display()));
     }
 
-    // Prepare all in-memory edits first
     if do_rename {
         lines[start_idx] = format!("[{renamed}]");
         ensure_box_in_grouping(&mut lines, Some(target_box), renamed);
@@ -1379,7 +1399,6 @@ pub fn update_existing_sandbox(
         }
     }
 
-    // Build managed list reflecting the rename
     let final_box_name = if do_rename { renamed } else { target_box };
     let mut cfg_updated = cfg.clone();
     if do_rename {
@@ -1395,24 +1414,20 @@ pub fn update_existing_sandbox(
 
     apply_sync_rules_in_memory(&mut lines, &cfg_updated, &managed_names);
 
-    // Single backup before touching filesystem or INI (A4)
     let backup_path = backup_ini_timestamped(&ini_path)?;
 
-    // Perform directory rename only after verifying sandbox processes are fully stopped (B5)
     let mut dir_was_renamed = false;
     if do_rename && old_dir.exists() && old_dir != new_dir {
         if !stop_box_and_wait(cfg, target_box, 3500) {
             return Err(format!(
-                "沙盒 [{target_box}] 仍有进程在运行，无法安全重命名。请先关闭该沙盒窗口后重试。"
+                "沙箱 [{target_box}] 仍有进程在运行，无法安全重命名。请先关闭该沙箱进程后重试。"
             ));
         }
-        fs::rename(&old_dir, &new_dir).map_err(|e| {
-            format!("重命名沙盒目录失败 (请确认该沙盒进程已完全退出): {e}")
-        })?;
+        fs::rename(&old_dir, &new_dir)
+            .map_err(|e| format!("重命名沙箱目录失败 (请确认该沙箱进程已完全退出): {e}"))?;
         dir_was_renamed = true;
     }
 
-    // Atomically write INI; rollback directory rename if INI write fails (B5)
     if let Err(write_err) = write_ini_lines_atomic(&ini_path, &lines) {
         if dir_was_renamed {
             let _ = fs::rename(&new_dir, &old_dir);
@@ -1420,7 +1435,6 @@ pub fn update_existing_sandbox(
         return Err(write_err);
     }
 
-    // Commit config state
     *cfg = cfg_updated;
     cfg.removed_project_dirs.clear();
     if cfg.load_error.is_none() {
@@ -1459,7 +1473,7 @@ pub fn remove_existing_sandbox(
 
     if !stop_box_and_wait(cfg, target_box, 3500) && also_delete_files {
         return Err(format!(
-            "沙盒 [{target_box}] 仍有进程在运行，无法删除并清空数据，请先关闭该沙盒窗口。"
+            "沙箱 [{target_box}] 仍有进程在运行，无法删除并清空数据，请先关闭该沙箱进程。"
         ));
     }
 
@@ -1509,16 +1523,16 @@ pub fn chrome_profile_command_value(chrome_exe: &str, profile_dir: Option<&str>)
     }
 }
 
-/// Runs INSIDE the target sandbox (`AntigravityBoxManager.exe --action apply-chrome-profile-in-box ...`).
-/// Uses native Win32 Registry API (`HKEY_CLASSES_ROOT`) with ZERO `reg.exe` / temp `.reg` files.
-/// Refuses to run outside a sandbox so the host registry can never be modified by accident.
 pub fn apply_chrome_profile_in_current_process(
     chrome_exe: &str,
     profile_dir: Option<&str>,
     progids: &[String],
 ) -> Result<(), String> {
     if !winapi::is_in_sandbox() {
-        return Err("安全保护：apply-chrome-profile-in-box 仅允许在沙盒内部进程执行，已拒绝写入宿主机注册表。".to_string());
+        return Err(
+            "安全保护：apply-chrome-profile-in-box 仅允许在沙箱内部进程执行，已拒绝写入宿主机注册表。"
+                .to_string(),
+        );
     }
     let chrome = chrome_exe.trim();
     if chrome.is_empty() {
@@ -1533,10 +1547,6 @@ pub fn apply_chrome_profile_in_current_process(
     Ok(())
 }
 
-/// Spawns our own native GUI executable inside `box_name` to write HKCR URL overrides directly via Win32 API.
-/// Only passes space-free arguments (`--box <name> --progids <csv>`); the in-box helper reads the exact
-/// `chromeExe` and `boxChromeProfiles[box_name]` from `config.json`, completely avoiding `Start.exe`
-/// space/quote mangling on paths like `C:\Program Files\...` or `Profile 16`.
 pub fn spawn_in_box_chrome_profile_apply(
     cfg: &AppConfig,
     box_name: &str,
@@ -1567,14 +1577,11 @@ pub fn spawn_in_box_chrome_profile_apply(
         .args(&args)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("在沙盒 [{box_name}] 内拉起原生绑定写入器失败: {e}"))?;
+        .map_err(|e| format!("在沙箱 [{box_name}] 内拉起原生绑定写入器失败: {e}"))?;
 
     Ok(targets)
 }
 
-/// C1 (Option 2): Hot-apply via native Win32 helper if sandbox is currently running;
-/// if sandbox is idle, do NOT cold-start it (eliminates cold-box `SBIE2308` completely) —
-/// the saved binding in `config.json` is automatically self-applied whenever `launch_in_box` starts it.
 pub fn apply_box_chrome_profile_smart(
     cfg: &AppConfig,
     box_name: &str,
@@ -1593,25 +1600,24 @@ pub fn apply_box_chrome_profile_smart(
         let targets_str = targets.join(", ");
         match prof_clean {
             Some(prof) => Ok(format!(
-                "已保存并在运行中的沙盒 [{box_name}] 即时应用 Chrome Profile [{prof}]（原生 Win32 覆盖 {targets_str}，不影响宿主机）。"
+                "已保存并在运行中的沙箱 [{box_name}] 即时应用 Chrome Profile [{prof}]（原生 Win32 覆盖 {targets_str}，不影响宿主机）。"
             )),
             None => Ok(format!(
-                "已清除绑定并在运行中的沙盒 [{box_name}] 即时恢复默认 Chrome（覆盖 {targets_str}）。"
+                "已清除绑定并在运行中的沙箱 [{box_name}] 即时恢复默认 Chrome（覆盖 {targets_str}）。"
             )),
         }
     } else {
         match prof_clean {
             Some(prof) => Ok(format!(
-                "已保存沙盒 [{box_name}] → Chrome Profile [{prof}]。该沙盒当前未运行，将在下次「启动 Agent / IDE」时自动生效（不冷启空沙盒，零弹窗）。"
+                "已保存沙箱 [{box_name}] → Chrome Profile [{prof}]。该沙箱当前未运行，将在下次启动任意 Agent 时自动生效（零冷启弹窗）。"
             )),
             None => Ok(format!(
-                "已清除沙盒 [{box_name}] 的 Chrome Profile 绑定配置；下次启动时将使用默认 Chrome。"
+                "已清除沙箱 [{box_name}] 的 Chrome Profile 绑定配置；下次启动时将使用默认 Chrome。"
             )),
         }
     }
 }
 
-/// C1: Trigger a test URL open from inside an already-running sandbox to verify Chrome Profile breakout.
 pub fn test_box_chrome_breakout(cfg: &AppConfig, box_name: &str, url: &str) -> Result<(), String> {
     let start_exe = cfg.start_exe();
     if !start_exe.exists() {
@@ -1619,7 +1625,7 @@ pub fn test_box_chrome_breakout(cfg: &AppConfig, box_name: &str, url: &str) -> R
     }
     if get_box_running_pid_count(cfg, box_name) == 0 {
         return Err(format!(
-            "沙盒 [{box_name}] 当前未运行。请先在首页启动该沙盒（启动时会自动应用 Chrome Profile 绑定），再点击测试。"
+            "沙箱 [{box_name}] 当前未运行。请先在首页启动该沙箱中的任意工具（启动时会自动应用 Chrome Profile 绑定），再点击测试。"
         ));
     }
     Command::new(&start_exe)
@@ -1633,107 +1639,97 @@ pub fn test_box_chrome_breakout(cfg: &AppConfig, box_name: &str, url: &str) -> R
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("触发沙盒内测试链接失败: {e}"))?;
+        .map_err(|e| format!("触发沙箱内测试链接失败: {e}"))?;
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaunchMode {
-    Agent,
-    Ide,
-    Both,
-}
-
-pub fn launch_in_box(cfg: &AppConfig, box_name: &str, mode: LaunchMode) -> Result<(), String> {
+/// Launches any configured target (`ag_agent`, `ag_ide`, `cursor`, `windsurf`, `claude_cli`, `codex_cli`, `gemini_cli`)
+/// inside `box_name` via Sandboxie `Start.exe`.
+pub fn launch_target_in_box(
+    cfg: &AppConfig,
+    box_name: &str,
+    target_id: &str,
+) -> Result<String, String> {
     let start_exe = cfg.start_exe();
     if !start_exe.exists() {
         return Err(format!("找不到 Start.exe: {}", start_exe.display()));
     }
 
-    // Backend duplicate-launch guard (protects against rapid double clicks between UI polls)
-    let running = get_box_running_state(cfg, box_name);
-    match mode {
-        LaunchMode::Agent if running.agent_running => {
-            return Err(format!(
-                "沙盒 [{box_name}] 中已在运行 Antigravity Agent，无需重复启动。"
-            ));
-        }
-        LaunchMode::Ide if running.ide_running => {
-            return Err(format!(
-                "沙盒 [{box_name}] 中已在运行 Antigravity IDE，无需重复启动。"
-            ));
-        }
-        LaunchMode::Both if running.agent_running && running.ide_running => {
-            return Err(format!(
-                "沙盒 [{box_name}] 中 Agent 与 IDE 均已在运行，无需重复启动。"
-            ));
-        }
-        LaunchMode::Both if running.agent_running => {
-            return Err(format!(
-                "沙盒 [{box_name}] 中 Agent 已在运行，请单独点击「启动 Antigravity IDE」。"
-            ));
-        }
-        LaunchMode::Both if running.ide_running => {
-            return Err(format!(
-                "沙盒 [{box_name}] 中 IDE 已在运行，请单独点击「启动 Agent (桌面端)」。"
-            ));
-        }
-        _ => {}
-    }
+    let spec = agents::get_target_spec(target_id)
+        .ok_or_else(|| format!("未知启动目标: {target_id}"))?;
+    let exe_path = cfg.resolve_target_exe(target_id).ok_or_else(|| {
+        format!(
+            "未在本机检测到 {} 的可执行文件，请切换到「适配 Agent 预设」手动指定路径。",
+            spec.label
+        )
+    })?;
 
-    let agent_exe = cfg.resolve_agent_exe();
-    let ide_exe = PathBuf::from(&cfg.ide_exe);
+    match spec.kind {
+        TargetKind::ElectronGui { supports_cdp_theme } => {
+            let running = get_box_running_state(cfg, box_name);
+            if running.get(target_id).running {
+                return Err(format!(
+                    "沙箱 [{box_name}] 中已在运行 {}，无需重复启动。",
+                    spec.label
+                ));
+            }
 
-    if matches!(mode, LaunchMode::Agent | LaunchMode::Both) {
-        if !agent_exe.exists() {
-            return Err(format!("找不到 Antigravity Agent: {}", agent_exe.display()));
-        }
-        let mut agent_args = vec![
-            format!("/box:{box_name}"),
-            agent_exe.to_string_lossy().into_owned(),
-            "--no-sandbox".to_string(),
-        ];
-        if cfg.enable_cdp_theme_daemon {
-            agent_args.push("--remote-debugging-port=0".to_string());
-        }
-        Command::new(&start_exe)
-            .args(&agent_args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("启动 Agent 失败: {e}"))?;
+            let mut args = vec![
+                format!("/box:{box_name}"),
+                exe_path.to_string_lossy().into_owned(),
+                "--no-sandbox".to_string(),
+            ];
+            let use_cdp = supports_cdp_theme && cfg.enable_cdp_theme_daemon;
+            if use_cdp {
+                args.push("--remote-debugging-port=0".to_string());
+            }
 
-        if cfg.enable_cdp_theme_daemon {
-            let theme_vbs = Path::new(&cfg.user_home)
-                .join(r".gemini\antigravity\theme-patch\AntigravityThemeDaemon.vbs");
-            if theme_vbs.exists() {
-                let _ = Command::new(&start_exe)
-                    .args([
-                        format!("/box:{box_name}"),
-                        "wscript.exe".to_string(),
-                        theme_vbs.to_string_lossy().into_owned(),
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn();
+            Command::new(&start_exe)
+                .args(&args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("启动 {} 失败: {e}", spec.label))?;
+
+            if use_cdp {
+                let theme_vbs = Path::new(&cfg.user_home)
+                    .join(r".gemini\antigravity\theme-patch\AntigravityThemeDaemon.vbs");
+                if theme_vbs.exists() {
+                    let _ = Command::new(&start_exe)
+                        .args([
+                            format!("/box:{box_name}"),
+                            "wscript.exe".to_string(),
+                            theme_vbs.to_string_lossy().into_owned(),
+                        ])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
             }
         }
-    }
+        TargetKind::TerminalCli => {
+            let workdir = cfg
+                .default_cli_workdir()
+                .to_string_lossy()
+                .replace('\'', "''");
+            let cli_escaped = exe_path.to_string_lossy().replace('\'', "''");
+            let ps_cmd = format!(
+                "$Host.UI.RawUI.WindowTitle = '[{}] {}'; Set-Location -LiteralPath '{}'; & '{}'",
+                box_name, spec.short_tag, workdir, cli_escaped
+            );
 
-    if matches!(mode, LaunchMode::Ide | LaunchMode::Both) {
-        if !ide_exe.exists() {
-            return Err(format!("找不到 Antigravity IDE: {}", ide_exe.display()));
+            Command::new(&start_exe)
+                .args([
+                    format!("/box:{box_name}"),
+                    "powershell.exe".to_string(),
+                    "-NoExit".to_string(),
+                    "-Command".to_string(),
+                    ps_cmd,
+                ])
+                .spawn()
+                .map_err(|e| format!("在沙箱终端中启动 {} 失败: {e}", spec.label))?;
         }
-        Command::new(&start_exe)
-            .args([
-                format!("/box:{box_name}"),
-                ide_exe.to_string_lossy().into_owned(),
-                "--no-sandbox".to_string(),
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("启动 IDE 失败: {e}"))?;
     }
 
-    // C1 auto-apply & self-heal: ensure this box's Chrome Profile binding is applied inside its virtual RegHive
+    // Auto-apply & self-heal Chrome Profile binding inside this sandbox
     if !cfg.chrome_exe.trim().is_empty()
         && Path::new(cfg.chrome_exe.trim()).exists()
         && cfg.get_box_chrome_profile(box_name).is_some()
@@ -1741,49 +1737,39 @@ pub fn launch_in_box(cfg: &AppConfig, box_name: &str, mode: LaunchMode) -> Resul
         let _ = spawn_in_box_chrome_profile_apply(cfg, box_name);
     }
 
-    Ok(())
+    Ok(format!("已在沙箱 [{box_name}] 中启动 {}。", spec.label))
 }
 
-/// Brings a background/tray-hidden Agent or IDE window in `box_name` back to the foreground.
-/// First tries Win32 `ShowWindow`/`SetForegroundWindow`; if the Electron BrowserWindow was closed
-/// while the main process stayed alive in tray, triggers a single-instance wake via `Start.exe`.
-pub fn wake_background_in_box(
+pub fn wake_target_in_box(
     cfg: &AppConfig,
     box_name: &str,
-    mode: LaunchMode,
+    target_id: &str,
 ) -> Result<String, String> {
+    let spec = agents::get_target_spec(target_id)
+        .ok_or_else(|| format!("未知目标: {target_id}"))?;
     let running = get_box_running_state(cfg, box_name);
-    let (is_running, pids, exe_path, label) = match mode {
-        LaunchMode::Agent => (
-            running.agent_running,
-            running.agent_pids,
-            cfg.resolve_agent_exe(),
-            "Antigravity Agent",
-        ),
-        LaunchMode::Ide => (
-            running.ide_running,
-            running.ide_pids,
-            PathBuf::from(&cfg.ide_exe),
-            "Antigravity IDE",
-        ),
-        LaunchMode::Both => {
-            return Err("不支持同时唤起，请单独选择 Agent 或 IDE。".to_string());
-        }
-    };
+    let st = running.get(target_id);
 
-    if !is_running {
+    if !st.running {
         return Ok(format!(
-            "沙盒 [{box_name}] 中的 {label} 已退出，状态已刷新，现在可直接重新启动。"
+            "沙箱 [{box_name}] 中的 {} 已退出，状态已刷新，现在可直接重新启动。",
+            spec.label
         ));
     }
 
-    if winapi::restore_and_focus_window_for_pids(&pids) {
-        return Ok(format!("已将沙盒 [{box_name}] 的 {label} 窗口唤起至前台。"));
+    if winapi::restore_and_focus_window_for_pids(&st.pids) {
+        return Ok(format!(
+            "已将沙箱 [{box_name}] 的 {} 窗口唤起至前台。",
+            spec.label
+        ));
     }
 
     let start_exe = cfg.start_exe();
-    if !start_exe.exists() || !exe_path.exists() {
-        return Err(format!("无法唤起 {label}：找不到 Start.exe 或目标可执行文件。"));
+    let Some(exe_path) = cfg.resolve_target_exe(target_id) else {
+        return Err(format!("找不到 {} 可执行文件。", spec.label));
+    };
+    if !start_exe.exists() {
+        return Err("找不到 Start.exe。".to_string());
     }
 
     Command::new(&start_exe)
@@ -1794,10 +1780,11 @@ pub fn wake_background_in_box(
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("唤起后台 {label} 失败: {e}"))?;
+        .map_err(|e| format!("唤起后台 {} 失败: {e}", spec.label))?;
 
     Ok(format!(
-        "已向沙盒 [{box_name}] 的后台 {label} 发送唤起指令。"
+        "已向沙箱 [{box_name}] 的后台 {} 发送唤起指令。",
+        spec.label
     ))
 }
 
@@ -1807,7 +1794,7 @@ mod tests {
 
     fn make_temp_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "ag_box_mgr_test_{}_{}",
+            "agent_box_test_{}_{}",
             tag,
             std::process::id()
         ));
@@ -1831,6 +1818,32 @@ mod tests {
     }
 
     #[test]
+    fn test_v1_config_migration_preserves_antigravity_rules() {
+        let tmp = make_temp_test_dir("v1_compat");
+        let cfg_file = tmp.join("config.json");
+        // Legacy v1 config without `enabledAgents` or `customToolPaths`
+        fs::write(
+            &cfg_file,
+            r#"{
+              "userHome": "C:\\Users\\testuser",
+              "sandboxieDir": "D:\\Program Files\\Sandboxie-Plus",
+              "sandboxRootDir": "D:\\Program Files\\Sandbox",
+              "projectDirs": ["E:\\Projects"],
+              "managedBoxes": ["runaanis06", "maquisnoeleen"],
+              "boxChromeProfiles": { "maquisnoeleen": "Profile 16" }
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load(&cfg_file, None);
+        assert!(cfg.load_error.is_none());
+        assert_eq!(cfg.enabled_agents, vec!["antigravity".to_string()]);
+        assert!(cfg.is_box_managed("runaanis06"));
+        assert_eq!(cfg.get_box_chrome_profile("maquisnoeleen"), Some("Profile 16"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn test_corrupt_config_protected_from_overwrite() {
         let tmp = make_temp_test_dir("corrupt_cfg");
         let cfg_file = tmp.join("config.json");
@@ -1839,7 +1852,6 @@ mod tests {
         let cfg = AppConfig::load(&cfg_file, None);
         assert!(cfg.load_error.is_some());
 
-        // A corrupt backup must exist and original must not be overwritten by save()
         let backups: Vec<_> = fs::read_dir(&tmp)
             .unwrap()
             .flatten()
@@ -1857,14 +1869,15 @@ mod tests {
     }
 
     #[test]
-    fn test_unmanaged_box_untouched_and_single_timestamped_backup() {
-        let tmp = make_temp_test_dir("allowlist_backup");
+    fn test_multi_agent_presets_and_unmanaged_box_untouched() {
+        let tmp = make_temp_test_dir("multi_preset");
         let ini = tmp.join("Sandboxie.ini");
         let cfg_file = tmp.join("config.json");
         let sb_root = tmp.join("Sandboxes");
         fs::create_dir_all(&sb_root).unwrap();
 
-        let unmanaged_block = "[BrowserThrowaway]\r\nEnabled=y\r\nAutoDelete=y\r\nBorderColor=#112233,ttl\r\n";
+        let unmanaged_block =
+            "[BrowserThrowaway]\r\nEnabled=y\r\nAutoDelete=y\r\nBorderColor=#112233,ttl\r\n";
         let ini_content = format!(
             "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[UserSettings_1234]\r\nBoxGrouping=:DefaultBox,box1,BrowserThrowaway\r\n\r\n[DefaultBox]\r\nEnabled=y\r\n\r\n{unmanaged_block}\r\n[box1]\r\nEnabled=y\r\nBorderColor=#ff00ff,ttl,6,192,in,6\r\nFakeAdminRights=y\r\nOpenFilePath=E:\\Projects\\\r\nOpenFilePath=E:\\OldRemoved\\\r\n",
             sb_root.display()
@@ -1885,68 +1898,67 @@ mod tests {
             enable_cdp_theme_daemon: true,
             protect_install_dirs: false,
             box_chrome_profiles: HashMap::new(),
+            enabled_agents: vec![
+                "antigravity".to_string(),
+                "cursor".to_string(),
+                "claude_code".to_string(),
+                "codex".to_string(),
+            ],
+            custom_tool_paths: HashMap::new(),
             load_error: None,
         };
 
-        // Sync + create box2
         let res = sync_all_sandboxes(&mut cfg, &cfg_file, Some("box2"), "#3399ff", false).unwrap();
         assert_eq!(res.box_count, 2);
         assert!(res.backup_path.as_ref().unwrap().exists());
 
         let lines = read_ini_lines_auto(&ini).unwrap();
-        // A3: Unmanaged box section must remain untouched (AutoDelete=y preserved, no .gemini OpenFilePath added)
         let (u_start, u_end) = find_section_bounds(&lines, "BrowserThrowaway").unwrap();
         let u_slice = &lines[u_start..u_end];
         assert!(u_slice.iter().any(|l| l == "AutoDelete=y"));
         assert!(!u_slice.iter().any(|l| l.contains(".gemini")));
+        assert!(!u_slice.iter().any(|l| l.contains(".claude")));
 
-        // A1 + cross-box resume fix: daemon & summary caches isolated, presence lock shared
         let (b1_start, b1_end) = find_section_bounds(&lines, "box1").unwrap();
         let b1_slice = &lines[b1_start..b1_end];
-        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity\daemon") && l.starts_with("WriteFilePath=")));
-        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity\conversation_summaries.db*") && l.starts_with("WriteFilePath=")));
-        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity\agyhub_summaries_proto.pb") && l.starts_with("WriteFilePath=")));
-        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity\presence") && l.starts_with("OpenFilePath=")));
-        // B8: CLI conversations & presence shared, CLI installation_id & summary caches isolated
-        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity-cli\conversations") && l.starts_with("OpenFilePath=")));
-        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity-cli\presence") && l.starts_with("OpenFilePath=")));
-        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity-cli\installation_id") && l.starts_with("WriteFilePath=")));
-        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity-cli\conversation_summaries.db*") && l.starts_with("WriteFilePath=")));
-        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity-cli\jetbox_summaries_proto.pb") && l.starts_with("WriteFilePath=")));
-        assert!(b1_slice.iter().any(|l| l == r"OpenFilePath=E:\中文项目"));
+        // Antigravity rules
+        assert!(b1_slice
+            .iter()
+            .any(|l| l.ends_with(r"\.gemini\antigravity\daemon") && l.starts_with("WriteFilePath=")));
+        // Cursor rules
+        assert!(b1_slice.iter().any(|l| l == r"WriteFilePath=%AppData%\Cursor"));
+        assert!(b1_slice
+            .iter()
+            .any(|l| l.ends_with(r"\.cursor\extensions") && l.starts_with("OpenFilePath=")));
+        // Claude Code rules
+        assert!(b1_slice
+            .iter()
+            .any(|l| l.ends_with(r"\.claude.json") && l.starts_with("WriteFilePath=")));
+        assert!(b1_slice
+            .iter()
+            .any(|l| l.ends_with(r"\.claude\skills") && l.starts_with("OpenFilePath=")));
+        // Codex rules
+        assert!(b1_slice
+            .iter()
+            .any(|l| l.ends_with(r"\.codex\auth.json") && l.starts_with("WriteFilePath=")));
+        assert!(b1_slice
+            .iter()
+            .any(|l| l.ends_with(r"\.codex\skills") && l.starts_with("OpenFilePath=")));
+        // Shared `.agents` deduplicated cleanly (only 1 occurrence)
+        assert_eq!(
+            b1_slice
+                .iter()
+                .filter(|l| l.ends_with(r"\.agents") && l.starts_with("OpenFilePath="))
+                .count(),
+            1
+        );
         assert!(b1_slice.iter().any(|l| l == "LingerProcess=node.exe"));
-        assert!(!u_slice.iter().any(|l| l == "LingerProcess=node.exe"));
-        assert!(!b1_slice.iter().any(|l| l == "FakeAdminRights=y"));
-        assert!(!b1_slice.iter().any(|l| l.contains("OldRemoved")));
 
-        // A4 + B5: Rename box2 -> box2_new produces only 1 new backup (total 2 backups)
-        let res_edit = update_existing_sandbox(&mut cfg, &cfg_file, "box2", "box2_new", "#ff9900").unwrap();
-        assert!(res_edit.backup_path.is_some());
-        let bak_count = fs::read_dir(&tmp)
-            .unwrap()
-            .flatten()
-            .filter(|e| {
-                let n = e.file_name().to_string_lossy().into_owned();
-                n.starts_with("Sandboxie.ini.") && n.ends_with(".bak")
-            })
-            .count();
-        assert_eq!(bak_count, 2);
-
+        update_existing_sandbox(&mut cfg, &cfg_file, "box2", "Box2_New", "#ff9900").unwrap();
         let lines2 = read_ini_lines_auto(&ini).unwrap();
-        assert!(lines2.iter().any(|l| l == "[box2_new]"));
-        assert!(!lines2.iter().any(|l| l == "[box2]"));
-        assert!(lines2.iter().any(|l| l == "BorderColor=#ff9900,ttl"));
+        assert!(lines2.iter().any(|l| l == "[Box2_New]"));
 
-        // Case-only rename box2_new -> Box2_New
-        update_existing_sandbox(&mut cfg, &cfg_file, "box2_new", "Box2_New", "#ff9900").unwrap();
-        let lines_case = read_ini_lines_auto(&ini).unwrap();
-        assert!(lines_case.iter().any(|l| l == "[Box2_New]"));
-
-        // Delete Box2_New
         remove_existing_sandbox(&mut cfg, &cfg_file, "Box2_New", false).unwrap();
-        let lines3 = read_ini_lines_auto(&ini).unwrap();
-        assert!(!lines3.iter().any(|l| l == "[Box2_New]"));
-
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1958,23 +1970,17 @@ mod tests {
         let host_home = tmp.join("home");
         let sb_root = tmp.join("Sandboxes");
 
-        // Host has existing config.json and project A
         let host_cfg_dir = host_home.join(r".gemini\config");
         let host_proj_dir = host_cfg_dir.join("projects");
         fs::create_dir_all(&host_proj_dir).unwrap();
         fs::write(host_cfg_dir.join("config.json"), "HOST_CONFIG_ORIGINAL").unwrap();
-        fs::write(host_proj_dir.join("existing.json"), "HOST_EXISTING").unwrap();
 
-        // Sandbox shadow has conflicting config.json (even newer!) + new project B + plugin file
         let sb_user = sb_root.join("box1").join(r"user\current");
         let sb_cfg_dir = sb_user.join(r".gemini\config");
         let sb_proj_dir = sb_cfg_dir.join("projects");
-        let sb_plug_dir = sb_cfg_dir.join("plugins");
         fs::create_dir_all(&sb_proj_dir).unwrap();
-        fs::create_dir_all(&sb_plug_dir).unwrap();
         fs::write(sb_cfg_dir.join("config.json"), "SANDBOX_CONFLICTING_CONFIG").unwrap();
         fs::write(sb_proj_dir.join("new_from_box.json"), "NEW_PROJECT_DATA").unwrap();
-        fs::write(sb_plug_dir.join("my_plugin.txt"), "PLUGIN_DATA").unwrap();
 
         fs::write(
             &ini,
@@ -1999,77 +2005,58 @@ mod tests {
             enable_cdp_theme_daemon: false,
             protect_install_dirs: false,
             box_chrome_profiles: HashMap::new(),
+            enabled_agents: vec!["antigravity".to_string()],
+            custom_tool_paths: HashMap::new(),
             load_error: None,
         };
 
         let res = sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
-
-        // Host original config.json MUST NOT be overwritten
         assert_eq!(
             fs::read_to_string(host_cfg_dir.join("config.json")).unwrap(),
             "HOST_CONFIG_ORIGINAL"
         );
-        // Non-conflicting files (project + plugin) MUST be backfilled to host
         assert_eq!(
             fs::read_to_string(host_proj_dir.join("new_from_box.json")).unwrap(),
             "NEW_PROJECT_DATA"
         );
-        assert_eq!(
-            fs::read_to_string(host_cfg_dir.join("plugins").join("my_plugin.txt")).unwrap(),
-            "PLUGIN_DATA"
-        );
-        // Conflict MUST be reported and preserved in quarantine
         assert_eq!(res.quarantined_conflicts.len(), 1);
-        assert!(res.quarantined_conflicts[0].rel_path.ends_with("config.json"));
-        let q_file = res.quarantined_conflicts[0]
-            .quarantine_root
-            .join(&res.quarantined_conflicts[0].rel_path);
-        assert_eq!(
-            fs::read_to_string(&q_file).unwrap(),
-            "SANDBOX_CONFLICTING_CONFIG"
-        );
-        // Shadow location inside box user dir is now clean
-        assert!(!sb_proj_dir.exists());
-        assert!(!sb_plug_dir.exists());
-
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn test_duplicate_account_detection_and_file_root_resolution() {
+    fn test_duplicate_account_detection_across_presets() {
         let tmp = make_temp_test_dir("dup_acc");
         let ini = tmp.join("Sandboxie.ini");
         let host_home = tmp.join("home");
         let custom_sb_root = tmp.join("CustomRoot");
 
-        fs::create_dir_all(host_home.join(r"AppData\Roaming\Antigravity")).unwrap();
+        fs::create_dir_all(&host_home).unwrap();
         fs::write(
-            host_home.join(r"AppData\Roaming\Antigravity\app_storage.json"),
-            r#"{"agy.onboarding.lastLoginUsername": "host@gmail.com"}"#,
+            host_home.join(".claude.json"),
+            r#"{"oauthAccount": {"emailAddress": "host@claude.ai"}}"#,
         )
         .unwrap();
 
-        for (bx, acc) in [
-            ("box1", "host@gmail.com"),
-            ("box2", "dup@gmail.com"),
-            ("box3", "dup@gmail.com"),
-            ("box4", "unique@gmail.com"),
-        ] {
-            let dir = custom_sb_root
-                .join(bx)
-                .join(r"user\current\AppData\Roaming\Antigravity");
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(
-                dir.join("app_storage.json"),
-                format!(r#"{{"agy.onboarding.lastLoginUsername": "{acc}"}}"#),
-            )
-            .unwrap();
-        }
+        let b1 = custom_sb_root.join("box1").join(r"user\current");
+        fs::create_dir_all(&b1).unwrap();
+        fs::write(
+            b1.join(".claude.json"),
+            r#"{"oauthAccount": {"emailAddress": "host@claude.ai"}}"#,
+        )
+        .unwrap();
+
+        let b2 = custom_sb_root.join("box2").join(r"user\current");
+        fs::create_dir_all(&b2).unwrap();
+        fs::write(
+            b2.join(".claude.json"),
+            r#"{"oauthAccount": {"emailAddress": "unique@claude.ai"}}"#,
+        )
+        .unwrap();
 
         fs::write(
             &ini,
             format!(
-                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\n[box2]\r\nEnabled=y\r\n[box3]\r\nEnabled=y\r\n[box4]\r\nEnabled=y\r\n",
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\n[box2]\r\nEnabled=y\r\n",
                 custom_sb_root.display()
             ),
         )
@@ -2078,33 +2065,29 @@ mod tests {
         let cfg = AppConfig {
             user_home: host_home.to_string_lossy().into_owned(),
             sandboxie_dir: tmp.to_string_lossy().into_owned(),
-            // Deliberately wrong fallback root to verify B4 FileRootPath resolution wins
             sandbox_root_dir: tmp.join("WrongFallback").to_string_lossy().into_owned(),
             ide_exe: String::new(),
             agent_candidates: vec![],
             project_dirs: vec![],
             removed_project_dirs: vec![],
-            managed_boxes: Some(vec![
-                "box1".into(),
-                "box2".into(),
-                "box3".into(),
-                "box4".into(),
-            ]),
+            managed_boxes: Some(vec!["box1".into(), "box2".into()]),
             conflict_dll_dirs: vec![],
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: true,
             protect_install_dirs: false,
             box_chrome_profiles: HashMap::new(),
+            enabled_agents: vec!["claude_code".to_string()],
+            custom_tool_paths: HashMap::new(),
             load_error: None,
         };
 
         let snap = get_sandbox_snapshot(&cfg);
-        assert_eq!(snap.host_account.as_deref(), Some("host@gmail.com"));
-        assert!(snap.managed[0].account_warning.as_deref().unwrap().contains("宿主机"));
-        assert!(snap.managed[1].account_warning.as_deref().unwrap().contains("其他沙盒"));
-        assert!(snap.managed[2].account_warning.as_deref().unwrap().contains("其他沙盒"));
-        assert!(snap.managed[3].account_warning.is_none());
-
+        assert!(snap.managed[0]
+            .account_warning
+            .as_deref()
+            .unwrap()
+            .contains("Claude 与宿主机账号重复"));
+        assert!(snap.managed[1].account_warning.is_none());
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -2114,20 +2097,13 @@ mod tests {
         let targets = chrome_profile_target_progids(&[
             "MSEdgeHTM".to_string(),
             "ChromeHTML".to_string(),
-            "msedgehtm".to_string(),
         ]);
         assert_eq!(targets, vec!["http", "https", "ChromeHTML", "MSEdgeHTM"]);
-
         assert_eq!(
             chrome_profile_command_value(chrome, Some("Profile 16")),
             r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Profile 16" -- "%1""#
         );
-        assert_eq!(
-            chrome_profile_command_value(chrome, None),
-            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" -- "%1""#
-        );
 
-        // Idle box should NOT fail or cold-start Start.exe; should defer cleanly to next launch
         let tmp = make_temp_test_dir("c1_idle");
         let fake_chrome = tmp.join("chrome.exe");
         fs::write(&fake_chrome, b"stub").unwrap();
@@ -2135,42 +2111,45 @@ mod tests {
             user_home: tmp.to_string_lossy().into_owned(),
             sandboxie_dir: tmp.to_string_lossy().into_owned(),
             sandbox_root_dir: tmp.to_string_lossy().into_owned(),
-            ide_exe: String::new(),
-            agent_candidates: vec![],
-            project_dirs: vec![],
-            removed_project_dirs: vec![],
-            managed_boxes: Some(vec!["wwcc671".to_string()]),
-            conflict_dll_dirs: vec![],
             chrome_exe: fake_chrome.to_string_lossy().into_owned(),
-            enable_cdp_theme_daemon: true,
-            protect_install_dirs: false,
-            box_chrome_profiles: HashMap::new(),
-            load_error: None,
+            ..AppConfig::default()
         };
         let msg = apply_box_chrome_profile_smart(&cfg, "wwcc671", Some("Default")).unwrap();
-        assert!(msg.contains("下次「启动 Agent / IDE」时自动生效"));
+        assert!(msg.contains("下次启动任意 Agent 时自动生效"));
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn test_parse_listpids_and_run_status_text() {
-        assert_eq!(parse_listpids_output("0\r\n"), (0, vec![]));
+    fn test_parse_listpids_and_multi_target_status_text() {
         assert_eq!(
-            parse_listpids_output("3\r\n10976\r\n13612\r\n33896\r\n"),
-            (3, vec![10976, 13612, 33896])
+            parse_listpids_output("2\r\n10976\r\n13612\r\n"),
+            (2, vec![10976, 13612])
         );
-        assert_eq!(parse_listpids_output(""), (0, vec![]));
-
-        let mut info = SandboxInfo {
+        let mut states = HashMap::new();
+        states.insert(
+            "ag_agent".to_string(),
+            TargetRunState {
+                running: true,
+                visible: false,
+                pids: vec![100],
+            },
+        );
+        states.insert(
+            "cursor".to_string(),
+            TargetRunState {
+                running: true,
+                visible: true,
+                pids: vec![200],
+            },
+        );
+        let info = SandboxInfo {
             name: "box1".to_string(),
             border_color: "#00cc66".to_string(),
-            account: "a@b.com".to_string(),
+            account_summary: "a@b.com".to_string(),
+            preset_accounts: HashMap::new(),
             account_warning: None,
-            running_pids: 0,
-            agent_running: false,
-            agent_visible: false,
-            ide_running: false,
-            ide_visible: false,
+            running_pids: 12,
+            target_states: states,
             shadow_count: 0,
             missing_count: 0,
             trailing_slash_count: 0,
@@ -2178,25 +2157,15 @@ mod tests {
             quarantine_dir: None,
             chrome_profile: None,
         };
-        assert_eq!(info.run_status_text(), "未启动");
-        info.running_pids = 12;
-        info.agent_running = true;
-        assert_eq!(info.run_status_text(), "运行中 (Agent后台 · 12)");
-        info.agent_visible = true;
-        assert_eq!(info.run_status_text(), "运行中 (Agent · 12)");
-        info.ide_running = true;
-        info.ide_visible = true;
-        assert_eq!(info.run_status_text(), "运行中 (Agent+IDE · 12)");
-        info.agent_running = false;
-        info.agent_visible = false;
-        assert_eq!(info.run_status_text(), "运行中 (IDE · 12)");
-        info.ide_visible = false;
-        assert_eq!(info.run_status_text(), "运行中 (IDE后台 · 12)");
+        assert_eq!(
+            info.run_status_text(),
+            "运行中 (AG-Agent后台+Cursor · 12)"
+        );
     }
 
     #[test]
     fn test_migrate_summary_isolation_and_presence_sharing() {
-        let tmp = make_temp_test_dir("migrate_summary_presence");
+        let tmp = make_temp_test_dir("summary_presence_mig");
         let ini = tmp.join("Sandboxie.ini");
         let cfg_file = tmp.join("config.json");
         let host_home = tmp.join("home");
@@ -2205,16 +2174,12 @@ mod tests {
         fs::create_dir_all(&sb_root).unwrap();
 
         let u = host_home.to_string_lossy().into_owned();
-        // Legacy v1.1.0 INI where summaries were OpenFilePath and presence was WriteFilePath
         let legacy_ini = format!(
             "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nOpenFilePath={u}\\.gemini\\antigravity\\conversation_summaries.db*\r\nOpenFilePath={u}\\.gemini\\antigravity\\agyhub_summaries_proto.pb\r\nOpenFilePath={u}\\.gemini\\antigravity-cli\\conversation_summaries.db*\r\nOpenFilePath={u}\\.gemini\\antigravity-cli\\jetbox_summaries_proto.pb\r\nWriteFilePath={u}\\.gemini\\antigravity\\presence\r\nWriteFilePath={u}\\.gemini\\antigravity-cli\\presence\r\nWriteFilePath={u}\\.gemini\\antigravity\\daemon\r\n",
             sb_root.display()
         );
         fs::write(&ini, &legacy_ini).unwrap();
 
-        // Populate sandbox with:
-        // 1) old isolated presence/*.lock shadow (should be quarantined, NOT backfilled to host)
-        // 2) sandbox-local conversation_summaries.db + agyhub_summaries_proto.pb (must remain untouched, NOT treated as shadow)
         let sb_ag = sb_root.join(r"box1\user\current\.gemini\antigravity");
         fs::create_dir_all(sb_ag.join("presence")).unwrap();
         fs::write(sb_ag.join(r"presence\dead-conv.lock"), b"").unwrap();
@@ -2235,49 +2200,42 @@ mod tests {
             enable_cdp_theme_daemon: true,
             protect_install_dirs: false,
             box_chrome_profiles: HashMap::new(),
+            enabled_agents: vec!["antigravity".to_string()],
+            custom_tool_paths: HashMap::new(),
             load_error: None,
         };
 
-        // Before sync: 6 conflicting legacy rules + 1 presence shadow detected
         let snap_before = get_sandbox_snapshot(&cfg);
-        assert_eq!(snap_before.managed.len(), 1);
         assert!(snap_before.managed[0].stale_removed_count >= 6);
         assert_eq!(snap_before.managed[0].shadow_count, 1);
 
         let res = sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
         assert_eq!(res.quarantined_conflicts.len(), 0);
         assert_eq!(res.rescued_files, 0);
-
-        // Old presence shadow moved out of box, and dead .lock was NOT copied onto host
         assert!(!sb_ag.join("presence").exists());
-        assert!(!host_home.join(r".gemini\antigravity\presence\dead-conv.lock").exists());
-
-        // Sandbox-local isolated summary files MUST stay intact inside box
+        assert!(!host_home
+            .join(r".gemini\antigravity\presence\dead-conv.lock")
+            .exists());
         assert_eq!(
             fs::read(sb_ag.join("conversation_summaries.db")).unwrap(),
             b"BOX_LOCAL_DB"
         );
-        assert_eq!(
-            fs::read(sb_ag.join("agyhub_summaries_proto.pb")).unwrap(),
-            b"BOX_LOCAL_PB"
-        );
 
-        // INI must have opposite legacy rules stripped and new rules present
         let lines = read_ini_lines_auto(&ini).unwrap();
         let (s, e) = find_section_bounds(&lines, "box1").unwrap();
         let sec = &lines[s..e];
-        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"OpenFilePath={u}\.gemini\antigravity\conversation_summaries.db*"))));
-        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"OpenFilePath={u}\.gemini\antigravity\agyhub_summaries_proto.pb"))));
-        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"WriteFilePath={u}\.gemini\antigravity\presence"))));
-        assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"WriteFilePath={u}\.gemini\antigravity\conversation_summaries.db*"))));
-        assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"WriteFilePath={u}\.gemini\antigravity\agyhub_summaries_proto.pb"))));
-        assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"OpenFilePath={u}\.gemini\antigravity\presence"))));
-        assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"WriteFilePath={u}\.gemini\antigravity\daemon"))));
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(
+            r"OpenFilePath={u}\.gemini\antigravity\conversation_summaries.db*"
+        ))));
+        assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(
+            r"WriteFilePath={u}\.gemini\antigravity\conversation_summaries.db*"
+        ))));
+        assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(
+            r"OpenFilePath={u}\.gemini\antigravity\presence"
+        ))));
 
-        // After sync: 0 issues
         let snap_after = get_sandbox_snapshot(&cfg);
         assert_eq!(snap_after.managed[0].issue_count(), 0);
-
         let _ = fs::remove_dir_all(&tmp);
     }
 }

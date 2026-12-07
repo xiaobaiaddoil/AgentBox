@@ -212,4 +212,26 @@
 ### Notes
 - 改动文件清单：
   - `progress.md`: 记录宿主机验收通过与合入 `main`
-- 回滚方式：在 `main` 上执行 `git revert -m 1 <merge-commit>`
+- 回滚方式：在 `main` 上执行 `git revert -m 1 2a34ac0`
+
+## 2026-12-07 - Task: 项目重命名与泛化升级为 AgentBox v2.0.0 并合并至 `main`（合入 `feature/agentbox-v2` + 完整保留 `0f5be35` 隔离修复）
+
+### What was done
+- **项目重命名**：包名升级为 `agent-box` v2.0.0，成品可执行文件更名为 `AgentBox.exe`，窗口标题与单实例互斥锁统一更名为 `AgentBox`。
+- **声明式多 Agent 预设架构 (`src/agents.rs`)**：新增内置 6 套主流 AI Agent 预设——**Google Antigravity (Agent + IDE + CLI)、Cursor IDE、Windsurf IDE、Claude Code (CLI)、OpenAI Codex (CLI)、Gemini CLI**，统一声明共享路径、隔离路径、驻留回收进程、可执行文件自动探测（支持 PATH 查找）与只读账号识别探针。
+- **合并冲突无损融合**：合并 `feature/agentbox-v2` 与 `main` 上的 `2a34ac0`（`0f5be35`）时，完整保留 Antigravity 的「摘要运行态隔离 + `presence` 跨窗独占锁共享 + `conflicting_rule_keys` 冲突旧规则自动清理 + `.lock` 临时文件过滤」，并补齐对应回归单测。
+- **动态多目标引擎与文档**：支持 GUI 防双开/后台唤起、CLI 隔离 PowerShell 终端启动、v1→v2 `config.json` 无损兼容、新建 `README.md`（含 Sandboxie-Plus 致谢）并清理已合并分支。
+
+### Testing
+- `cargo test`（合并冲突解决后于 `main`）：**9 passed; 0 failed**（含 `test_migrate_summary_isolation_and_presence_sharing`、`test_v1_config_migration_preserves_antigravity_rules`、`test_multi_agent_presets_and_unmanaged_box_untouched`、`test_duplicate_account_detection_across_presets`）。
+- `cargo build --release`：**零错误、零警告**重新编译并部署含合并修复的 `AgentBox.exe`。
+
+### Notes
+- 改动文件清单：
+  - `Cargo.toml` & `Cargo.lock`: 重命名为 `agent-box` v2.0.0，二进制目标 `AgentBox`
+  - `src/agents.rs`: 新增 6 套主流 AI Agent 声明式预设（含合并后的摘要隔离与 `presence` 共享规则）
+  - `src/config.rs`: 新增 `enabledAgents` / `customToolPaths` 与 v1 无损兼容升级
+  - `src/sandboxie.rs`: 预设驱动的多目标同步、查重、GUI/CLI 启动、后台唤起、`conflicting_rule_keys` 清理与 `.lock` 过滤
+  - `src/main.rs` & `src/ui.rs`: 升级为 `AgentBox v2.0.0` 四标签页动态界面
+  - `README.md`, `config.example.json`, `docs/ARCHITECTURE_AND_GUIDE.md`, `progress.md`, `.agents/memory/`: 同步全部文档、日志与长期记忆
+- 回滚方式：在 `main` 上执行 `git revert -m 1 <merge-commit>` 或回退至合并前 `2a34ac0`

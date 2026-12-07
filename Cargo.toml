@@ -1,11 +1,11 @@
 [package]
-name = "antigravity-box-manager"
-version = "1.1.0"
+name = "agent-box"
+version = "2.0.0"
 edition = "2024"
-description = "Native Rust GUI manager and launcher for Sandboxie-Plus Antigravity multi-account isolation"
+description = "AgentBox: Zero-proxy multi-account AI Agent workspace manager powered by Sandboxie-Plus"
 
 [[bin]]
-name = "AntigravityBoxManager"
+name = "AgentBox"
 path = "src/main.rs"
 
 [dependencies]

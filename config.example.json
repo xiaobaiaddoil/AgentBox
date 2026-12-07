@@ -11,15 +11,22 @@
   ],
   "removedProjectDirs": [],
   "managedBoxes": [
-    "AG_Pro_1",
-    "AG_Pro_2"
+    "Account_1",
+    "Account_2"
   ],
   "conflictDllDirs": [],
   "chromeExe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
   "enableCdpThemeDaemon": true,
   "protectInstallDirs": true,
   "boxChromeProfiles": {
-    "AG_Pro_1": "Default",
-    "AG_Pro_2": "Profile 1"
-  }
+    "Account_1": "Default",
+    "Account_2": "Profile 1"
+  },
+  "enabledAgents": [
+    "antigravity",
+    "claude_code",
+    "codex",
+    "gemini_cli"
+  ],
+  "customToolPaths": {}
 }
