@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.png" alt="AgentBox Logo" width="112" height="112" />
+</p>
+
 # AgentBox
 
 > **纯本地、零反代（Zero-Proxy）的多账号 AI Agent 沙箱工作区管理器**  

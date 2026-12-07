@@ -235,3 +235,27 @@
   - `src/main.rs` & `src/ui.rs`: 升级为 `AgentBox v2.0.0` 四标签页动态界面
   - `README.md`, `config.example.json`, `docs/ARCHITECTURE_AND_GUIDE.md`, `progress.md`, `.agents/memory/`: 同步全部文档、日志与长期记忆
 - 回滚方式：在 `main` 上执行 `git revert -m 1 <merge-commit>` 或回退至合并前 `2a34ac0`
+
+## 2026-12-07 - Task: 设计并应用 AgentBox 软件图标（分支 `feature/app-icon`）
+
+### What was done
+- **视觉图标设计**：设计并生成面向 Windows 11 的 **AgentBox** 应用图标（深海军蓝圆角底板 + 青绿/电光蓝透明立体沙盒立方体 + 中心高亮 AI 四芒星），在深浅任务栏及 16x16~256x256 尺寸下均保持清晰锐利、无白边。
+- **多规格资产导出**：在 `assets/` 目录生成 `icon.png`（512×512 透明主图）、`icon.ico`（内置 16/24/32/48/64/128/256 七档标准 Windows 分辨率）与 `icon_64.rgba`（64×64 原始 RGBA，16 KB，零外部 crate 依赖）。
+- **EXE 资源与运行时窗口双端应用**：
+  - 新增 `assets/app.rc` 与 `build.rs`，编译期自动定位 Windows SDK `rc.exe`（GNU 目标回退 `windres`）将 `icon.ico` 与 `VERSIONINFO`（产品名、版本 `2.0.0.0`、文件说明）链接进 `AgentBox.exe`；
+  - 在 `src/main.rs` 新增 `load_app_icon()` 并在 `eframe::NativeOptions` 的 `ViewportBuilder` 中调用 `.with_icon(...)` 应用窗口标题栏与任务栏图标，同时补充单测 `app_icon_bytes_match_64x64_rgba`；
+  - 在 `README.md` 顶部引入 `assets/icon.png` 作为项目 Logo 展示。
+
+### Testing
+- `cargo test`：**10 passed; 0 failed**（零警告）。
+- `cargo build --release`：**零错误、零警告**完成编译，并部署新版 `AgentBox.exe` 至仓库根目录。
+- 通过 PowerShell `FileVersionInfo` 与 `System.Drawing.Icon::ExtractAssociatedIcon` 验证 `AgentBox.exe` 已成功嵌入图标与版本元数据。
+
+### Notes
+- 改动文件清单：
+  - `assets/icon.png`、`assets/icon.ico`、`assets/icon_64.rgba`、`assets/app.rc`
+  - `build.rs`
+  - `src/main.rs`
+  - `README.md`
+  - `progress.md`
+- 回滚方式：`git checkout main` 或 `git revert HEAD`
