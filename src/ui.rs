@@ -33,10 +33,15 @@ enum ModalState {
 
 enum WorkerEvent {
     SnapshotReady {
+        epoch: u64,
         cfg: AppConfig,
         snapshot: SandboxSnapshot,
         chrome_profiles: Vec<ChromeProfileInfo>,
         sync_path_fields: bool,
+    },
+    RunningPollReady {
+        epoch: u64,
+        states: HashMap<String, sandboxie::BoxRunningState>,
     },
     ActionFinished {
         status: String,
@@ -93,6 +98,7 @@ pub struct BoxManagerApp {
     // Async worker & polling state
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
+    config_epoch: u64,
     is_busy: bool,
     busy_label: String,
     refresh_in_flight: bool,
@@ -153,6 +159,7 @@ impl BoxManagerApp {
             selected_conflict_dir: None,
             tx,
             rx,
+            config_epoch: 0,
             is_busy: false,
             busy_label: String::new(),
             refresh_in_flight: false,
@@ -164,6 +171,10 @@ impl BoxManagerApp {
         app
     }
 
+    fn bump_config_epoch(&mut self) {
+        self.config_epoch = self.config_epoch.wrapping_add(1);
+    }
+
     fn spawn_refresh(&mut self, ctx: &egui::Context, sync_path_fields: bool) {
         if self.refresh_in_flight {
             return;
@@ -171,6 +182,7 @@ impl BoxManagerApp {
         self.refresh_in_flight = true;
         self.last_poll_at = Instant::now();
 
+        let epoch = self.config_epoch;
         let cfg_path = self.cfg_path.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
@@ -185,11 +197,36 @@ impl BoxManagerApp {
             let snapshot = sandboxie::get_sandbox_snapshot(&cfg);
             let chrome_profiles = crate::config::list_chrome_profiles(&cfg.user_home);
             let _ = tx.send(WorkerEvent::SnapshotReady {
+                epoch,
                 cfg,
                 snapshot,
                 chrome_profiles,
                 sync_path_fields,
             });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn spawn_running_poll(&mut self, ctx: &egui::Context) {
+        if self.refresh_in_flight || self.sandboxes.is_empty() {
+            return;
+        }
+        self.refresh_in_flight = true;
+        self.last_poll_at = Instant::now();
+
+        let epoch = self.config_epoch;
+        let cfg = self.cfg.clone();
+        let box_names: Vec<String> = self.sandboxes.iter().map(|s| s.name.clone()).collect();
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let mut states = HashMap::with_capacity(box_names.len());
+            for bn in box_names {
+                let st = sandboxie::get_box_running_state(&cfg, &bn);
+                states.insert(bn, st);
+            }
+            let _ = tx.send(WorkerEvent::RunningPollReady { epoch, states });
             ctx_clone.request_repaint();
         });
     }
@@ -254,17 +291,33 @@ impl BoxManagerApp {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 WorkerEvent::SnapshotReady {
+                    epoch,
                     cfg,
                     snapshot,
                     chrome_profiles,
                     sync_path_fields,
                 } => {
                     self.refresh_in_flight = false;
-                    self.apply_snapshot(cfg, snapshot, chrome_profiles, sync_path_fields);
-                    if self.status_text == "正在加载沙盒与 Agent 预设状态..." {
-                        self.status_text =
-                            "就绪：选择托管沙盒并启动对应 Agent，或在「适配 Agent 预设」勾选更多工具。"
-                                .to_string();
+                    if epoch == self.config_epoch {
+                        self.apply_snapshot(cfg, snapshot, chrome_profiles, sync_path_fields);
+                        if self.status_text == "正在加载沙盒与 Agent 预设状态..." {
+                            self.status_text =
+                                "就绪：选择托管沙盒并启动对应 Agent，或在「适配 Agent 预设」勾选更多工具。"
+                                    .to_string();
+                        }
+                    } else {
+                        self.spawn_refresh(ctx, false);
+                    }
+                }
+                WorkerEvent::RunningPollReady { epoch, mut states } => {
+                    self.refresh_in_flight = false;
+                    if epoch == self.config_epoch {
+                        for info in &mut self.sandboxes {
+                            if let Some(st) = states.remove(&info.name) {
+                                info.running_pids = st.total_pids;
+                                info.target_states = st.targets;
+                            }
+                        }
                     }
                 }
                 WorkerEvent::ActionFinished {
@@ -315,7 +368,8 @@ impl BoxManagerApp {
         }
 
         if let Ok(home) = std::env::var("USERPROFILE") {
-            if !home.trim().is_empty() {
+            if !home.trim().is_empty() && self.cfg.user_home != home {
+                self.bump_config_epoch();
                 self.cfg.user_home = home;
             }
         }
@@ -601,6 +655,7 @@ impl BoxManagerApp {
             self.modal = ModalState::ConfirmStartSbieSvc;
             return;
         }
+        self.bump_config_epoch();
         self.cfg
             .set_box_chrome_profile(&box_name, profile.as_deref());
         if self.cfg.load_error.is_none() {
@@ -710,9 +765,10 @@ impl eframe::App for BoxManagerApp {
         if !self.is_busy
             && !self.refresh_in_flight
             && matches!(self.modal, ModalState::None)
+            && !self.sandboxes.is_empty()
             && self.last_poll_at.elapsed() >= Duration::from_millis(1500)
         {
-            self.spawn_refresh(ctx, false);
+            self.spawn_running_poll(ctx);
         }
 
         if self.is_busy || self.refresh_in_flight {
@@ -1102,9 +1158,11 @@ impl BoxManagerApp {
                         .on_hover_text(
                             "开启时会传入 --remote-debugging-port=0 并同沙盒拉起主题/汉化/统计守护进程。\n注意：CDP 端口在本机无鉴权，如需更严格隔离可取消勾选。",
                         );
-                        if self.cfg.enable_cdp_theme_daemon != prev && self.cfg.load_error.is_none()
-                        {
-                            let _ = self.cfg.save(&self.cfg_path);
+                        if self.cfg.enable_cdp_theme_daemon != prev {
+                            self.bump_config_epoch();
+                            if self.cfg.load_error.is_none() {
+                                let _ = self.cfg.save(&self.cfg_path);
+                            }
                         }
                     });
                     ui.add_space(6.0);
@@ -1262,6 +1320,7 @@ impl BoxManagerApp {
                             if !enabled && self.cfg.enabled_agents.len() <= 1 {
                                 self.status_text = "至少保留启用 1 个 Agent 预设。".to_string();
                             } else {
+                                self.bump_config_epoch();
                                 self.cfg.set_agent_enabled(preset.id, enabled);
                                 match self.cfg.save(&self.cfg_path) {
                                     Ok(()) => {
@@ -1335,12 +1394,16 @@ impl BoxManagerApp {
                                         };
                                         if let Some(p) = dlg.pick_file() {
                                             let path_str = p.to_string_lossy().into_owned();
+                                            self.bump_config_epoch();
                                             self.cfg
                                                 .custom_tool_paths
                                                 .insert(target.id.to_string(), path_str.clone());
                                             if target.id == "ag_ide" {
                                                 self.cfg.ide_exe = path_str.clone();
                                             } else if target.id == "ag_agent" {
+                                                self.cfg
+                                                    .agent_candidates
+                                                    .retain(|x| !x.eq_ignore_ascii_case(&path_str));
                                                 self.cfg.agent_candidates.insert(0, path_str.clone());
                                             }
                                             match self.cfg.save(&self.cfg_path) {
@@ -1448,11 +1511,10 @@ impl BoxManagerApp {
                             if target.is_empty() {
                                 return;
                             }
-                            if !sandboxie::is_valid_box_name(&new_n) {
+                            if let Err(msg) = sandboxie::validate_box_name_for_manage(&new_n) {
                                 self.modal = ModalState::Alert {
                                     title: "名称格式提示".to_string(),
-                                    message: "沙盒名称请使用 2-32 位英文字母、数字或下划线。"
-                                        .to_string(),
+                                    message: msg,
                                 };
                             } else if !sandboxie::is_valid_hex_color(&hex) {
                                 self.modal = ModalState::Alert {
@@ -1482,6 +1544,7 @@ impl BoxManagerApp {
                         {
                             let target = self.edit_target_box.clone();
                             if !target.is_empty() {
+                                self.bump_config_epoch();
                                 self.cfg.remove_managed_box(&target);
                                 if let Err(e) = self.cfg.save(&self.cfg_path) {
                                     self.status_text = e;
@@ -1635,10 +1698,10 @@ impl BoxManagerApp {
                         .clicked()
                         {
                             let name = self.create_box_name.trim().to_string();
-                            if !sandboxie::is_valid_box_name(&name) {
+                            if let Err(msg) = sandboxie::validate_box_name_for_manage(&name) {
                                 self.modal = ModalState::Alert {
                                     title: "名称格式提示".to_string(),
-                                    message: "沙盒名称请使用 2-32 位英文字母、数字或下划线 (例如: pro_account5)。".to_string(),
+                                    message: msg,
                                 };
                             } else {
                                 let col = self.create_box_color.clone();
@@ -1671,6 +1734,7 @@ impl BoxManagerApp {
                     ui.horizontal_wrapped(|ui| {
                         for ub in unmanaged_clone {
                             if ui.button(format!("+ 纳入管理: {ub}")).clicked() {
+                                self.bump_config_epoch();
                                 self.cfg.add_managed_box(&ub);
                                 if let Err(e) = self.cfg.save(&self.cfg_path) {
                                     self.status_text = e;
@@ -1731,6 +1795,7 @@ impl BoxManagerApp {
                                 .iter()
                                 .any(|d| d.eq_ignore_ascii_case(&chosen))
                             {
+                                self.bump_config_epoch();
                                 self.cfg.project_dirs.push(chosen.clone());
                                 self.cfg
                                     .removed_project_dirs
@@ -1753,6 +1818,7 @@ impl BoxManagerApp {
                     {
                         if let Some(idx) = self.selected_proj_dir {
                             if idx < self.cfg.project_dirs.len() {
+                                self.bump_config_epoch();
                                 let removed = self.cfg.project_dirs.remove(idx);
                                 if !self
                                     .cfg
@@ -1859,6 +1925,7 @@ impl BoxManagerApp {
                     if styled_btn(ui, "保存路径与安全设置", egui::Color32::from_rgb(37, 99, 235))
                         .clicked()
                     {
+                        self.bump_config_epoch();
                         self.cfg.sandboxie_dir =
                             self.path_sbie_dir.trim().trim_end_matches('\\').to_string();
                         self.cfg.sandbox_root_dir =
@@ -1940,7 +2007,11 @@ impl BoxManagerApp {
                                 .iter()
                                 .any(|d| d.eq_ignore_ascii_case(&chosen))
                             {
+                                self.bump_config_epoch();
                                 self.cfg.conflict_dll_dirs.push(chosen.clone());
+                                self.cfg
+                                    .removed_conflict_dll_dirs
+                                    .retain(|d| !d.eq_ignore_ascii_case(&chosen));
                                 match self.cfg.save(&self.cfg_path) {
                                     Ok(()) => {
                                         self.spawn_refresh(ctx, false);
@@ -1958,12 +2029,23 @@ impl BoxManagerApp {
                     {
                         if let Some(idx) = self.selected_conflict_dir {
                             if idx < self.cfg.conflict_dll_dirs.len() {
+                                self.bump_config_epoch();
                                 let removed = self.cfg.conflict_dll_dirs.remove(idx);
+                                if !self
+                                    .cfg
+                                    .removed_conflict_dll_dirs
+                                    .iter()
+                                    .any(|d| d.eq_ignore_ascii_case(&removed))
+                                {
+                                    self.cfg.removed_conflict_dll_dirs.push(removed.clone());
+                                }
                                 self.selected_conflict_dir = None;
                                 match self.cfg.save(&self.cfg_path) {
                                     Ok(()) => {
                                         self.spawn_refresh(ctx, false);
-                                        self.status_text = format!("已移除冲突屏蔽目录 [{removed}]。");
+                                        self.status_text = format!(
+                                            "已标记移除冲突屏蔽目录 [{removed}]，请点击「一键同步托管配置」从托管沙盒中清理。"
+                                        );
                                     }
                                     Err(e) => self.status_text = e,
                                 }
@@ -2128,6 +2210,7 @@ impl BoxManagerApp {
                             )
                             .clicked()
                             {
+                                self.bump_config_epoch();
                                 self.cfg.load_error = None;
                                 match self.cfg.save(&self.cfg_path) {
                                     Ok(()) => {

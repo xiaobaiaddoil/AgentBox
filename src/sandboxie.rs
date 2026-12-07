@@ -148,6 +148,19 @@ pub fn is_system_section(name: &str) -> bool {
         || name.to_ascii_lowercase().starts_with("template")
 }
 
+pub fn validate_box_name_for_manage(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if !is_valid_box_name(trimmed) {
+        return Err("沙盒名称请使用 2-32 位英文字母、数字或下划线。".to_string());
+    }
+    if is_system_section(trimmed) {
+        return Err(format!(
+            "名称 [{trimmed}] 为 Sandboxie 系统保留段名，不能用于新建或重命名托管沙盒。"
+        ));
+    }
+    Ok(())
+}
+
 pub fn normalize_rule_key(line: &str) -> String {
     let t = line.trim();
     if let Some((k, v)) = t.split_once('=') {
@@ -261,7 +274,7 @@ fn conflicting_rule_keys(req_open: &[String], req_write: &[String]) -> HashSet<S
     keys
 }
 
-fn is_safe_install_dir(dir: &Path) -> bool {
+fn is_safe_install_dir(dir: &Path, user_home: &str) -> bool {
     if !dir.is_dir() {
         return false;
     }
@@ -270,11 +283,18 @@ fn is_safe_install_dir(dir: &Path) -> bool {
         return false;
     }
     let lower = s.to_ascii_lowercase();
-    // Never mark OS/Program roots or shared Node/CLI bin directories as ReadFilePath
+    let home_norm = user_home.trim().trim_end_matches('\\').to_ascii_lowercase();
+    if !home_norm.is_empty() && lower == home_norm {
+        return false;
+    }
+    // Never mark OS/Program roots, user profile/desktop/downloads, or shared Node/CLI bin directories as ReadFilePath
     if lower.ends_with(r":\windows")
         || lower.ends_with(r":\program files")
         || lower.ends_with(r":\program files (x86)")
         || lower.ends_with(r"\programs")
+        || lower.ends_with(r"\desktop")
+        || lower.ends_with(r"\downloads")
+        || lower.ends_with(r"\documents")
         || lower.ends_with(r"\nodejs")
         || lower.ends_with(r"\npm")
         || lower.ends_with(r"\bin")
@@ -299,7 +319,7 @@ pub fn required_read_paths(cfg: &AppConfig) -> Vec<String> {
             }
             if let Some(exe_path) = cfg.resolve_target_exe(target.id) {
                 if let Some(parent) = exe_path.parent() {
-                    if is_safe_install_dir(parent) {
+                    if is_safe_install_dir(parent, &cfg.user_home) {
                         let s = parent.to_string_lossy().trim_end_matches('\\').to_string();
                         if seen.insert(s.to_ascii_lowercase()) {
                             out.push(s);
@@ -313,24 +333,116 @@ pub fn required_read_paths(cfg: &AppConfig) -> Vec<String> {
     out
 }
 
+fn normalize_closed_dll_rule(dir: &str) -> Option<String> {
+    let trimmed = dir
+        .trim()
+        .trim_end_matches('\\')
+        .trim_end_matches('*')
+        .trim_end_matches('\\');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!(r"{trimmed}\*"))
+    }
+}
+
 pub fn required_closed_paths(cfg: &AppConfig) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for dir in &cfg.conflict_dll_dirs {
-        let trimmed = dir
-            .trim()
-            .trim_end_matches('\\')
-            .trim_end_matches('*')
-            .trim_end_matches('\\');
-        if trimmed.is_empty() {
-            continue;
-        }
-        let rule = format!(r"{trimmed}\*");
-        if seen.insert(rule.to_ascii_lowercase()) {
-            out.push(rule);
+        if let Some(rule) = normalize_closed_dll_rule(dir) {
+            if seen.insert(rule.to_ascii_lowercase()) {
+                out.push(rule);
+            }
         }
     }
     out
+}
+
+fn stale_managed_rule_keys(
+    cfg: &AppConfig,
+    req_open: &[String],
+    req_write: &[String],
+    req_read: &[String],
+    req_closed: &[String],
+    req_linger: &[String],
+) -> HashSet<String> {
+    let mut active_keys = HashSet::new();
+    for p in req_open {
+        active_keys.insert(normalize_rule_key(&format!("OpenFilePath={p}")));
+    }
+    for p in req_write {
+        active_keys.insert(normalize_rule_key(&format!("WriteFilePath={p}")));
+    }
+    for p in req_read {
+        active_keys.insert(normalize_rule_key(&format!("ReadFilePath={p}")));
+    }
+    for p in req_closed {
+        active_keys.insert(normalize_rule_key(&format!("ClosedFilePath={p}")));
+    }
+    for lp in req_linger {
+        active_keys.insert(normalize_rule_key(&format!("LingerProcess={lp}")));
+    }
+
+    let mut stale = HashSet::new();
+    let mut insert_if_inactive = |line: String| {
+        let nk = normalize_rule_key(&line);
+        if !active_keys.contains(&nk) {
+            stale.insert(nk);
+        }
+    };
+
+    for rp in &cfg.removed_project_dirs {
+        let t = rp.trim();
+        if !t.is_empty() {
+            insert_if_inactive(format!("OpenFilePath={t}"));
+        }
+    }
+    for rc in &cfg.removed_conflict_dll_dirs {
+        if let Some(rule) = normalize_closed_dll_rule(rc) {
+            insert_if_inactive(format!("ClosedFilePath={rule}"));
+        }
+    }
+
+    let u = cfg.user_home.trim_end_matches('\\');
+    let enabled_ids: HashSet<&str> = enabled_presets(cfg).into_iter().map(|p| p.id).collect();
+    for preset in BUILTIN_PRESETS {
+        if enabled_ids.contains(preset.id) {
+            continue;
+        }
+        for rel in preset.shared_user_rel_paths {
+            insert_if_inactive(format!(r"OpenFilePath={u}\{rel}"));
+        }
+        for rel in preset.isolated_user_rel_paths {
+            insert_if_inactive(format!(r"WriteFilePath={u}\{rel}"));
+        }
+        for raw in preset.isolated_raw_paths {
+            insert_if_inactive(format!("WriteFilePath={raw}"));
+        }
+        for lp in preset.linger_processes {
+            insert_if_inactive(format!("LingerProcess={lp}"));
+        }
+    }
+
+    if !cfg.protect_install_dirs {
+        for preset in BUILTIN_PRESETS {
+            for target in preset.targets {
+                if !matches!(target.kind, TargetKind::ElectronGui { .. }) {
+                    continue;
+                }
+                if let Some(exe_path) = cfg.resolve_target_exe(target.id) {
+                    if let Some(parent) = exe_path.parent() {
+                        if is_safe_install_dir(parent, &cfg.user_home) {
+                            let s = parent.to_string_lossy().trim_end_matches('\\').to_string();
+                            insert_if_inactive(format!("ReadFilePath={s}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    stale
 }
 
 pub fn read_ini_lines_auto(ini_path: &Path) -> Result<Vec<String>, String> {
@@ -490,10 +602,15 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
     result
 }
 
-pub fn resolve_box_data_dir(cfg: &AppConfig, lines: &[String], box_name: &str) -> PathBuf {
+fn resolve_box_data_dir_with_section(
+    cfg: &AppConfig,
+    lines: &[String],
+    section_name: &str,
+    sandbox_var: &str,
+) -> PathBuf {
     let mut raw_root: Option<String> = None;
 
-    if let Some((start, end)) = find_section_bounds(lines, box_name) {
+    if let Some((start, end)) = find_section_bounds(lines, section_name) {
         for line in &lines[start + 1..end] {
             let t = line.trim();
             if let Some((k, v)) = t.split_once('=') {
@@ -520,7 +637,7 @@ pub fn resolve_box_data_dir(cfg: &AppConfig, lines: &[String], box_name: &str) -
     }
 
     if let Some(template) = raw_root {
-        let mut expanded = replace_case_insensitive(&template, "%SANDBOX%", box_name);
+        let mut expanded = replace_case_insensitive(&template, "%SANDBOX%", sandbox_var);
         if let Ok(user) = std::env::var("USERNAME") {
             expanded = replace_case_insensitive(&expanded, "%USER%", &user);
         }
@@ -532,7 +649,11 @@ pub fn resolve_box_data_dir(cfg: &AppConfig, lines: &[String], box_name: &str) -
         }
     }
 
-    Path::new(&cfg.sandbox_root_dir).join(box_name)
+    Path::new(&cfg.sandbox_root_dir).join(sandbox_var)
+}
+
+pub fn resolve_box_data_dir(cfg: &AppConfig, lines: &[String], box_name: &str) -> PathBuf {
+    resolve_box_data_dir_with_section(cfg, lines, box_name, box_name)
 }
 
 pub fn parse_listpids_output(text: &str) -> (usize, Vec<u32>) {
@@ -769,6 +890,14 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
     let req_closed = required_closed_paths(cfg);
     let req_linger = required_linger_processes(cfg);
     let conflict_keys = conflicting_rule_keys(&req_open, &req_write);
+    let stale_keys = stale_managed_rule_keys(
+        cfg,
+        &req_open,
+        &req_write,
+        &req_read,
+        &req_closed,
+        &req_linger,
+    );
     let shadow_checks = shadow_check_rel_paths_for_cfg(cfg);
 
     let mut managed = Vec::new();
@@ -794,8 +923,10 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
 
         for bl in &box_lines {
             if let Some(rest) = bl.strip_prefix("BorderColor=") {
-                if rest.len() >= 7 && is_valid_hex_color(&rest[..7]) {
-                    color = rest[..7].to_string();
+                if let Some(hex) = rest.get(..7) {
+                    if is_valid_hex_color(hex) {
+                        color = hex.to_string();
+                    }
                 }
             }
             if let Some(rest) = bl.strip_prefix("OpenFilePath=") {
@@ -837,15 +968,13 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
         }
 
         let mut stale_removed_count = 0usize;
-        for rp in &cfg.removed_project_dirs {
-            if !rp.trim().is_empty()
-                && norm_set.contains(&normalize_rule_key(&format!("OpenFilePath={rp}")))
-            {
+        for sk in &stale_keys {
+            if norm_set.contains(sk) {
                 stale_removed_count += 1;
             }
         }
         for ck in &conflict_keys {
-            if norm_set.contains(ck) {
+            if !stale_keys.contains(ck) && norm_set.contains(ck) {
                 stale_removed_count += 1;
             }
         }
@@ -1155,7 +1284,18 @@ fn apply_sync_rules_in_memory(
 
     let req_open = required_open_paths(cfg);
     let req_write = required_write_paths(cfg);
+    let req_read = required_read_paths(cfg);
+    let req_closed = required_closed_paths(cfg);
+    let req_linger = required_linger_processes(cfg);
     let conflict_keys = conflicting_rule_keys(&req_open, &req_write);
+    let stale_keys = stale_managed_rule_keys(
+        cfg,
+        &req_open,
+        &req_write,
+        &req_read,
+        &req_closed,
+        &req_linger,
+    );
 
     let mut req_entries: Vec<String> = vec![
         "UseFileDeleteV2=y".to_string(),
@@ -1170,14 +1310,14 @@ fn apply_sync_rules_in_memory(
     for p in &req_write {
         req_entries.push(format!("WriteFilePath={p}"));
     }
-    for p in required_read_paths(cfg) {
+    for p in &req_read {
         req_entries.push(format!("ReadFilePath={p}"));
     }
-    for p in required_closed_paths(cfg) {
+    for p in &req_closed {
         req_entries.push(format!("ClosedFilePath={p}"));
     }
     req_entries.push("BreakoutProcess=chrome.exe".to_string());
-    for lp in required_linger_processes(cfg) {
+    for lp in &req_linger {
         req_entries.push(format!("LingerProcess={lp}"));
     }
 
@@ -1191,13 +1331,6 @@ fn apply_sync_rules_in_memory(
     .into_iter()
     .collect();
 
-    let removed_keys: HashSet<String> = cfg
-        .removed_project_dirs
-        .iter()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| normalize_rule_key(&format!("OpenFilePath={s}")))
-        .collect();
-
     for box_name in managed_names {
         let Some((start_idx, mut end_idx)) = find_section_bounds(lines, box_name) else {
             continue;
@@ -1210,13 +1343,12 @@ fn apply_sync_rules_in_memory(
             let mut raw = lines[i].trim().to_string();
 
             if let Some(rest) = raw.strip_prefix("BorderColor=") {
-                if rest.len() > 11
-                    && is_valid_hex_color(&rest[..7])
-                    && rest[7..].starts_with(",ttl,")
-                {
-                    let fixed = format!("BorderColor={},ttl", &rest[..7]);
-                    lines[i] = fixed.clone();
-                    raw = fixed;
+                if let (Some(hex), Some(tail)) = (rest.get(..7), rest.get(7..)) {
+                    if rest.len() > 11 && is_valid_hex_color(hex) && tail.starts_with(",ttl,") {
+                        let fixed = format!("BorderColor={hex},ttl");
+                        lines[i] = fixed.clone();
+                        raw = fixed;
+                    }
                 }
             } else if let Some(rest) = raw.strip_prefix("OpenFilePath=") {
                 let stripped = rest.trim_end_matches('\\');
@@ -1229,7 +1361,7 @@ fn apply_sync_rules_in_memory(
 
             let nk = normalize_rule_key(&raw);
             if bad_keys.contains(nk.as_str())
-                || removed_keys.contains(&nk)
+                || stale_keys.contains(&nk)
                 || conflict_keys.contains(&nk)
             {
                 lines.remove(i);
@@ -1272,6 +1404,13 @@ pub fn sync_all_sandboxes(
 
     let mut lines = read_ini_lines_auto(&ini_path)?;
     ensure_managed_boxes_migrated(cfg, cfg_path, &lines);
+
+    if let Some(new_name) = new_box_name {
+        let new_name = new_name.trim();
+        if !new_name.is_empty() {
+            validate_box_name_for_manage(new_name)?;
+        }
+    }
 
     let backup_path = backup_ini_timestamped(&ini_path)?;
 
@@ -1320,8 +1459,12 @@ pub fn sync_all_sandboxes(
     apply_sync_rules_in_memory(&mut lines, cfg, &managed_names);
     write_ini_lines_atomic(&ini_path, &lines)?;
 
-    if !cfg.removed_project_dirs.is_empty() || new_box_name.is_some() {
+    if !cfg.removed_project_dirs.is_empty()
+        || !cfg.removed_conflict_dll_dirs.is_empty()
+        || new_box_name.is_some()
+    {
         cfg.removed_project_dirs.clear();
+        cfg.removed_conflict_dll_dirs.clear();
         if cfg.load_error.is_none() {
             let _ = cfg.save(cfg_path);
         }
@@ -1365,14 +1508,19 @@ pub fn update_existing_sandbox(
     let full_rename = !renamed.is_empty() && !renamed.eq_ignore_ascii_case(target_box);
     let do_rename = full_rename || case_only_rename;
 
+    if do_rename {
+        validate_box_name_for_manage(renamed)?;
+    }
+
     if full_rename && find_section_bounds(&lines, renamed).is_some() {
         return Err(format!("目标名称 [{renamed}] 已存在，请换一个名称。"));
     }
 
     let old_dir = resolve_box_data_dir(cfg, &lines, target_box);
-    let new_dir = resolve_box_data_dir(
+    let new_dir = resolve_box_data_dir_with_section(
         cfg,
         &lines,
+        target_box,
         if do_rename { renamed } else { target_box },
     );
 
@@ -1437,6 +1585,7 @@ pub fn update_existing_sandbox(
 
     *cfg = cfg_updated;
     cfg.removed_project_dirs.clear();
+    cfg.removed_conflict_dll_dirs.clear();
     if cfg.load_error.is_none() {
         let _ = cfg.save(cfg_path);
     }
@@ -1550,6 +1699,7 @@ pub fn apply_chrome_profile_in_current_process(
 pub fn spawn_in_box_chrome_profile_apply(
     cfg: &AppConfig,
     box_name: &str,
+    wait_verify: bool,
 ) -> Result<Vec<String>, String> {
     let start_exe = cfg.start_exe();
     if !start_exe.exists() {
@@ -1573,11 +1723,37 @@ pub fn spawn_in_box_chrome_profile_apply(
         targets.join(","),
     ];
 
-    Command::new(&start_exe)
+    let mut child = Command::new(&start_exe)
         .args(&args)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("在沙箱 [{box_name}] 内拉起原生绑定写入器失败: {e}"))?;
+
+    if wait_verify {
+        let deadline = Instant::now() + Duration::from_millis(3000);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return Err(format!(
+                            "沙箱 [{box_name}] 内 Chrome Profile 绑定写入器执行失败 (退出码: {:?})。",
+                            status.code()
+                        ));
+                    }
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => {
+                    return Err(format!("等待沙箱 [{box_name}] 绑定写入器状态失败: {e}"));
+                }
+            }
+        }
+    }
 
     Ok(targets)
 }
@@ -1596,7 +1772,7 @@ pub fn apply_box_chrome_profile_smart(
     let is_running = get_box_running_pid_count(cfg, box_name) > 0;
 
     if is_running {
-        let targets = spawn_in_box_chrome_profile_apply(cfg, box_name)?;
+        let targets = spawn_in_box_chrome_profile_apply(cfg, box_name, true)?;
         let targets_str = targets.join(", ");
         match prof_clean {
             Some(prof) => Ok(format!(
@@ -1641,6 +1817,50 @@ pub fn test_box_chrome_breakout(cfg: &AppConfig, box_name: &str, url: &str) -> R
         .spawn()
         .map_err(|e| format!("触发沙箱内测试链接失败: {e}"))?;
     Ok(())
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn build_powershell_encoded_command(
+    box_name: &str,
+    short_tag: &str,
+    workdir: &Path,
+    cli_exe: &Path,
+) -> String {
+    let box_esc = box_name.replace('\'', "''");
+    let tag_esc = short_tag.replace('\'', "''");
+    let workdir_esc = workdir.to_string_lossy().replace('\'', "''");
+    let cli_esc = cli_exe.to_string_lossy().replace('\'', "''");
+    let ps_cmd = format!(
+        "$Host.UI.RawUI.WindowTitle = '[{box_esc}] {tag_esc}'; Set-Location -LiteralPath '{workdir_esc}'; & '{cli_esc}'"
+    );
+    let mut utf16le = Vec::with_capacity(ps_cmd.len() * 2);
+    for unit in ps_cmd.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_base64(&utf16le)
 }
 
 /// Launches any configured target (`ag_agent`, `ag_ide`, `cursor`, `windsurf`, `claude_cli`, `codex_cli`, `gemini_cli`)
@@ -1706,23 +1926,17 @@ pub fn launch_target_in_box(
             }
         }
         TargetKind::TerminalCli => {
-            let workdir = cfg
-                .default_cli_workdir()
-                .to_string_lossy()
-                .replace('\'', "''");
-            let cli_escaped = exe_path.to_string_lossy().replace('\'', "''");
-            let ps_cmd = format!(
-                "$Host.UI.RawUI.WindowTitle = '[{}] {}'; Set-Location -LiteralPath '{}'; & '{}'",
-                box_name, spec.short_tag, workdir, cli_escaped
-            );
+            let workdir = cfg.default_cli_workdir();
+            let encoded =
+                build_powershell_encoded_command(box_name, spec.short_tag, &workdir, &exe_path);
 
             Command::new(&start_exe)
                 .args([
                     format!("/box:{box_name}"),
                     "powershell.exe".to_string(),
                     "-NoExit".to_string(),
-                    "-Command".to_string(),
-                    ps_cmd,
+                    "-EncodedCommand".to_string(),
+                    encoded,
                 ])
                 .spawn()
                 .map_err(|e| format!("在沙箱终端中启动 {} 失败: {e}", spec.label))?;
@@ -1734,7 +1948,7 @@ pub fn launch_target_in_box(
         && Path::new(cfg.chrome_exe.trim()).exists()
         && cfg.get_box_chrome_profile(box_name).is_some()
     {
-        let _ = spawn_in_box_chrome_profile_apply(cfg, box_name);
+        let _ = spawn_in_box_chrome_profile_apply(cfg, box_name, false);
     }
 
     Ok(format!("已在沙箱 [{box_name}] 中启动 {}。", spec.label))
@@ -1894,6 +2108,7 @@ mod tests {
             removed_project_dirs: vec![r"E:\OldRemoved".to_string()],
             managed_boxes: Some(vec!["box1".to_string()]),
             conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![],
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: true,
             protect_install_dirs: false,
@@ -2001,6 +2216,7 @@ mod tests {
             removed_project_dirs: vec![],
             managed_boxes: Some(vec!["box1".to_string()]),
             conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![],
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: false,
             protect_install_dirs: false,
@@ -2072,6 +2288,7 @@ mod tests {
             removed_project_dirs: vec![],
             managed_boxes: Some(vec!["box1".into(), "box2".into()]),
             conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![],
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: true,
             protect_install_dirs: false,
@@ -2196,6 +2413,7 @@ mod tests {
             removed_project_dirs: vec![],
             managed_boxes: Some(vec!["box1".to_string()]),
             conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![],
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: true,
             protect_install_dirs: false,
@@ -2233,6 +2451,204 @@ mod tests {
         assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(
             r"OpenFilePath={u}\.gemini\antigravity\presence"
         ))));
+
+        let snap_after = get_sandbox_snapshot(&cfg);
+        assert_eq!(snap_after.managed[0].issue_count(), 0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn decode_base64_utf16le(b64: &str) -> String {
+        let mut bytes = Vec::new();
+        let mut buf: u32 = 0;
+        let mut bits: u8 = 0;
+        for b in b64.bytes() {
+            if b == b'=' {
+                break;
+            }
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => continue,
+            } as u32;
+            buf = (buf << 6) | val;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                bytes.push(((buf >> bits) & 0xFF) as u8);
+            }
+        }
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    #[test]
+    fn test_border_color_non_ascii_does_not_panic() {
+        let tmp = make_temp_test_dir("non_ascii_color");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let sb_root = tmp.join("Sandboxes");
+        fs::create_dir_all(&sb_root).unwrap();
+
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nBorderColor=测试非ASCII颜色值,ttl,6\r\n",
+                sb_root.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: tmp.join("home").to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            ide_exe: String::new(),
+            agent_candidates: vec![],
+            project_dirs: vec![],
+            removed_project_dirs: vec![],
+            managed_boxes: Some(vec!["box1".to_string()]),
+            conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![],
+            chrome_exe: String::new(),
+            enable_cdp_theme_daemon: false,
+            protect_install_dirs: false,
+            box_chrome_profiles: HashMap::new(),
+            enabled_agents: vec!["antigravity".to_string()],
+            custom_tool_paths: HashMap::new(),
+            load_error: None,
+        };
+
+        let snap = get_sandbox_snapshot(&cfg);
+        assert_eq!(snap.managed[0].border_color, "#00cc66");
+        sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_rename_box_with_section_file_root_and_reject_system_names() {
+        assert!(validate_box_name_for_manage("DefaultBox").is_err());
+        assert!(validate_box_name_for_manage("GlobalSettings").is_err());
+        assert!(validate_box_name_for_manage("UserSettings_123").is_err());
+        assert!(validate_box_name_for_manage("my_box_1").is_ok());
+
+        let tmp = make_temp_test_dir("sec_fileroot_rename");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let global_root = tmp.join("GlobalRoot");
+        let section_root = tmp.join("SectionCustomRoot");
+        fs::create_dir_all(section_root.join("box1").join("data")).unwrap();
+
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nFileRootPath={}\\%SANDBOX%\r\n",
+                global_root.display(),
+                section_root.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: tmp.join("home").to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: global_root.to_string_lossy().into_owned(),
+            ide_exe: String::new(),
+            agent_candidates: vec![],
+            project_dirs: vec![],
+            removed_project_dirs: vec![],
+            managed_boxes: Some(vec!["box1".to_string()]),
+            conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![],
+            chrome_exe: String::new(),
+            enable_cdp_theme_daemon: false,
+            protect_install_dirs: false,
+            box_chrome_profiles: HashMap::new(),
+            enabled_agents: vec!["antigravity".to_string()],
+            custom_tool_paths: HashMap::new(),
+            load_error: None,
+        };
+
+        assert!(sync_all_sandboxes(&mut cfg, &cfg_file, Some("DefaultBox"), "#00cc66", false).is_err());
+        assert!(update_existing_sandbox(&mut cfg, &cfg_file, "box1", "GlobalSettings", "#00cc66").is_err());
+
+        update_existing_sandbox(&mut cfg, &cfg_file, "box1", "box1_renamed", "#3399ff").unwrap();
+        assert!(!section_root.join("box1").exists());
+        assert!(section_root.join("box1_renamed").join("data").exists());
+        assert!(!global_root.join("box1_renamed").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_powershell_encoded_command_roundtrip() {
+        let workdir = Path::new(r"E:\Projects\My 'App' (v2)\src");
+        let cli = Path::new(r"C:\Program Files\NodeJS\claude.cmd");
+        let encoded = build_powershell_encoded_command("box'1", "Claude", workdir, cli);
+        assert!(!encoded.contains(' '));
+        assert!(!encoded.contains('"'));
+        let decoded = decode_base64_utf16le(&encoded);
+        assert!(decoded.contains("WindowTitle = '[box''1] Claude'"));
+        assert!(decoded.contains(r"Set-Location -LiteralPath 'E:\Projects\My ''App'' (v2)\src'"));
+        assert!(decoded.contains(r"& 'C:\Program Files\NodeJS\claude.cmd'"));
+    }
+
+    #[test]
+    fn test_cleanup_disabled_preset_and_removed_conflict_dir() {
+        let tmp = make_temp_test_dir("cleanup_disabled");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let host_home = tmp.join("home");
+        let sb_root = tmp.join("Sandboxes");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+
+        let u = host_home.to_string_lossy().into_owned();
+        let initial_ini = format!(
+            "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nWriteFilePath=%AppData%\\Cursor\r\nOpenFilePath={u}\\.cursor\\extensions\r\nOpenFilePath={u}\\.agents\r\nClosedFilePath=D:\\OS\\MacType\\*\r\n",
+            sb_root.display()
+        );
+        fs::write(&ini, initial_ini).unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: u.clone(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            ide_exe: String::new(),
+            agent_candidates: vec![],
+            project_dirs: vec![],
+            removed_project_dirs: vec![],
+            managed_boxes: Some(vec!["box1".to_string()]),
+            conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![r"D:\OS\MacType".to_string()],
+            chrome_exe: String::new(),
+            enable_cdp_theme_daemon: false,
+            protect_install_dirs: false,
+            box_chrome_profiles: HashMap::new(),
+            enabled_agents: vec!["antigravity".to_string()],
+            custom_tool_paths: HashMap::new(),
+            load_error: None,
+        };
+
+        let snap_before = get_sandbox_snapshot(&cfg);
+        assert!(snap_before.managed[0].stale_removed_count >= 3);
+
+        sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
+        assert!(cfg.removed_conflict_dll_dirs.is_empty());
+
+        let lines = read_ini_lines_auto(&ini).unwrap();
+        let (s, e) = find_section_bounds(&lines, "box1").unwrap();
+        let sec = &lines[s..e];
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case(r"WriteFilePath=%AppData%\Cursor")));
+        assert!(!sec.iter().any(|l| l.to_ascii_lowercase().contains(r"\.cursor\extensions")));
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case(r"ClosedFilePath=D:\OS\MacType\*")));
+        // `.agents` is shared by antigravity too, so it must stay!
+        assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"OpenFilePath={u}\.agents"))));
 
         let snap_after = get_sandbox_snapshot(&cfg);
         assert_eq!(snap_after.managed[0].issue_count(), 0);

@@ -137,6 +137,16 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
     // In-sandbox native Win32 Chrome Profile writer (zero reg.exe / temp files / UAC / space-splitting)
     if action == "apply-chrome-profile-in-box" {
         let cfg = AppConfig::load(&cfg_path, cli.user_home.as_deref());
+        if cfg.load_error.is_some()
+            && cli
+                .chrome
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return ExitCode::from(2);
+        }
         let box_name = cli.box_name.as_deref().unwrap_or("");
         let chrome = cli
             .chrome

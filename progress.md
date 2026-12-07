@@ -259,3 +259,33 @@
   - `README.md`
   - `progress.md`
 - 回滚方式：`git checkout main` 或 `git revert HEAD`
+
+## 2026-12-07 - Task: 修复代码审查 Blocking 与 Important 项（分支 `fix/code-review-hardening`）
+
+### What was done
+- **消除轮询并发覆盖 `self.cfg` 竞态并降耗（Blocking #1 + Important #4）**：
+  - 在 `src/ui.rs` 为 `BoxManagerApp` 新增单调递增 `config_epoch`，所有配置修改点均递增 `epoch`；`WorkerEvent::SnapshotReady` 携 `epoch` 回传，若已过期则丢弃并触发重刷，避免 1.5s 后台扫描将 UI 新改配置静默回滚；
+  - 新增轻量级 `WorkerEvent::RunningPollReady` 与 `spawn_running_poll`，将 1.5s 后台定时器改为仅轮询沙盒进程/窗口可见状态，不再每 1.5s 重读全量 `Sandboxie.ini`、Chrome `Local State` 与账号 JSON。
+- **CLI Agent 改用 PowerShell `-EncodedCommand`（Blocking #2）**：
+  - 在 `src/sandboxie.rs` 新增纯 Rust Base64 编码与 `build_powershell_encoded_command`，将工作目录切换与 CLI 启动命令以 UTF-16LE Base64 传入 `-EncodedCommand`，彻底规避 `Start.exe` 对含空格/引号参数的二次拆分与转义风险。
+- **Chrome Profile 沙盒内写入结果校验（Blocking #3）**：
+  - 为 `spawn_in_box_chrome_profile_apply` 增加 `wait_verify` 参数；界面点击「保存并应用绑定」时在运行中沙盒内轮询等待退出码（最长 3s），并在 `src/main.rs` 的 `apply-chrome-profile-in-box` 入口校验损坏配置保护（非零退出即向用户明确报错）。
+- **INI 解析防 panic、重命名边界与过时规则自动清理（Important #1/#2/#3/#5 + Minor #1）**：
+  - 修复 `src/sandboxie.rs` 中 `BorderColor=` 使用 `rest.get(..7)` / `rest.get(7..)`，消除非 ASCII 多字节字符切片 panic；
+  - 抽出 `resolve_box_data_dir_with_section`，重命名沙盒时优先继承原段级 `FileRootPath` 计算目标目录；新增 `validate_box_name_for_manage` 前后端统一拒绝 `DefaultBox` / `GlobalSettings` 等系统保留段名；
+  - 在 `src/config.rs` 新增 `removed_conflict_dll_dirs`，在 `src/sandboxie.rs` 新增 `stale_managed_rule_keys` 与同步后清空，使停用 Agent 预设、移除冲突 DLL 目录、关闭安装目录只读保护后能够真正从 `Sandboxie.ini` 清理旧规则；
+  - `is_safe_install_dir` 额外排除用户主目录、`Desktop`、`Downloads`、`Documents`；`ui.rs` 指定 `ag_agent` 路径时先去重再前置插入。
+
+### Testing
+- `cargo test`：**14 passed; 0 failed**（零警告，新增 `test_border_color_non_ascii_does_not_panic`、`test_rename_box_with_section_file_root_and_reject_system_names`、`test_powershell_encoded_command_roundtrip`、`test_cleanup_disabled_preset_and_removed_conflict_dir` 4 项回归测试）。
+- `cargo build --release`：**零错误、零警告**完成编译（生成 `target\release\AgentBox.exe`，`4,424,704` 字节）。
+- **部署提示**：尝试覆盖仓库根目录 `AgentBox.exe` 时因宿主机旧 `AgentBox.exe`（`4,395,008` 字节）正在运行中而报错占用；需用户关闭运行中的 `AgentBox.exe` 后重新复制覆盖即可生效。
+
+### Notes
+- 改动文件清单：
+  - `src/config.rs`: 新增 `removed_conflict_dll_dirs` 字段（`#[serde(default)]` 兼容旧配置）
+  - `src/sandboxie.rs`: 修复上述引擎并发/编码/校验/解析/清理问题并新增 4 个单元测试
+  - `src/main.rs`: `apply-chrome-profile-in-box` 损坏配置保护校验
+  - `src/ui.rs`: `config_epoch` 防覆盖竞态、1.5s 轻量运行态轮询、名称与冲突目录联动校验、`ag_agent` 去重
+  - `progress.md`: 追加本轮修复与验证日志
+- 回滚方式：`git checkout main` 或 `git revert HEAD`

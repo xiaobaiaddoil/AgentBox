@@ -55,6 +55,9 @@ pub struct AppConfig {
     #[serde(default = "default_conflict_dll_dirs")]
     pub conflict_dll_dirs: Vec<String>,
 
+    #[serde(default)]
+    pub removed_conflict_dll_dirs: Vec<String>,
+
     /// Detected/configured Chrome executable path
     #[serde(default = "default_chrome_exe")]
     pub chrome_exe: String,
@@ -188,6 +191,7 @@ impl Default for AppConfig {
             removed_project_dirs: Vec::new(),
             managed_boxes: None,
             conflict_dll_dirs: default_conflict_dll_dirs(),
+            removed_conflict_dll_dirs: Vec::new(),
             chrome_exe: default_chrome_exe(),
             enable_cdp_theme_daemon: true,
             protect_install_dirs: true,
