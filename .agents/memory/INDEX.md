@@ -9,3 +9,4 @@
 ## 记忆索引
 <!-- 新增笔记后在此追加条目，格式：- [YYYY-MM-DD - 主题](./notes/YYYY-MM-DD-topic.md)：一句话摘要 -->
 - [2026-12-06 - 架构审计与安全加固 (v1.1.0)](./notes/2026-12-06-audit-hardening.md)：托管白名单、daemon/presence 防串号隔离、无损隔离区迁移、无副作用同步与沙盒开发约束。
+- [2026-12-07 - 修正多开对话串跑：摘要运行态隔离与 presence 跨窗锁共享](./notes/2026-12-07-summary-isolation-presence-lock.md)：更正 `presence` 与 `conversation_summaries.db*`/`*_summaries_proto.pb` 的共享/隔离边界，阻止多开启动时跨账号自动续跑同一对话，并支持冲突旧规则自动清理。

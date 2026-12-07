@@ -171,3 +171,31 @@
 - 改动文件清单：
   - `progress.md`: 记录验收通过与合入 `main`
 - 回滚方式：在 `main` 上执行 `git revert -m 1 <merge-commit>`
+
+## 2026-12-07 - Task: 解决多开沙盒相同对话同时显示运行及双账号重复复跑问题（分支 `fix/isolate-summary-share-presence`）
+
+### What was done
+- **根因定位**：核查本机多沙盒 `language_server.log`、`conversation_summaries.db`、`presence/*.lock` 与 `language_server.exe` 调用链，证实两类配置错位：
+  1. `conversation_summaries.db*` 与 `agyhub_summaries_proto.pb`（及 CLI 同类摘要缓存）原先位于 `OpenFilePath`（多沙盒共享），导致沙盒 A 运行对话写入 `CASCADE_RUN_STATUS_RUNNING` 后，沙盒 B 启动时通过 `jetbox_summaries_store.Init -> InterruptedConversationIDs -> ResumeConversationsFromRestart` 将沙盒 A 正在运行的对话误判为“服务端崩溃中断”并自动以沙盒 B 的账号并发复跑（双账号真实发请求 + 并发写对话库）。
+  2. `.gemini\antigravity\presence`（及 CLI `presence`）原先被误归入 `WriteFilePath`（隔离），实际仅存放 0 字节 Windows 独占锁 `<conv_id>.lock`，不含任何账号/Token/端口；隔离它反而失效了 Antigravity 原生 `presenceTracker.acquire -> SetOpenElsewhere(true)` 跨窗占用保护。
+- **规则与迁移修复**（因主工作区正处于 `feature/agentbox-v2` 未提交状态，已通过独立 `git worktree` 从 `main` 切出 `fix/isolate-summary-share-presence` 实施修复，未触碰 `feature/agentbox-v2`）：
+  - 将 `.gemini\antigravity\{conversation_summaries.db*,agyhub_summaries_proto.pb}` 与 `.gemini\antigravity-cli\{conversation_summaries.db*,jetbox_summaries_proto.pb}` 从 `OpenFilePath` 调整为 `WriteFilePath`（隔离每沙盒运行态与断点续跑状态；历史对话仍通过共享 `conversations/` 自动索引）。
+  - 将 `.gemini\antigravity\presence` 与 `.gemini\antigravity-cli\presence` 从 `WriteFilePath` 调整为 `OpenFilePath`（恢复跨窗独占锁与 `OpenElsewhere` 检测），并更新影子检测清单与临时 `.lock` 回填过滤。
+  - 新增 `conflicting_rule_keys`：状态扫描（`get_sandbox_snapshot`）自动标出旧对立规则为待修复，同步（`apply_sync_rules_in_memory`）自动清除托管沙盒内的冲突旧规则，非托管沙盒保持逐字不变。
+  - 同步更新界面副标题、`docs/ARCHITECTURE_AND_GUIDE.md` 及 `.agents/memory/` 更正记录。
+
+### Testing
+- `cargo test`（于 `fix/isolate-summary-share-presence` worktree）：**8 passed; 0 failed**（更新旧单测并新增 `test_migrate_summary_isolation_and_presence_sharing`，覆盖 6 条对立旧规则检测与清理、`presence/*.lock` 隔离区迁移不回填宿主机、沙盒本地摘要库保留与同步后零告警）。
+- `cargo build --release`：**零错误、零警告**完成编译（`41.64s`）。
+- **验证缺口说明**：当前会话运行在 `kimberlycj354` 沙盒内（加载 `SbieDll.dll`），无法直接写入宿主机 `Sandboxie.ini` 并执行跨沙盒实机验证；需用户在宿主机关闭所有沙盒内 Antigravity 进程后运行新版 `AntigravityBoxManager.exe` 点击「一键同步托管配置」，再按 `docs/ARCHITECTURE_AND_GUIDE.md` 第 4 节第 2 项完成实机验收。
+
+### Notes
+- 改动文件清单：
+  - `src/sandboxie.rs`: 调整摘要缓存为 `WriteFilePath`、调整 `presence` 为 `OpenFilePath`、新增 `conflicting_rule_keys` 检测与同步清理、更新影子清单与 `.lock` 过滤，新增回归单测
+  - `src/ui.rs`: 更新首页副标题隔离说明文案
+  - `docs/ARCHITECTURE_AND_GUIDE.md`: 同步隔离/共享边界与宿主机验收清单
+  - `.agents/memory/notes/2026-12-07-summary-isolation-presence-lock.md` & `.agents/memory/INDEX.md`: 新增长期记忆更正记录（保留历史记录不改写）
+  - `progress.md`: 追加本轮修复与验证日志
+- 回滚方式：
+  - 源码回滚：`git checkout main` 或 `git revert HEAD`
+  - `Sandboxie.ini` 回滚：从 `D:\Program Files\Sandboxie-Plus\Sandboxie.ini.<时间戳>.bak` 覆盖恢复后执行 `Start.exe /reload`
