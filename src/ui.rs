@@ -847,7 +847,7 @@ impl eframe::App for BoxManagerApp {
                                 };
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "{host_info}托管白名单隔离 · 无损隔离区 · daemon/presence 隔离 · 项目/对话/CLI/插件共享"
+                                        "{host_info}托管白名单隔离 · 无损隔离区 · daemon/摘要状态隔离 · presence 跨窗锁共享 · 项目/对话/CLI/插件共享"
                                     ))
                                     .size(12.0)
                                     .color(egui::Color32::from_rgb(156, 163, 175)),

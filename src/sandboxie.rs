@@ -159,6 +159,7 @@ pub fn shadow_check_rel_paths() -> &'static [&'static str] {
         r".gemini\antigravity\conversations",
         r".gemini\antigravity\brain",
         r".gemini\antigravity\annotations",
+        r".gemini\antigravity\presence",
         r".gemini\antigravity\plugin_data",
         r".gemini\antigravity\sidecar_data",
         r".gemini\antigravity\theme-patch",
@@ -167,10 +168,7 @@ pub fn shadow_check_rel_paths() -> &'static [&'static str] {
         r".gemini\antigravity-cli\brain",
         r".gemini\antigravity-cli\annotations",
         r".gemini\antigravity-cli\implicit",
-        r".gemini\antigravity-cli\conversation_summaries.db",
-        r".gemini\antigravity-cli\conversation_summaries.db-shm",
-        r".gemini\antigravity-cli\conversation_summaries.db-wal",
-        r".gemini\antigravity-cli\jetbox_summaries_proto.pb",
+        r".gemini\antigravity-cli\presence",
         r".gemini\antigravity-cli\history.jsonl",
         r".gemini\antigravity-cli\settings.json",
         r".gemini\antigravity-ide",
@@ -180,10 +178,6 @@ pub fn shadow_check_rel_paths() -> &'static [&'static str] {
         r".antigravity-ide",
         r".gemini\config\config.json",
         r".gemini\config\mcp_config.json",
-        r".gemini\antigravity\agyhub_summaries_proto.pb",
-        r".gemini\antigravity\conversation_summaries.db",
-        r".gemini\antigravity\conversation_summaries.db-shm",
-        r".gemini\antigravity\conversation_summaries.db-wal",
         r".gemini\GEMINI.md",
         r".gemini\settings.json",
         r".gemini\projects.json",
@@ -205,19 +199,18 @@ pub fn required_open_paths(cfg: &AppConfig) -> Vec<String> {
         r".gemini\antigravity\conversations",
         r".gemini\antigravity\brain",
         r".gemini\antigravity\annotations",
-        r".gemini\antigravity\conversation_summaries.db*",
-        r".gemini\antigravity\agyhub_summaries_proto.pb",
+        // Shared 0-byte exclusive OS file locks (<conv_id>.lock) so concurrent sandboxes detect OpenElsewhere
+        r".gemini\antigravity\presence",
         r".gemini\antigravity\plugin_data",
         r".gemini\antigravity\sidecar_data",
         r".gemini\antigravity\theme-patch",
         r".gemini\antigravity\mcp",
-        // Antigravity CLI & IDE shared data (per user decision B8, keeping CLI device/presence isolated)
+        // Antigravity CLI & IDE shared data (per user decision B8, keeping CLI device/summary runtime isolated)
         r".gemini\antigravity-cli\conversations",
         r".gemini\antigravity-cli\brain",
         r".gemini\antigravity-cli\annotations",
         r".gemini\antigravity-cli\implicit",
-        r".gemini\antigravity-cli\conversation_summaries.db*",
-        r".gemini\antigravity-cli\jetbox_summaries_proto.pb",
+        r".gemini\antigravity-cli\presence",
         r".gemini\antigravity-cli\history.jsonl",
         r".gemini\antigravity-cli\settings.json",
         r".gemini\antigravity-ide",
@@ -251,19 +244,35 @@ pub fn required_write_paths(cfg: &AppConfig) -> Vec<String> {
         format!(r"{u}\.gemini\installation_id"),
         format!(r"{u}\.gemini\antigravity\installation_id"),
         format!(r"{u}\.gemini\antigravity\antigravity_state.pbtxt"),
-        // A1: Prevent sandbox from reading host language_server hub_*.json / csrfToken or presence locks
+        // A1: Prevent sandbox from reading host language_server hub_*.json / csrfToken (anti-hijack)
         format!(r"{u}\.gemini\antigravity\daemon"),
-        format!(r"{u}\.gemini\antigravity\presence"),
-        // CLI per-instance identity & presence locks stay isolated even though CLI history is shared
+        // Isolate per-instance summary caches & RUNNING/InterruptedConversationIDs state so starting
+        // Sandbox B never auto-resumes Sandbox A's live conversations or double-sends API requests.
+        // Shared `conversations/` is still indexed automatically via reconcileSummaries + runWatcher.
+        format!(r"{u}\.gemini\antigravity\conversation_summaries.db*"),
+        format!(r"{u}\.gemini\antigravity\agyhub_summaries_proto.pb"),
+        // CLI per-instance identity & summary runtime state stay isolated even though CLI history is shared
         format!(r"{u}\.gemini\antigravity-cli\installation_id"),
         format!(r"{u}\.gemini\antigravity-cli\jetski_state.pbtxt"),
-        format!(r"{u}\.gemini\antigravity-cli\presence"),
+        format!(r"{u}\.gemini\antigravity-cli\conversation_summaries.db*"),
+        format!(r"{u}\.gemini\antigravity-cli\jetbox_summaries_proto.pb"),
         r"%AppData%\Antigravity".to_string(),
         r"%AppData%\Antigravity IDE".to_string(),
         r"%LocalAppData%\Microsoft\Credentials".to_string(),
         r"%AppData%\Microsoft\Credentials".to_string(),
         r"%LocalAppData%\Temp\ag-theme-daemon-*".to_string(),
     ]
+}
+
+fn conflicting_rule_keys(req_open: &[String], req_write: &[String]) -> HashSet<String> {
+    let mut keys = HashSet::with_capacity(req_open.len() + req_write.len());
+    for p in req_open {
+        keys.insert(normalize_rule_key(&format!("WriteFilePath={p}")));
+    }
+    for p in req_write {
+        keys.insert(normalize_rule_key(&format!("OpenFilePath={p}")));
+    }
+    keys
 }
 
 fn is_safe_install_dir(dir: &Path) -> bool {
@@ -748,6 +757,7 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
     let req_write = required_write_paths(cfg);
     let req_read = required_read_paths(cfg);
     let req_closed = required_closed_paths(cfg);
+    let conflict_keys = conflicting_rule_keys(&req_open, &req_write);
     let shadow_checks = shadow_check_rel_paths();
 
     let mut managed = Vec::new();
@@ -819,6 +829,11 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
             if !rp.trim().is_empty()
                 && norm_set.contains(&normalize_rule_key(&format!("OpenFilePath={rp}")))
             {
+                stale_removed_count += 1;
+            }
+        }
+        for ck in &conflict_keys {
+            if norm_set.contains(ck) {
                 stale_removed_count += 1;
             }
         }
@@ -937,13 +952,16 @@ fn remove_box_from_grouping(lines: &mut [String], target: &str) {
     }
 }
 
-fn is_transient_sqlite_file(path: &Path) -> bool {
+fn is_transient_runtime_file(path: &Path) -> bool {
     let lower = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    lower.ends_with("-shm") || lower.ends_with("-wal") || lower.ends_with("-journal")
+    lower.ends_with("-shm")
+        || lower.ends_with("-wal")
+        || lower.ends_with("-journal")
+        || lower.ends_with(".lock")
 }
 
 /// A2: Non-destructive backfill from quarantined path into host.
@@ -965,7 +983,7 @@ fn backfill_missing_only_from_quarantine(
                 }
             }
         } else if curr.is_file() {
-            if is_transient_sqlite_file(&curr) {
+            if is_transient_runtime_file(&curr) {
                 continue;
             }
             let Ok(rel) = curr.strip_prefix(quarantine_root) else {
@@ -1114,6 +1132,10 @@ fn apply_sync_rules_in_memory(
         }
     }
 
+    let req_open = required_open_paths(cfg);
+    let req_write = required_write_paths(cfg);
+    let conflict_keys = conflicting_rule_keys(&req_open, &req_write);
+
     let mut req_entries: Vec<String> = vec![
         "UseFileDeleteV2=y".to_string(),
         "UseRegDeleteV2=y".to_string(),
@@ -1121,10 +1143,10 @@ fn apply_sync_rules_in_memory(
         "BoxNameTitle=y".to_string(),
         "OpenWPADEndpoint=y".to_string(),
     ];
-    for p in required_open_paths(cfg) {
+    for p in &req_open {
         req_entries.push(format!("OpenFilePath={p}"));
     }
-    for p in required_write_paths(cfg) {
+    for p in &req_write {
         req_entries.push(format!("WriteFilePath={p}"));
     }
     for p in required_read_paths(cfg) {
@@ -1184,7 +1206,10 @@ fn apply_sync_rules_in_memory(
             }
 
             let nk = normalize_rule_key(&raw);
-            if bad_keys.contains(nk.as_str()) || removed_keys.contains(&nk) {
+            if bad_keys.contains(nk.as_str())
+                || removed_keys.contains(&nk)
+                || conflict_keys.contains(&nk)
+            {
                 lines.remove(i);
                 end_idx -= 1;
             } else if !raw.is_empty() && seen_in_box.contains(&nk) {
@@ -1875,14 +1900,19 @@ mod tests {
         assert!(u_slice.iter().any(|l| l == "AutoDelete=y"));
         assert!(!u_slice.iter().any(|l| l.contains(".gemini")));
 
-        // A1: daemon & presence isolated in managed box
+        // A1 + cross-box resume fix: daemon & summary caches isolated, presence lock shared
         let (b1_start, b1_end) = find_section_bounds(&lines, "box1").unwrap();
         let b1_slice = &lines[b1_start..b1_end];
         assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity\daemon") && l.starts_with("WriteFilePath=")));
-        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity\presence") && l.starts_with("WriteFilePath=")));
-        // B8: CLI conversations shared, CLI installation_id isolated
+        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity\conversation_summaries.db*") && l.starts_with("WriteFilePath=")));
+        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity\agyhub_summaries_proto.pb") && l.starts_with("WriteFilePath=")));
+        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity\presence") && l.starts_with("OpenFilePath=")));
+        // B8: CLI conversations & presence shared, CLI installation_id & summary caches isolated
         assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity-cli\conversations") && l.starts_with("OpenFilePath=")));
+        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity-cli\presence") && l.starts_with("OpenFilePath=")));
         assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity-cli\installation_id") && l.starts_with("WriteFilePath=")));
+        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity-cli\conversation_summaries.db*") && l.starts_with("WriteFilePath=")));
+        assert!(b1_slice.iter().any(|l| l.ends_with(r"\.gemini\antigravity-cli\jetbox_summaries_proto.pb") && l.starts_with("WriteFilePath=")));
         assert!(b1_slice.iter().any(|l| l == r"OpenFilePath=E:\中文项目"));
         assert!(b1_slice.iter().any(|l| l == "LingerProcess=node.exe"));
         assert!(!u_slice.iter().any(|l| l == "LingerProcess=node.exe"));
@@ -2162,5 +2192,92 @@ mod tests {
         assert_eq!(info.run_status_text(), "运行中 (IDE · 12)");
         info.ide_visible = false;
         assert_eq!(info.run_status_text(), "运行中 (IDE后台 · 12)");
+    }
+
+    #[test]
+    fn test_migrate_summary_isolation_and_presence_sharing() {
+        let tmp = make_temp_test_dir("migrate_summary_presence");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let host_home = tmp.join("home");
+        let sb_root = tmp.join("Sandboxes");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+
+        let u = host_home.to_string_lossy().into_owned();
+        // Legacy v1.1.0 INI where summaries were OpenFilePath and presence was WriteFilePath
+        let legacy_ini = format!(
+            "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nOpenFilePath={u}\\.gemini\\antigravity\\conversation_summaries.db*\r\nOpenFilePath={u}\\.gemini\\antigravity\\agyhub_summaries_proto.pb\r\nOpenFilePath={u}\\.gemini\\antigravity-cli\\conversation_summaries.db*\r\nOpenFilePath={u}\\.gemini\\antigravity-cli\\jetbox_summaries_proto.pb\r\nWriteFilePath={u}\\.gemini\\antigravity\\presence\r\nWriteFilePath={u}\\.gemini\\antigravity-cli\\presence\r\nWriteFilePath={u}\\.gemini\\antigravity\\daemon\r\n",
+            sb_root.display()
+        );
+        fs::write(&ini, &legacy_ini).unwrap();
+
+        // Populate sandbox with:
+        // 1) old isolated presence/*.lock shadow (should be quarantined, NOT backfilled to host)
+        // 2) sandbox-local conversation_summaries.db + agyhub_summaries_proto.pb (must remain untouched, NOT treated as shadow)
+        let sb_ag = sb_root.join(r"box1\user\current\.gemini\antigravity");
+        fs::create_dir_all(sb_ag.join("presence")).unwrap();
+        fs::write(sb_ag.join(r"presence\dead-conv.lock"), b"").unwrap();
+        fs::write(sb_ag.join("conversation_summaries.db"), b"BOX_LOCAL_DB").unwrap();
+        fs::write(sb_ag.join("agyhub_summaries_proto.pb"), b"BOX_LOCAL_PB").unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: u.clone(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            ide_exe: String::new(),
+            agent_candidates: vec![],
+            project_dirs: vec![],
+            removed_project_dirs: vec![],
+            managed_boxes: Some(vec!["box1".to_string()]),
+            conflict_dll_dirs: vec![],
+            chrome_exe: String::new(),
+            enable_cdp_theme_daemon: true,
+            protect_install_dirs: false,
+            box_chrome_profiles: HashMap::new(),
+            load_error: None,
+        };
+
+        // Before sync: 6 conflicting legacy rules + 1 presence shadow detected
+        let snap_before = get_sandbox_snapshot(&cfg);
+        assert_eq!(snap_before.managed.len(), 1);
+        assert!(snap_before.managed[0].stale_removed_count >= 6);
+        assert_eq!(snap_before.managed[0].shadow_count, 1);
+
+        let res = sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
+        assert_eq!(res.quarantined_conflicts.len(), 0);
+        assert_eq!(res.rescued_files, 0);
+
+        // Old presence shadow moved out of box, and dead .lock was NOT copied onto host
+        assert!(!sb_ag.join("presence").exists());
+        assert!(!host_home.join(r".gemini\antigravity\presence\dead-conv.lock").exists());
+
+        // Sandbox-local isolated summary files MUST stay intact inside box
+        assert_eq!(
+            fs::read(sb_ag.join("conversation_summaries.db")).unwrap(),
+            b"BOX_LOCAL_DB"
+        );
+        assert_eq!(
+            fs::read(sb_ag.join("agyhub_summaries_proto.pb")).unwrap(),
+            b"BOX_LOCAL_PB"
+        );
+
+        // INI must have opposite legacy rules stripped and new rules present
+        let lines = read_ini_lines_auto(&ini).unwrap();
+        let (s, e) = find_section_bounds(&lines, "box1").unwrap();
+        let sec = &lines[s..e];
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"OpenFilePath={u}\.gemini\antigravity\conversation_summaries.db*"))));
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"OpenFilePath={u}\.gemini\antigravity\agyhub_summaries_proto.pb"))));
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"WriteFilePath={u}\.gemini\antigravity\presence"))));
+        assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"WriteFilePath={u}\.gemini\antigravity\conversation_summaries.db*"))));
+        assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"WriteFilePath={u}\.gemini\antigravity\agyhub_summaries_proto.pb"))));
+        assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"OpenFilePath={u}\.gemini\antigravity\presence"))));
+        assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"WriteFilePath={u}\.gemini\antigravity\daemon"))));
+
+        // After sync: 0 issues
+        let snap_after = get_sandbox_snapshot(&cfg);
+        assert_eq!(snap_after.managed[0].issue_count(), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
