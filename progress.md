@@ -199,3 +199,16 @@
   - `README.md`, `config.example.json`, `docs/ARCHITECTURE_AND_GUIDE.md`, `progress.md`: 新增 README（含 Sandboxie-Plus 致谢）并同步全部文档与日志
   - `.agents/memory/notes/2026-12-07-agentbox-v2.md` & `INDEX.md`: 沉淀 v2.0.0 泛化架构决策记忆
 - 回滚方式：`git checkout main`（v1.1.0 合并点 `b139c38`）
+
+## 2026-12-07 - Task: 合并 `feature/agentbox-v2` 至 `main` (AgentBox v2.0.0)
+
+### What was done
+- 用户确认合并所有开发分支至 `main`，完成 `feature/agentbox-v2` 合入并清理已合并分支。
+
+### Testing
+- 合并后于 `main` 执行 `cargo test` 全量通过（`8 passed; 0 failed`）。
+
+### Notes
+- 改动文件清单：
+  - `progress.md`: 记录 AgentBox v2.0.0 合入 `main`
+- 回滚方式：在 `main` 上执行 `git revert -m 1 <merge-commit>` 或回退至 v1.1.0 合并点 `b139c38`
