@@ -199,3 +199,17 @@
 - 回滚方式：
   - 源码回滚：`git checkout main` 或 `git revert HEAD`
   - `Sandboxie.ini` 回滚：从 `D:\Program Files\Sandboxie-Plus\Sandboxie.ini.<时间戳>.bak` 覆盖恢复后执行 `Start.exe /reload`
+
+## 2026-12-07 - Task: 宿主机验收通过并合并 `fix/isolate-summary-share-presence` 至 `main`
+
+### What was done
+- 用户在宿主机部署新版 `AntigravityBoxManager.exe` 并完成「一键同步托管配置」与多沙盒实机验收：确认 4 个托管沙盒均已隔离 `conversation_summaries.db*` / `*_summaries_proto.pb` 并共享 `presence`，多沙盒启动均 0 次误触发 `Resuming N conversation(s) interrupted by server restart`，提示「在另一窗口中打开了对话」时 0 次重复云端请求，批准合入 `main`。
+
+### Testing
+- 实机日志核验：`runaanis06`、`kimberlycj354`、`wwcc671` 启动 `resident: 0 -> 0`，无自动续跑与双账号并发请求。
+- 合并后于 `main` 执行 `cargo test` 全量通过（`8 passed; 0 failed`）。
+
+### Notes
+- 改动文件清单：
+  - `progress.md`: 记录宿主机验收通过与合入 `main`
+- 回滚方式：在 `main` 上执行 `git revert -m 1 <merge-commit>`
