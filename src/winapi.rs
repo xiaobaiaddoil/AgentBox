@@ -1786,9 +1786,239 @@ pub fn register_chrome_external_extensions_additive(ids: &[String]) -> Result<us
     Ok(clean.len())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub creation_time: u64,
+    pub image_path: PathBuf,
+}
+
+pub struct ProcessSnapshot {
+    pub processes: Vec<ProcessIdentity>,
+    pub inaccessible: Vec<String>,
+}
+
+fn process_identity(handle: HANDLE, pid: u32) -> Option<ProcessIdentity> {
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    unsafe {
+        let [mut start, mut end, mut kernel, mut user] = std::mem::zeroed();
+        let mut path = vec![0u16; 32768];
+        let mut len = path.len() as u32;
+        if GetProcessTimes(handle, &mut start, &mut end, &mut kernel, &mut user) == 0
+            || QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) == 0
+        {
+            return None;
+        }
+        Some(ProcessIdentity {
+            pid,
+            creation_time: (u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime),
+            image_path: std::ffi::OsString::from_wide(&path[..len as usize]).into(),
+        })
+    }
+}
+
+pub fn process_snapshot() -> Result<ProcessSnapshot, String> {
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    let mut result = ProcessSnapshot { processes: Vec::new(), inaccessible: Vec::new() };
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut entry);
+        while more != 0 {
+            let pid = entry.th32ProcessID;
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            let identity = if h.is_null() { None } else {
+                let identity = process_identity(h, pid);
+                CloseHandle(h);
+                identity
+            };
+            if let Some(identity) = identity {
+                result.processes.push(identity);
+            } else {
+                let end = entry.szExeFile.iter().position(|&x| x == 0).unwrap_or(entry.szExeFile.len());
+                result.inaccessible.push(String::from_utf16_lossy(&entry.szExeFile[..end]));
+            }
+            more = Process32NextW(snap, &mut entry);
+        }
+        let error = GetLastError();
+        CloseHandle(snap);
+        if error != ERROR_NO_MORE_FILES || result.processes.is_empty() {
+            return Err(format!("进程快照不完整 ({error})"));
+        }
+    }
+    Ok(result)
+}
+
+/// Inspect only argv[1] of a previously identified Node process. Do not retain or
+/// expose the rest of the command line, which may contain user secrets.
+pub fn node_entry_script(expected: &ProcessIdentity) -> Option<PathBuf> {
+    use windows_sys::Win32::Foundation::{LocalFree, UNICODE_STRING};
+    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(h: HANDLE, class: i32, data: *mut std::ffi::c_void,
+            size: u32, used: *mut u32) -> i32;
+    }
+    const PROCESS_COMMAND_LINE_INFORMATION: i32 = 60;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, expected.pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buffer = vec![0u64; 8196];
+        let mut used = 0;
+        let ok = process_identity(h, expected.pid).as_ref() == Some(expected)
+            && NtQueryInformationProcess(h, PROCESS_COMMAND_LINE_INFORMATION,
+                buffer.as_mut_ptr().cast(), (buffer.len() * 8) as u32, &mut used) == 0;
+        CloseHandle(h);
+        if !ok || (used as usize) < size_of::<UNICODE_STRING>() {
+            return None;
+        }
+        let line = &*buffer.as_ptr().cast::<UNICODE_STRING>();
+        let offset = (line.Buffer as usize).checked_sub(buffer.as_ptr() as usize)?;
+        let end = offset.checked_add(line.Length as usize)?;
+        if end > used as usize || end > buffer.len() * 8 || offset % 2 != 0 || line.Length % 2 != 0 {
+            return None;
+        }
+        let mut text = std::slice::from_raw_parts(line.Buffer, line.Length as usize / 2).to_vec();
+        text.push(0);
+        let mut argc = 0;
+        let argv = CommandLineToArgvW(text.as_ptr(), &mut argc);
+        if argv.is_null() {
+            return None;
+        }
+        let mut script = PathBuf::new();
+        if argc >= 2 {
+            let arg = *argv.add(1);
+            let mut len = 0;
+            while *arg.add(len) != 0 {
+                len += 1;
+            }
+            script = std::ffi::OsString::from_wide(std::slice::from_raw_parts(arg, len)).into();
+        }
+        LocalFree(argv.cast());
+        Some(script)
+    }
+}
+
+unsafe extern "system" fn close_target_window(hwnd: HWND, param: LPARAM) -> BOOL {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == param as u32 {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    1
+}
+
+pub fn close_update_process(expected: &ProcessIdentity, force_confirmed: bool) -> Result<bool, String> {
+    use windows_sys::Win32::System::Threading::{PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess};
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE
+        | if force_confirmed { PROCESS_TERMINATE } else { 0 };
+    unsafe {
+        let h = OpenProcess(access, 0, expected.pid);
+        if h.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let result = if process_identity(h, expected.pid).as_ref() != Some(expected) {
+            Err("进程身份已改变".into())
+        } else {
+            let requested = if force_confirmed {
+                TerminateProcess(h, 1)
+            } else {
+                EnumWindows(Some(close_target_window), expected.pid as LPARAM)
+            };
+            if requested == 0 {
+                Err(std::io::Error::last_os_error().to_string())
+            } else {
+                Ok(WaitForSingleObject(h, 5000) == 0)
+            }
+        };
+        CloseHandle(h);
+        result
+    }
+}
+
+pub fn pe_version(path: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    let path = to_wide(path.to_str()?);
+    unsafe {
+        let size = GetFileVersionInfoSizeW(path.as_ptr(), ptr::null_mut());
+        if size == 0 || size > 4 * 1024 * 1024 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        let mut info = ptr::null_mut();
+        let mut len = 0;
+        if GetFileVersionInfoW(path.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0
+            || VerQueryValueW(data.as_ptr().cast(), windows_sys::core::w!("\\"), &mut info, &mut len) == 0
+            || len < size_of::<VS_FIXEDFILEINFO>() as u32 || info.is_null()
+        {
+            return None;
+        }
+        let v = info.cast::<VS_FIXEDFILEINFO>().read_unaligned();
+        let (ms, ls) = (v.dwFileVersionMS, v.dwFileVersionLS);
+        (v.dwSignature == 0xfeef04bd).then(|| format!("{}.{}.{}.{}", ms >> 16, ms & 65535, ls >> 16, ls & 65535))
+    }
+}
+
+/// Match the registered installation directory, never a display-name substring.
+pub fn winget_identity(dir: &Path) -> Option<String> {
+    let base = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+    let wide = to_wide(base);
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        unsafe {
+            let mut key = ptr::null_mut();
+            if RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+                continue;
+            }
+            let mut result = None;
+            for i in 0.. {
+                let mut buf = [0u16; 256];
+                let mut len = buf.len() as u32;
+                if RegEnumKeyExW(key, i, buf.as_mut_ptr(), &mut len, ptr::null_mut(),
+                    ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) != 0 {
+                    break;
+                }
+                let sub = format!(r"{base}\{}", String::from_utf16_lossy(&buf[..len as usize]));
+                if let Some(id) = read_reg_named_str(root, &sub, Some("WinGetPackageIdentifier")) {
+                    if read_reg_named_str(root, &sub, Some("InstallLocation")).is_some_and(|s| {
+                        s.trim_end_matches('\\').eq_ignore_ascii_case(&dir.to_string_lossy())
+                    }) {
+                        result = Some(id);
+                        break;
+                    }
+                }
+            }
+            RegCloseKey(key);
+            if result.is_some() {
+                return result;
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updater_process_identity_includes_creation_time_and_full_path() {
+        let original = ProcessIdentity { pid: 42, creation_time: 5, image_path: r"C:\one\a.exe".into() };
+        assert_ne!(original, ProcessIdentity { creation_time: 6, ..original.clone() });
+        assert_ne!(original, ProcessIdentity { image_path: r"D:\two\a.exe".into(), ..original.clone() });
+        assert_ne!(original, ProcessIdentity { pid: 43, ..original.clone() });
+    }
 
     #[test]
     fn test_parse_service_image_exe_path_handles_quotes_nt_prefix_and_dir_dots() {

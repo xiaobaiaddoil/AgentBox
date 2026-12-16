@@ -8,6 +8,47 @@ use serde::{Deserialize, Serialize};
 use crate::agents::{self, BUILTIN_PRESETS};
 use crate::winapi;
 
+/// Keep even unrecognized records intact when unrelated settings are saved.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct CustomUpdaterItem {
+    raw: serde_json::Value,
+    #[serde(skip)]
+    pub(crate) parsed: Result<crate::updater::CustomSpec, String>,
+}
+
+impl<'de> Deserialize<'de> for CustomUpdaterItem {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(input)?;
+        let parsed = crate::updater::CustomSpec::parse(&raw);
+        Ok(Self { raw, parsed })
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "Stage 2 item editor"))]
+impl CustomUpdaterItem {
+    pub fn from_spec(spec: crate::updater::CustomSpec) -> Result<Self, String> {
+        let raw = serde_json::to_value(spec).map_err(|e| e.to_string())?;
+        let parsed = crate::updater::CustomSpec::parse(&raw)?;
+        Ok(Self {
+            raw,
+            parsed: Ok(parsed),
+        })
+    }
+
+    pub fn raw(&self) -> &serde_json::Value {
+        &self.raw
+    }
+
+    pub fn confirm_trust(&mut self) -> Result<(), String> {
+        let spec = self.parsed.as_mut().map_err(|e| e.clone())?;
+        let fingerprint = spec.fingerprint()?;
+        self.raw["trustedFingerprint"] = fingerprint.clone().into();
+        spec.trusted_fingerprint = Some(fingerprint);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChromeProfileInfo {
     pub dir_name: String,
@@ -138,6 +179,11 @@ pub struct AppConfig {
     /// v2: Optional custom executable path overrides keyed by target_id (`cursor`, `windsurf`, `claude_cli`, `codex_cli`, `gemini_cli`, etc.)
     #[serde(default)]
     pub custom_tool_paths: HashMap<String, String>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_updater_items: Vec<CustomUpdaterItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_install_dir_history: Vec<String>,
 
     /// Set when existing config.json failed to parse; prevents silent overwrite on save.
     #[serde(skip)]
@@ -270,6 +316,8 @@ impl Default for AppConfig {
             host_codex_auth_profile: None,
             enabled_agents,
             custom_tool_paths: HashMap::new(),
+            custom_updater_items: Vec::new(),
+            managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
         }
@@ -863,4 +911,53 @@ pub fn list_chrome_extensions_in_root(
 
 pub fn list_chrome_extensions(user_home: &str, profile_dir: &str) -> Vec<ChromeExtensionInfo> {
     list_chrome_extensions_in_root(&chrome_user_data_dir(user_home), profile_dir)
+}
+
+#[cfg(test)]
+mod updater_tests {
+    use super::*;
+    use crate::updater::UpdateCatalog;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_roundtrip_omits_empty_update_settings() {
+        let legacy = json!({"enabledAgents":["cursor"],"customToolPaths":{"cursor":"D:\\Tools\\Cursor.exe"},
+            "managedBoxes":["one"],"boxCodexAuthProfiles":{"one":"work"}});
+        let cfg: AppConfig = serde_json::from_value(legacy.clone()).unwrap();
+        let saved = serde_json::to_value(cfg).unwrap();
+        assert!(saved.get("customUpdaterItems").is_none());
+        assert!(saved.get("managedInstallDirHistory").is_none());
+        for (key, value) in legacy.as_object().unwrap() {
+            assert_eq!(&saved[key], value);
+        }
+    }
+
+    #[test]
+    fn malformed_records_roundtrip_without_poisoning_siblings() {
+        let items = json!([null,42,{"id":"future","unknown":true},{"package":false},
+            {"id":"sample","package":"@test/tool"},{"id":"sample","package":"duplicate"}]);
+        let cfg: AppConfig = serde_json::from_value(json!({"customUpdaterItems":items})).unwrap();
+        assert!(cfg.load_error.is_none());
+        let catalog = UpdateCatalog::new(&cfg);
+        assert_eq!(catalog.targets.len(), 10);
+        assert_eq!(catalog.disabled.len(), 5);
+        assert!(catalog.disabled.iter().all(|(_, err)| !err.is_empty()));
+        assert_eq!(cfg.custom_updater_items[2].raw(), &items[2]);
+        assert_eq!(serde_json::to_value(cfg).unwrap()["customUpdaterItems"], items);
+    }
+
+    #[test]
+    fn trust_is_bound_to_item_contents() {
+        let mut cfg: AppConfig = serde_json::from_value(json!({
+            "customUpdaterItems":[{"id":"sample","package":"@test/tool"}]
+        })).unwrap();
+        let pending = |cfg: &AppConfig| UpdateCatalog::new(cfg).targets[9].needs_trust();
+        assert!(pending(&cfg));
+        cfg.custom_updater_items[0].confirm_trust().unwrap();
+        assert!(!pending(&cfg));
+        let mut saved = serde_json::to_value(cfg).unwrap();
+        assert!(!pending(&serde_json::from_value(saved.clone()).unwrap()));
+        saved["customUpdaterItems"][0]["package"] = json!("@test/changed");
+        assert!(pending(&serde_json::from_value(saved).unwrap()));
+    }
 }
