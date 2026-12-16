@@ -25,7 +25,6 @@ impl<'de> Deserialize<'de> for CustomUpdaterItem {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Stage 2 item editor"))]
 impl CustomUpdaterItem {
     pub fn from_spec(spec: crate::updater::CustomSpec) -> Result<Self, String> {
         let raw = serde_json::to_value(spec).map_err(|e| e.to_string())?;

@@ -266,7 +266,6 @@ impl Target {
     }
 }
 
-#[allow(dead_code, reason = "Stage 2 catalog presentation")]
 impl Target {
     pub fn display_name(&self) -> String {
         if self.id() == "agy_cli" {
@@ -305,7 +304,6 @@ impl Target {
 }
 
 /// Initial UI snapshot: skip CLI execution and online certificate checks.
-#[allow(dead_code, reason = "Stage 2 catalog loading")]
 pub fn probe_catalog(cfg: &AppConfig) -> Vec<(Target, Result<Detection>)> {
     UpdateCatalog::new(cfg)
         .targets
@@ -400,7 +398,6 @@ pub enum Status {
     Failed(String),
 }
 
-#[allow(unused_imports, reason = "Stage 2 cache controls")]
 pub use engine::{Artifact, cache_root, clear_cache};
 pub use source::{Method, Release};
 
@@ -420,7 +417,6 @@ pub struct Entry {
     conflicts: Vec<Conflict>,
     after: Option<Detection>,
 }
-#[allow(dead_code, reason = "Stage 2 read-only result accessors")]
 impl Entry {
     pub fn id(&self) -> &str {
         self.target.id()
@@ -681,7 +677,6 @@ pub struct Batch {
     pub sync_required: bool,
     history: Vec<String>,
 }
-#[expect(dead_code, reason = "Stage 2 worker entry points")]
 impl Batch {
     /// Freeze selection and settings together. Run prepare, confirm and deploy on the UI worker.
     pub fn freeze(cfg: &AppConfig, selection: &[(&str, Action)]) -> Result<Self> {
@@ -721,6 +716,7 @@ impl Batch {
         &self.entries
     }
     /// Return the completed batch to the UI without sharing any native handles.
+    #[expect(dead_code, reason = "UI worker calls prepare directly under its own panic guard")]
     pub fn prepare_background(
         mut self,
         cancel: std::sync::Arc<AtomicBool>,
