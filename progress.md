@@ -1171,3 +1171,30 @@
 - 改动文件清单：
   - `progress.md`：追加 `2011bdd` 合入 `main` 记录。
 - 回滚方式：在 `main` 执行 `git revert -m 1 2011bdd` 可完整回退本次合并（原分支 `feature/updater-conflict-cleanup` 与 `fix/antigravity-auth-isolation` 均保留未删除）。
+
+
+## 2026-12-17 - Task: 适配 npm 原生二进制包装包内部硬链接部署与校验展示（分支 `fix/updater-npm-hardlink`）
+
+### What was done
+- **定位根因**：`@anthropic-ai/claude-code`（v2.1.302+）等原生二进制 npm 包装包在 `postinstall`（`install.cjs`）中通过 `fs.linkSync` 将 `optionalDependencies` 下的平台二进制（`node_modules\@anthropic-ai\claude-code-win32-x64\claude.exe`）硬链接到 `bin\claude.exe`（`nNumberOfLinks = 2`），导致 `engine::deploy` 对本地目标文件调用单链接 `identity(&local)` 时触发 `拒绝硬链接` 误拦。
+- **精准安全适配（零新增依赖）**：
+  - 在 `src/updater/engine.rs` 新增 `file_info`、`hardlink_paths`（基于已有 `windows-sys 0.59` `FindFirstFileNameW` / `FindNextFileNameW` / `FindClose`）、`path_under_dir` 与 `verify_local_install_file`：
+    - 缓存构件（`a.path`）、临时文件、精确删除路径及非 npm（`Portable` / `Native`）目标仍严格维持 `nNumberOfLinks == 1`；
+    - 仅针对 `InstallKind::NpmGlobal { prefix, .. }` 的本地入口文件，在锁定文件句柄与 `bin` 父目录防重解析点后，枚举全部硬链接并前后双次复核 `BY_HANDLE_FILE_INFORMATION`（防 TOCTOU）；仅当全部硬链接均严格位于 `<prefix>\node_modules\` 之下（兼容嵌套与提升的 `optionalDependencies`）方予放行，任何逃逸出 `node_modules` 的外部硬链接一律拒绝；
+    - 为 `Method::Npm` 的 `node.exe npm-cli.js install` 调用补充 `CREATE_NO_WINDOW`，避免部署时闪烁黑框。
+  - 在 `src/ui.rs` 优化 npm 包详情校验文案：当构件为 `Method::Npm`（`.tgz`，走 SHA-512 SRI 校验、无 Windows Authenticode 签名）时显示 `校验  Verified · SHA-512 完整性校验（npm 包）`，替代易产生误解的 `签名发布者  未知`。
+- 同步更新 `docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/notes/2026-12-17-agent-updater.md` 与 `progress.md`，并重新编译部署根目录 `AgentBox.exe`。
+
+### Testing
+- `cargo test --offline`：**180 passed; 0 failed**（1.89s；新增真实 NTFS 硬链接离线测试 `npm_intra_node_modules_hardlink_is_allowed_while_external_and_portable_hardlinks_are_blocked`，完整验证嵌套硬链接放行、提升硬链接放行、逃逸 `node_modules` 外部硬链接拒绝与 `Portable` 硬链接拒绝）。
+- `cargo clippy --offline --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**0 errors; 0 warnings**。
+- `git diff --check`：**0 异常**；`src/ui.rs` 裸按钮扫描：**0 命中**。
+- `cargo build --release --offline --target-dir target\release_stage`：**0 errors; 0 warnings**（39.29s）；已部署根目录 `AgentBox.exe`（`5,798,400` bytes），SHA-256 = `349772363EAD0CF26851CF08AE442C3B38221EDD01C9312D1991B5F44E7B3200`（逐字节一致；原占用进程文件已备份为 `AgentBox.old.20261217-041036.exe`）。
+- **验证缺口说明**：离线测试未在宿主机真实覆盖升级 `E:\Env\nodejs\node_modules\@anthropic-ai\claude-code`，需用户在宿主机关闭旧窗口后双击根目录新版 `AgentBox.exe` →「更新」页点击 `Claude Code (终端)` 的「更新」实机复核。
+
+### Notes
+- 改动文件清单：
+  - `src/updater/engine.rs`：新增 `file_info`、`hardlink_paths`、`path_under_dir`、`verify_local_install_file`、`CREATE_NO_WINDOW` 及真实 NTFS 硬链接单测。
+  - `src/ui.rs`：优化 npm 包 SHA-512 完整性校验展示文案。
+  - `docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/notes/2026-12-17-agent-updater.md`、`progress.md`：同步文档、长期记忆与进度日志。
+- 回滚方式：改动全部位于本地分支 `fix/updater-npm-hardlink`（未合并 `main`、未推送远端），可随时 `git checkout main` 切回主线，并将 `AgentBox.old.20261217-041036.exe` 恢复为 `AgentBox.exe`。

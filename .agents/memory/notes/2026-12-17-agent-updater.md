@@ -24,3 +24,8 @@
    - 明确不采用 `updaterPinnedPaths` 人工钉死路径或额外隔离区绕过冲突，而是通过 `updater::diagnose_conflict` 自动分析冲突根因并对照各工具官方标准路径、`PATH` 优先级与 Windows Uninstall 注册表（`InstallLocation` / `UninstallString`）。
    - 典型案例：`agy_cli` 官方已迁移至 `%LocalAppData%\agy\bin\agy.exe`，迁移前残留的 `%UserProfile%\.gemini\bin\agy.exe` 标记为可清理旧副本；`npm` 多 prefix 保留当前 `PATH` 生效副本并对被遮蔽副本调用验签后的 `node.exe + npm-cli.js uninstall --global --prefix`；`WinGet` 冗余副本调用验签后的 `winget.exe uninstall`；`Native` 多文件安装目录或系统级副本绝不暴力删目录，仅引导打开目录/系统卸载。
    - 清理动作必须经独立确认弹窗展示保留与待删路径，并在 `UpdatePhase::Cleaning`（纳入 `is_config_locked()` 并复用全局 `DEPLOYMENT` 互斥锁）下执行；后端强制守卫：至少保留 1 份有效副本、拒绝删除官方推荐副本、先检运行中冲突进程、便携删除走独占句柄（`share_mode = 0`）+ 祖先目录防重解析点 + 硬链接（`nNumberOfLinks == 1`）拦截。
+
+6. **npm 原生二进制包装包硬链接适配与校验展示**：
+   - `@anthropic-ai/claude-code`（v2.1.x+）等原生二进制 npm 包装包在 `postinstall` 中通过 `fs.linkSync` 将平台 `optionalDependencies` 二进制硬链接至 `bin\claude.exe`（`nNumberOfLinks > 1`）。
+   - 缓存构件（`a.path`）、临时文件、删除路径及非 npm（`Portable`/`Native`）目标仍严格要求 `nNumberOfLinks == 1`；仅对 `InstallKind::NpmGlobal { prefix, .. }` 的本地入口文件，通过 `FindFirstFileNameW` / `FindNextFileNameW` 枚举并双次核对 `BY_HANDLE_FILE_INFORMATION`，仅当全部硬链接严格位于 `<prefix>\node_modules\` 之下时放行，任何逃逸出 `node_modules` 的硬链接一律拒绝。
+   - 更新详情中对 `Method::Npm`（无 Authenticode 签名、走 SHA-512 SRI 校验）明确展示 `SHA-512 完整性校验（npm 包）`，避免误显示 `签名发布者  未知`。

@@ -6153,10 +6153,21 @@ impl UpdateRow {
             ..
         }) = &self.artifact
         {
-            ui.label(format!(
-                "校验  {verification:?} · 签名发布者  {}",
-                subject.as_deref().unwrap_or("未知")
-            ));
+            let is_npm = self
+                .release
+                .as_ref()
+                .is_some_and(|r| r.method == updater::Method::Npm)
+                || path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tgz"));
+            if is_npm && subject.is_none() {
+                ui.label(format!("校验  {verification:?} · SHA-512 完整性校验（npm 包）"));
+            } else {
+                ui.label(format!(
+                    "校验  {verification:?} · 签名发布者  {}",
+                    subject.as_deref().unwrap_or("未知")
+                ));
+            }
             let label = if self.has_cache() {
                 "缓存文件"
             } else {
