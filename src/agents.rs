@@ -26,6 +26,8 @@ pub struct AgentPreset {
     pub summary: &'static str,
     /// Relative to `<user_home>`, written as `OpenFilePath=<user_home>\<rel>`
     pub shared_user_rel_paths: &'static [&'static str],
+    /// Relative to `<user_home>`, written as `ReadFilePath=<user_home>\<rel>` (shared read-only, prevents cross-box tampering)
+    pub readonly_user_rel_paths: &'static [&'static str],
     /// Relative to `<user_home>` (without glob `*`), checked for stale sandbox shadow copies
     pub shadow_check_rel_paths: &'static [&'static str],
     /// Relative to `<user_home>`, written as `WriteFilePath=<user_home>\<rel>`
@@ -86,13 +88,24 @@ pub const CLAUDE_CODE_TARGETS: &[LaunchTargetSpec] = &[LaunchTargetSpec {
     process_names: &["claude.exe"],
 }];
 
-pub const CODEX_TARGETS: &[LaunchTargetSpec] = &[LaunchTargetSpec {
-    id: "codex_cli",
-    label: "Codex CLI (终端)",
-    short_tag: "Codex",
-    kind: TargetKind::TerminalCli,
-    process_names: &["codex.exe"],
-}];
+pub const CODEX_TARGETS: &[LaunchTargetSpec] = &[
+    LaunchTargetSpec {
+        id: "gpt_desktop",
+        label: "ChatGPT / Codex 桌面端",
+        short_tag: "GPT-App",
+        kind: TargetKind::ElectronGui {
+            supports_cdp_theme: false,
+        },
+        process_names: &["ChatGPT.exe", "Codex.exe"],
+    },
+    LaunchTargetSpec {
+        id: "codex_cli",
+        label: "Codex CLI (终端)",
+        short_tag: "Codex",
+        kind: TargetKind::TerminalCli,
+        process_names: &["codex.exe"],
+    },
+];
 
 pub const GEMINI_CLI_TARGETS: &[LaunchTargetSpec] = &[LaunchTargetSpec {
     id: "gemini_cli",
@@ -116,7 +129,6 @@ pub const BUILTIN_PRESETS: &[AgentPreset] = &[
             r".gemini\antigravity\presence",
             r".gemini\antigravity\plugin_data",
             r".gemini\antigravity\sidecar_data",
-            r".gemini\antigravity\theme-patch",
             r".gemini\antigravity\mcp",
             r".gemini\antigravity-cli\conversations",
             r".gemini\antigravity-cli\brain",
@@ -141,6 +153,7 @@ pub const BUILTIN_PRESETS: &[AgentPreset] = &[
             r".agents",
             r".antigravity-ide",
         ],
+        readonly_user_rel_paths: &[r".gemini\antigravity\theme-patch"],
         shadow_check_rel_paths: &[
             r".gemini\config\projects",
             r".gemini\config\plugins",
@@ -152,7 +165,6 @@ pub const BUILTIN_PRESETS: &[AgentPreset] = &[
             r".gemini\antigravity\presence",
             r".gemini\antigravity\plugin_data",
             r".gemini\antigravity\sidecar_data",
-            r".gemini\antigravity\theme-patch",
             r".gemini\antigravity\mcp",
             r".gemini\antigravity-cli\conversations",
             r".gemini\antigravity-cli\brain",
@@ -193,6 +205,9 @@ pub const BUILTIN_PRESETS: &[AgentPreset] = &[
             r"%AppData%\Antigravity",
             r"%AppData%\Antigravity IDE",
             r"%LocalAppData%\Temp\ag-theme-daemon-*",
+            r"%LocalAppData%\Temp\ag-theme-daemon.log",
+            r"%LocalAppData%\Temp\ag-cdp-relaunch-guard.json",
+            r"%LocalAppData%\Temp\ag-win32-lnk-sig.json",
         ],
         linger_processes: &["node.exe"],
         targets: ANTIGRAVITY_TARGETS,
@@ -208,6 +223,7 @@ pub const BUILTIN_PRESETS: &[AgentPreset] = &[
             r".cursor\rules",
             r".agents",
         ],
+        readonly_user_rel_paths: &[],
         shadow_check_rel_paths: &[
             r".cursor\extensions",
             r".cursor\mcp.json",
@@ -230,6 +246,7 @@ pub const BUILTIN_PRESETS: &[AgentPreset] = &[
             r".codeium\windsurf\memories",
             r".agents",
         ],
+        readonly_user_rel_paths: &[],
         shadow_check_rel_paths: &[
             r".windsurf\extensions",
             r".codeium\windsurf\mcp_config.json",
@@ -259,6 +276,7 @@ pub const BUILTIN_PRESETS: &[AgentPreset] = &[
             r".claude\history.jsonl",
             r".agents",
         ],
+        readonly_user_rel_paths: &[],
         shadow_check_rel_paths: &[
             r".claude\skills",
             r".claude\plugins",
@@ -271,6 +289,7 @@ pub const BUILTIN_PRESETS: &[AgentPreset] = &[
         ],
         isolated_user_rel_paths: &[
             r".claude.json",
+            r".claude\.credentials.json",
             r".claude\telemetry",
             r".claude\session-env",
         ],
@@ -280,45 +299,90 @@ pub const BUILTIN_PRESETS: &[AgentPreset] = &[
     },
     AgentPreset {
         id: "codex",
-        name: "OpenAI Codex (CLI)",
-        short_name: "Codex",
-        summary: "隔离 .codex\\auth.json、密钥与实例锁；共享 AGENTS.md、config.toml、Skills、Rules、Plugins 与历史会话",
+        name: "OpenAI GPT / Codex (桌面端 + CLI)",
+        short_name: "GPT",
+        summary: "桌面端与 CLI 共用沙盒独立 GPT 账号；按沙盒隔离 auth.json、会话、记忆、历史、全部 SQLite 运行库与守护进程锁；共享 AGENTS.md、config.toml、Skills、Rules 与 Plugins",
         shared_user_rel_paths: &[
             r".codex\AGENTS.md",
             r".codex\config.toml",
             r".codex\skills",
             r".codex\rules",
             r".codex\plugins",
-            r".codex\memories",
-            r".codex\sessions",
-            r".codex\archived_sessions",
-            r".codex\history.jsonl",
             r".agents",
         ],
+        readonly_user_rel_paths: &[],
         shadow_check_rel_paths: &[
             r".codex\AGENTS.md",
             r".codex\config.toml",
             r".codex\skills",
             r".codex\rules",
             r".codex\plugins",
-            r".codex\memories",
-            r".codex\sessions",
-            r".codex\archived_sessions",
-            r".codex\history.jsonl",
             r".agents",
         ],
         isolated_user_rel_paths: &[
+            // Auth, secrets & per-account identity
             r".codex\auth.json",
+            r".codex\auth.json.*",
             r".codex\auth.json.lock",
             r".codex\auth.lock",
+            r".codex\.agentbox_codex_profile",
             r".codex\installation_id",
             r".codex\cap_sid",
             r".codex\secrets",
             r".codex\.sandbox-secrets",
             r".codex\mcp-oauth-locks",
+            r".codex\models_cache.json",
+            // Per-sandbox sessions, memories & prompt history (prevents multi-box lock/index split-brain)
+            r".codex\sessions",
+            r".codex\archived_sessions",
+            r".codex\memories",
+            r".codex\history.jsonl",
+            // Desktop & CLI daemon locks, global state and all SQLite runtime DBs (including catch-all *.sqlite*)
             r".codex\process_manager",
+            r".codex\app-server-control",
+            r".codex\app-server-daemon",
+            r".codex\.codex-global-state.json*",
+            r".codex\.codex-global-state.sqlite*",
+            r".codex\*.sqlite*",
+            r".codex\.sqlite-maintenance.lock",
+            r".codex\state_*.sqlite*",
+            r".codex\memories_*.sqlite*",
+            r".codex\thread_history_*.sqlite*",
+            r".codex\logs_*.sqlite*",
+            r".codex\goals_*.sqlite*",
+            r".codex\queue_*.sqlite*",
+            r".codex\turn_metadata_*.sqlite*",
+            r".codex\session_index.jsonl*",
+            r".codex\slash_command_usage.json*",
+            r".codex\slash_command_usage.lock",
+            r".codex\sqlite",
+            r".codex\thread-writer-locks",
+            r".codex\project-metadata-locks",
+            r".codex\rollout-migrations",
+            r".codex\tui-thread-reference-capabilities",
+            r".codex\node_repl",
+            r".codex\.sandbox",
+            r".codex\dictation-history",
+            r".codex\transcription-history.jsonl",
+            r".codex\chrome-native-hosts-v2.json",
+            r".codex\version.json",
+            r".codex\automations",
+            r".codex\browser",
+            r".codex\computer-use",
+            r".codex\ambient-suggestions",
+            r".codex\cache",
+            r".codex\log",
+            r".codex\tmp",
+            r".codex\.tmp",
         ],
-        isolated_raw_paths: &[r"%AppData%\Codex"],
+        isolated_raw_paths: &[
+            r"%AppData%\Codex",
+            r"%AppData%\ChatGPT",
+            r"%AppData%\OpenAI",
+            r"%LocalAppData%\OpenAI\Codex",
+            r"%LocalAppData%\Packages\OpenAI.Codex_*",
+            r"%LocalAppData%\Packages\OpenAI.ChatGPT_*",
+        ],
         linger_processes: &[],
         targets: CODEX_TARGETS,
     },
@@ -336,6 +400,7 @@ pub const BUILTIN_PRESETS: &[AgentPreset] = &[
             r".gemini\trustedFolders.json",
             r".agents",
         ],
+        readonly_user_rel_paths: &[],
         shadow_check_rel_paths: &[
             r".gemini\GEMINI.md",
             r".gemini\settings.json",
@@ -374,12 +439,27 @@ pub fn get_target_spec(target_id: &str) -> Option<&'static LaunchTargetSpec> {
     None
 }
 
+/// Checks whether `p` is a launchable file, including WindowsApps App Execution Aliases
+/// (`IO_REPARSE_TAG_APPEXECLINK`) whose `metadata()` follow returns an error despite being executable.
+pub fn is_launchable_file(p: &Path) -> bool {
+    if p.is_file() {
+        return true;
+    }
+    let lower = p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    if lower.contains(r"\windowsapps\") && lower.ends_with(".exe") {
+        return fs::symlink_metadata(p)
+            .map(|m| !m.is_dir())
+            .unwrap_or(false);
+    }
+    false
+}
+
 pub fn find_in_path(candidates: &[&str]) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         for name in candidates {
             let full = dir.join(name);
-            if full.is_file() {
+            if is_launchable_file(&full) {
                 return Some(full);
             }
         }
@@ -392,7 +472,7 @@ pub fn auto_detect_target_path(target_id: &str, user_home: &str) -> Option<PathB
     let check_list = |cands: &[String]| -> Option<PathBuf> {
         for c in cands {
             let p = PathBuf::from(c);
-            if p.is_file() {
+            if is_launchable_file(&p) {
                 return Some(p);
             }
         }
@@ -425,10 +505,156 @@ pub fn auto_detect_target_path(target_id: &str, user_home: &str) -> Option<PathB
             format!(r"{u}\AppData\Local\Programs\claude-code\claude.exe"),
         ])
         .or_else(|| find_in_path(&["claude.exe", "claude.cmd"])),
+        "gpt_desktop" => crate::winapi::detect_openai_desktop_exe()
+            .or_else(|| {
+                check_list(&[
+                    format!(r"{u}\AppData\Local\Programs\ChatGPT\ChatGPT.exe"),
+                    format!(r"{u}\AppData\Local\Programs\Codex\Codex.exe"),
+                    r"D:\Program Files\ChatGPT\ChatGPT.exe".to_string(),
+                    r"C:\Program Files\ChatGPT\ChatGPT.exe".to_string(),
+                    r"D:\Program Files\Codex\Codex.exe".to_string(),
+                    r"C:\Program Files\Codex\Codex.exe".to_string(),
+                    format!(
+                        r"{u}\AppData\Local\Microsoft\WindowsApps\OpenAI.Codex_2p2nqsd0c76g0\chatgpt-desktop.exe"
+                    ),
+                    format!(r"{u}\AppData\Local\Microsoft\WindowsApps\chatgpt-desktop.exe"),
+                ])
+            })
+            .or_else(|| find_in_path(&["chatgpt-desktop.exe", "ChatGPT.exe", "Codex.exe"])),
         "codex_cli" => find_in_path(&["codex.exe", "codex.cmd"]),
         "gemini_cli" => find_in_path(&["gemini.exe", "gemini.cmd"]),
         _ => None,
     }
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b' ' | b'\r' | b'\n' | b'\t' => continue,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn format_plan_badge(raw_plan: &str) -> Option<String> {
+    let p = raw_plan.trim();
+    if p.is_empty() {
+        return None;
+    }
+    let badge = match p.to_ascii_lowercase().as_str() {
+        "free" => "Free".to_string(),
+        "plus" => "Plus".to_string(),
+        "pro" => "Pro".to_string(),
+        "team" => "Team".to_string(),
+        "enterprise" => "Enterprise".to_string(),
+        "edu" => "Edu".to_string(),
+        other => other.to_string(),
+    };
+    Some(badge)
+}
+
+/// Read-only parser for `.codex\auth.json` that extracts ONLY human-readable identity metadata
+/// (email & subscription tier from the JWT `id_token` payload). Never returns tokens or API keys.
+pub fn probe_codex_auth_json_display(raw: &str) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')).ok()?;
+    let id_token = v
+        .get("tokens")
+        .and_then(|t| t.get("id_token"))
+        .or_else(|| v.get("id_token"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(jwt) = id_token {
+        let mut parts = jwt.split('.');
+        let _header = parts.next();
+        if let Some(payload_b64) = parts.next() {
+            if let Some(payload_bytes) = decode_base64url(payload_b64) {
+                if let Ok(payload_str) = std::str::from_utf8(&payload_bytes) {
+                    if let Ok(claims) = serde_json::from_str::<serde_json::Value>(payload_str) {
+                        let email = claims
+                            .get("email")
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let auth_ns = claims.get("https://api.openai.com/auth");
+                        let plan = auth_ns
+                            .and_then(|o| o.get("chatgpt_plan_type"))
+                            .and_then(|x| x.as_str())
+                            .and_then(format_plan_badge);
+                        if let Some(em) = email {
+                            return Some(match plan {
+                                Some(pl) => format!("{em} ({pl})"),
+                                None => em.to_string(),
+                            });
+                        }
+                        if let Some(uid) = auth_ns
+                            .and_then(|o| o.get("chatgpt_user_id"))
+                            .or_else(|| claims.get("sub"))
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Some(match plan {
+                                Some(pl) => format!("{uid} ({pl})"),
+                                None => uid.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if v.get("OPENAI_API_KEY")
+        .and_then(|x| x.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return Some("API Key 认证".to_string());
+    }
+
+    if v.is_object() {
+        return Some("已配置认证".to_string());
+    }
+    None
+}
+
+/// Normalizes a probed account label (e.g. `"alice@example.com (Pro)"` -> `"alice@example.com"`)
+/// for duplicate-account detection across host and sandboxes. Returns `None` for generic placeholders.
+pub fn normalize_account_identity_for_dedup(acc: &str) -> Option<String> {
+    let trimmed = acc.trim();
+    if trimmed.is_empty() || trimmed == "已配置认证" || trimmed == "API Key 认证" {
+        return None;
+    }
+    let core = if let Some((base, suffix)) = trimmed.rsplit_once(" (") {
+        if suffix.ends_with(')') && !base.trim().is_empty() {
+            base.trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    Some(core.to_ascii_lowercase())
 }
 
 /// Read-only account probe inside `<user_root>` (either host `user_home` or `<box_dir>\user\current`).
@@ -478,11 +704,18 @@ pub fn probe_preset_account(preset_id: &str, user_root: &Path) -> Option<String>
         }
         "codex" => {
             let p = user_root.join(r".codex\auth.json");
-            if p.is_file() {
-                Some("已配置认证".to_string())
-            } else {
-                None
+            if !p.is_file() {
+                return None;
             }
+            let raw = fs::read_to_string(&p).ok()?;
+            // 0-byte or whitespace-only files include Sandboxie native deletion tombstones
+            if raw.trim().is_empty() {
+                return None;
+            }
+            if let Some(display) = probe_codex_auth_json_display(&raw) {
+                return Some(display);
+            }
+            Some("已配置认证".to_string())
         }
         "windsurf" => {
             let p = user_root.join(r"AppData\Roaming\Windsurf\User\globalStorage\storage.json");

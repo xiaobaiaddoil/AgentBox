@@ -27,7 +27,7 @@
 | **Cursor IDE** | Electron IDE | `%AppData%\Cursor`（含登录态与 `machineId`）、`.cursor\ide_state.json` | 代码目录、`.cursor\extensions`、`mcp.json`、`rules`、`.agents` |
 | **Windsurf IDE** | Electron IDE | `%AppData%\Windsurf`、`installation_id`、`user_settings.pb` | 代码目录、`.windsurf\extensions`、`mcp_config.json`、`memories`、`.agents` |
 | **Claude Code (CLI)** | 终端 CLI | `.claude.json`（OAuth 账号）、`%AppData%\Claude`、`telemetry`、`session-env` | 代码目录、`.claude\{skills,plugins,projects,sessions,settings.json,CLAUDE.md,history.jsonl}` |
-| **OpenAI Codex (CLI)** | 终端 CLI | `.codex\{auth.json,secrets,installation_id,cap_sid,mcp-oauth-locks,process_manager}`、`%AppData%\Codex` | 代码目录、`.codex\{AGENTS.md,config.toml,skills,rules,plugins,memories,sessions,history.jsonl}` |
+| **OpenAI GPT / Codex** (桌面端 + CLI) | Desktop App + CLI | OpenAI WinCred、`.codex\{auth.json*,models_cache.json,installation_id,cap_sid,secrets,sessions,archived_sessions,memories,history.jsonl,app-server-daemon,.codex-global-state*,*.sqlite*}`、`%AppData%\{Codex,ChatGPT,OpenAI}`、`%LocalAppData%\OpenAI\Codex`、`%LocalAppData%\Packages\OpenAI.{Codex,ChatGPT}_*`（桌面端与 CLI 同沙盒共用独立账号、跨沙盒隔离） | 代码目录、`.codex\{AGENTS.md,config.toml,skills,rules,plugins}`、`.agents` |
 | **Gemini CLI** | 终端 CLI | `.gemini\{google_accounts.json,oauth_creds.json,installation_id,state.json}` | 代码目录、`.gemini\{GEMINI.md,settings.json,extensions,hooks,history,trustedFolders.json}`、`.agents` |
 
 ---
@@ -37,7 +37,9 @@
 1. **托管白名单机制**：仅管理 `config.json` 中 `managedBoxes` 列表内的沙盒，绝不修改你在 Sandboxie-Plus 中用于其他用途的无关沙盒。
 2. **无损影子隔离区（Quarantine）**：清理沙盒残留影子文件时绝不直接删除，而是整体移入 `<沙盒目录>\_agbm_quarantine\<时间戳>\`，只补回宿主机缺失文件，冲突文件绝不覆盖宿主机。
 3. **时间戳轮转备份 + 原子写入**：每次同步前自动生成 `Sandboxie.ini.<YYYYMMDD-HHMMSS>.bak`（保留最新 10 份），并通过 Win32 `MoveFileExW` 原子替换写入。
-4. **原生 Win32 沙盒内 Chrome Profile 绑定**：为每个账号沙盒绑定对应的 Chrome Profile（自动识别 Chrome `Local State`），仅写入该沙盒内部虚拟注册表，不改动宿主机默认浏览器；运行中即时生效，空闲沙盒随启动自动应用与自愈。
+4. **Google × Codex 独立账号集合与自由组合**：
+   - **原生 Win32 沙盒内 Chrome Profile 绑定**：为每个账号沙盒绑定对应的 Chrome Profile（自动识别 Chrome `Local State`），仅写入该沙盒内部虚拟注册表，不改动宿主机默认浏览器；运行中即时生效，空闲沙盒随启动自动应用与自愈。
+   - **独立 Codex 认证档案库 & 宿主机切换**：将多个独立 Codex `auth.json` 托管在 `%LocalAppData%\AgentBox\codex_auth_profiles`（自动通过 `ClosedFilePath` 阻断沙盒跨档案偷读），支持从宿主机、本地 JSON 文件或任意沙盒提取入库；每个沙盒可与 Chrome Profile 独立组合启用指定 Codex 档案（或同步宿主机快照），运行中热切换无需重启，切换前自动回写刷新后的 Token；亦支持将任意档案一键切换为宿主机当前 Codex 认证（首次自动备份原宿主机登录态）。
 5. **防重复启动 & 后台窗口一键唤起**：实时探测沙盒内 GUI 进程与可见主窗口——前台已运行时灰显禁用防双开，隐藏在后台时支持一键唤起至前台；CLI 工具自动在带彩色边框的隔离 PowerShell 终端中打开。
 6. **冲突防护与自动回收**：支持配置 `ReadFilePath` 保护 GUI 安装目录防沙盒内自动更新分叉、配置 `ClosedFilePath` 屏蔽 MacType 等冲突钩子 DLL、配置 `LingerProcess=node.exe` 自动回收退出后的孤儿守护进程。
 
