@@ -1063,3 +1063,20 @@
   - `src/ui.rs`：新增第 4 标签页「更新」、独立状态机、双向互锁、内联自定义编辑器、两阶段冲突确认弹窗、`explorer.exe /select` 安全参数构造及 15 项双尺寸无头回归测试。
   - `README.md`、`docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/notes/2026-12-17-agent-updater.md`、`.agents/memory/INDEX.md`、`progress.md`：同步功能文档、宿主机验收清单、长期记忆与进度日志。
 - 回滚方式：当前改动全部位于本地功能分支 `feature/agent-updater`（未合并 `main`、未推送远端），可执行 `git checkout main` 切回原主线，或按提交 `git revert`；根目录可执行文件可将 `AgentBox.old.20261217-023651.exe` 恢复为 `AgentBox.exe`。
+
+
+## 2026-12-17 - Task: 将 `feature/agent-updater` 主功能（`21b7437`）合并至 `main` 并整合全盘直通能力
+
+### What was done
+- 按用户确认将 `feature/agent-updater` 至 `21b7437`（含更新器后端与第四标签页「更新」，不含 `0d47cbb`）通过 `--no-ff` 合并至 `main`（提交 `17cc841`），逐项无损解决与 `093b44c`（`feature/sandbox-full-host-access`）在 `src/sandboxie.rs`、`src/ui.rs`、`README.md`、`docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/INDEX.md`、`progress.md` 的 6 处叠加冲突，完整保留双特性；未推送远端、未删除任何分支。
+- 基于合入后的 `main` 重新编译部署根目录 `AgentBox.exe`。
+
+### Testing
+- `cargo test --offline`：**168 passed; 0 failed**（1.95s；完整覆盖全盘直通与更新中心全部回归单测）。
+- `cargo clippy --offline --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**0 errors; 0 warnings**。
+- `cargo build --release --offline --target-dir target\release_stage`：**0 errors; 0 warnings**（38.95s）；根目录 `AgentBox.exe`（`5,653,504` bytes），SHA-256 = `4E558E24B29B038F081EE5391D7A36595C110AAC225BE2025F878751DD70EF4F`（逐字节一致）。
+
+### Notes
+- 改动文件清单：
+  - `progress.md`：追加 `feature/agent-updater`（`21b7437`）合入 `main` 记录。
+- 回滚方式：在 `main` 上执行 `git revert -m 1 17cc841` 可安全回退本次合并（原 `0d47cbb` 仍保留在 `feature/agent-updater` 分支未删除）。
