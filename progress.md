@@ -974,3 +974,27 @@
   - `.agents/memory/notes/2026-12-16-no-proxy-less-is-more-ui.md` & `.agents/memory/INDEX.md`：记录零代理边界与 Less-is-More UI 架构约定。
   - `progress.md`：追加本轮重构、审查与部署验证记录。
 - 回滚方式：当前所有改动均在独立本地分支 `refactor/no-proxy-less-is-more-ui`（未推送远端、未合并 `main`），可随时 `git checkout main` 切回原主线，或 `git revert` 对应提交。
+
+## 2026-12-16 - Task: 工作台直达「结束沙盒」按钮与三标签页现代暗色组件美化（分支 `refactor/no-proxy-less-is-more-ui`）
+
+### What was done
+- 由 Codex（`gpt-6.3-astra`，`high` 思考度）按现代暗色 Slate 设计规范落地并经逐行审查应用：
+  - **工作台直达「结束沙盒」按钮**：将「结束沙盒」（`BtnVariant::DangerSubtle`）置于工作台标题栏右侧「更多 ▾」旁，与状态徽章（`运行中 · N` / `已停止` / `待同步` / `状态未知`）同排左截断对齐；仅在运行中、状态已知、宿主机且配置未锁定时启用，其余状态保持原位灰显并给出明确悬停原因；`login_occupies` 期间同时隐藏「结束沙盒」与「更多 ▾」以守住 P0-01 恢复锁；移除「更多 ▾」中重复的「关闭沙盒进程」条目。
+  - **全局 `egui 0.31` 样式重写与统一组件体系**：
+    - `setup_dark_style` 全面配置中文排版阶梯（`Heading 17.5 / Body 13.5 / Button 13.0 / Small 11.5 / Monospace 12.5`）、统一 `30px` 控件高度与内边距、`7px`/`8px`/`12px` 圆角、零抖动悬停（`expansion = 0.0`）、柔和阴影与细滚动条；
+    - 建立 7 语义变体 `BtnVariant`（`Primary` / `Secondary` / `Ghost` / `Teal` / `Warning` / `Danger` / `DangerSubtle`），通过 `ui.scope` 提供真实悬停/按下过渡、指针光标与窄窗自动按实际宽度换行，清除全部裸 `ui.button` / `ui.small_button`；
+    - 顶栏与「+ 添加账号」升级为分段胶囊切换器（`segments`），左侧沙盒列表支持悬停高亮与选中左色条，输入框与下拉框统一 `30px` 对齐基线，所有次级折叠区统一封装为 `collapsible_card`，列表行封装为 `row_frame`，告警横幅升级为柔和深色底 + 1px 描边；顺手补齐冲突目录的不安全路径自动展开与清理参数传递。
+
+### Testing
+- `cargo test`：**90 passed; 0 failed**（1.03s；含 10 项 UI 回归测试，新增 `stop_button_respects_process_state_and_ownership` 与 `account_and_management_controls_fit_both_window_sizes`，覆盖 `960×650` 与 `1140×760` 全三页防重叠/防裁切检查）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**0 errors; 0 warnings**。
+- 裸按钮与零代理扫描：`src/ui.rs` 0 处裸 `ui.button`/`ui.small_button`，生产代码 0 代理符号残留；`git diff --check` 0 异常。
+- `cargo build --release --target-dir target\release_stage`：**0 errors; 0 warnings**（32.30s）；部署至根目录 `AgentBox.exe`（`5,208,064` bytes），SHA-256 = `A889028C5E3291BAC583BB397038E5552EEECDFA6D9C05EDB1A904BF428675B8`（与构建源逐字节一致）。
+- **验证缺口说明**：当前会话位于 Sandboxie 沙盒内，实际桌面视觉观感、鼠标悬停/下拉动画与点击「结束沙盒」终止真实沙盒进程需用户在宿主机双击根目录新 `AgentBox.exe` 实机复核。
+
+### Notes
+- 改动文件清单：
+  - `src/ui.rs`：新增工作台直达「结束沙盒」按钮、现代暗色 Slate 样式体系与统一按钮/分段/卡片/下拉组件，并扩展 2 项 UI 回归测试。
+  - `docs/ARCHITECTURE_AND_GUIDE.md`：同步工作台「结束沙盒」按钮说明与宿主机验收清单。
+  - `progress.md`：记录本轮美化与验证部署结果。
+- 回滚方式：可通过 `git revert <commit_sha>` 回退至提交 `00a6d33`（未推送远端、未合并 `main`）。

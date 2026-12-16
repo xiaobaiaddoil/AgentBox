@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
+use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke, vec2};
 
 use crate::agents::{BUILTIN_PRESETS, TargetKind};
 use crate::config::{AppConfig, ChromeExtensionInfo, ChromeProfileInfo, CodexAuthProfileInfo};
@@ -50,20 +50,58 @@ struct PrivilegedActionReq<'a> {
 }
 
 // Unified dark-theme design tokens
-const BG_BASE: egui::Color32 = egui::Color32::from_rgb(15, 18, 24);
-const BG_SURFACE: egui::Color32 = egui::Color32::from_rgb(22, 26, 35);
-const BG_ELEVATED: egui::Color32 = egui::Color32::from_rgb(29, 35, 48);
-const BG_BTN_SUBTLE: egui::Color32 = egui::Color32::from_rgb(38, 45, 58);
-const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(44, 52, 68);
-const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(243, 244, 246);
-const TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(196, 203, 214);
-const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(142, 152, 170);
-const ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(37, 99, 235);
-const ACCENT_TEAL: egui::Color32 = egui::Color32::from_rgb(13, 148, 136);
-const ACCENT_AMBER: egui::Color32 = egui::Color32::from_rgb(180, 83, 9);
-const WARNING_TEXT: egui::Color32 = egui::Color32::from_rgb(253, 204, 120);
-const ERROR_TEXT: egui::Color32 = egui::Color32::from_rgb(255, 151, 151);
-const ACCENT_RED: egui::Color32 = egui::Color32::from_rgb(153, 27, 27);
+const BG_BASE: Color32 = Color32::from_rgb(13, 16, 22);
+const BG_SURFACE: Color32 = Color32::from_rgb(19, 23, 32);
+const BG_ELEVATED: Color32 = Color32::from_rgb(26, 32, 44);
+const BG_RECESSED: Color32 = Color32::from_rgb(15, 19, 27);
+const BG_HOVER: Color32 = Color32::from_rgb(35, 43, 59);
+const BG_ACTIVE: Color32 = Color32::from_rgb(43, 53, 72);
+const BG_ROW_SELECTED: Color32 = Color32::from_rgb(27, 39, 59);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(36, 44, 59);
+const BORDER_CONTROL: Color32 = Color32::from_rgb(52, 63, 84);
+const BORDER_HOVER: Color32 = Color32::from_rgb(84, 102, 134);
+const BORDER_FOCUS: Color32 = Color32::from_rgb(59, 130, 246);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(186, 196, 212);
+const TEXT_MUTED: Color32 = Color32::from_rgb(126, 139, 160);
+const TEXT_DISABLED: Color32 = Color32::from_rgb(96, 106, 124);
+const WARNING_TEXT: Color32 = Color32::from_rgb(252, 211, 124);
+const ERROR_TEXT: Color32 = Color32::from_rgb(254, 180, 180);
+
+#[derive(Clone, Copy)]
+struct Tint {
+    bg: Color32,
+    border: Color32,
+    text: Color32,
+}
+
+const NEUTRAL: Tint = Tint { bg: BG_RECESSED, border: BORDER_CONTROL, text: TEXT_SECONDARY };
+const RUNNING: Tint = Tint {
+    bg: Color32::from_rgb(17, 42, 36),
+    border: Color32::from_rgb(27, 92, 74),
+    text: Color32::from_rgb(52, 211, 153),
+};
+const WARNING: Tint = Tint {
+    bg: Color32::from_rgb(46, 33, 17),
+    border: Color32::from_rgb(146, 90, 24),
+    text: WARNING_TEXT,
+};
+const ERROR: Tint = Tint {
+    bg: Color32::from_rgb(54, 24, 30),
+    border: Color32::from_rgb(142, 52, 64),
+    text: ERROR_TEXT,
+};
+
+#[derive(Clone, Copy)]
+enum BtnVariant {
+    Primary,
+    Secondary,
+    Ghost,
+    Teal,
+    Warning,
+    Danger,
+    DangerSubtle,
+}
 
 #[derive(Debug, Clone)]
 enum ModalState {
@@ -1797,7 +1835,7 @@ impl BoxManagerApp {
             ui.add_enabled_ui(!self.is_config_locked() && !self.in_sandbox, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(ERROR_TEXT, format!("登录恢复失败：{err_msg}"));
-                    if ui.button("清理无效记录").clicked() {
+                    if ui_btn(ui, "清理无效记录", BtnVariant::DangerSubtle).clicked() {
                         match sandboxie::clear_invalid_pending_login(&self.cfg) {
                             Ok(()) => {
                                 self.login_state = LoginState::Waiting;
@@ -1825,7 +1863,7 @@ impl BoxManagerApp {
                 let cancel = match &self.login_state {
                     LoginState::Interrupted => {
                         ui.colored_label(ERROR_TEXT, format!("[{name}] 存在未完成的 Codex 登录"));
-                        if ui.button("重新接管检测").clicked() {
+                        if ui_btn(ui, "重新接管检测", BtnVariant::Secondary).clicked() {
                             self.wait_since = sandboxie::login_timestamp();
                             self.login_state = LoginState::Waiting;
                         }
@@ -1833,8 +1871,7 @@ impl BoxManagerApp {
                     }
                     LoginState::RestoreFailed(e) => {
                         ui.colored_label(ERROR_TEXT, format!("[{name}] {e}"));
-                        if ui
-                            .button("强制清理恢复记录")
+                        if ui_btn(ui, "强制清理恢复记录", BtnVariant::DangerSubtle)
                             .on_hover_text("若原沙盒配置已变更或备份丢失导致无法自动还原，可清理本地恢复记录以解除占用锁")
                             .clicked()
                         {
@@ -1862,7 +1899,7 @@ impl BoxManagerApp {
                         let now = sandboxie::login_timestamp();
                         if now.saturating_sub(self.wait_since) >= 600 {
                             ui.colored_label(ERROR_TEXT, format!("[{name}] 登录等待超时（10 分钟）"));
-                            if ui.button("继续等待").clicked() {
+                            if ui_btn(ui, "继续等待", BtnVariant::Secondary).clicked() {
                                 self.wait_since = now;
                             }
                         } else {
@@ -1873,7 +1910,7 @@ impl BoxManagerApp {
                     }
                     LoginState::Invalid(_) => return,
                 };
-                if ui.button(cancel).clicked() {
+                if ui_btn(ui, cancel, BtnVariant::Secondary).clicked() {
                     self.finish_login(ctx, false);
                 }
             });
@@ -2247,7 +2284,7 @@ impl eframe::App for BoxManagerApp {
 
 impl BoxManagerApp {
     fn render(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("footer")
+        let footer = egui::TopBottomPanel::bottom("footer")
             .frame(
                 egui::Frame::NONE
                     .fill(BG_SURFACE)
@@ -2256,14 +2293,11 @@ impl BoxManagerApp {
             .show(ctx, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.is_admin {
-                        ui.colored_label(
-                            WARNING_TEXT,
-                            "管理员权限 · 沙盒进程将继承权限，建议普通运行",
-                        );
+                        pill_badge(ui, "管理员权限 · 沙盒进程将继承权限，建议普通运行", WARNING);
                     } else if self.in_sandbox {
-                        ui.weak("沙盒内 · 受限");
+                        pill_badge(ui, "沙盒内 · 受限", WARNING);
                     } else {
-                        ui.weak("普通权限");
+                        pill_badge(ui, "普通权限", NEUTRAL);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let status = if self.is_busy {
@@ -2277,8 +2311,15 @@ impl BoxManagerApp {
                     });
                 });
             });
+        let divider = Stroke::new(1.0, BORDER_SUBTLE);
+        let rect = footer.response.rect;
+        ctx.layer_painter(footer.response.layer_id).hline(
+            rect.x_range(),
+            rect.top() + 0.5,
+            divider,
+        );
 
-        egui::TopBottomPanel::top("header")
+        let header = egui::TopBottomPanel::top("header")
             .frame(
                 egui::Frame::NONE
                     .fill(BG_SURFACE)
@@ -2286,36 +2327,36 @@ impl BoxManagerApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.set_row_height(38.0);
                     ui.heading("AgentBox");
                     ui.add_space(14.0);
-                    for (tab, label) in [
-                        (ActiveTab::Launch, "工作台"),
-                        (ActiveTab::AuthCenter, "账号"),
-                        (ActiveTab::ManageBoxes, "管理"),
-                    ] {
-                        ui.selectable_value(
-                            &mut self.active_tab,
-                            tab,
-                            egui::RichText::new(label).size(15.0),
-                        );
-                    }
+                    segments(
+                        ui,
+                        &mut self.active_tab,
+                        &[
+                            (ActiveTab::Launch, "工作台"),
+                            (ActiveTab::AuthCenter, "账号"),
+                            (ActiveTab::ManageBoxes, "管理"),
+                        ],
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let issues: usize =
                             self.sandboxes.iter().map(SandboxInfo::issue_count).sum();
-                        let (label, color) = if self.last_reload_error.is_some() {
-                            ("重新同步并重载".into(), ACCENT_AMBER)
+                        let (label, variant) = if self.last_reload_error.is_some() {
+                            ("重新同步并重载".into(), BtnVariant::Warning)
                         } else if issues > 0 {
-                            (format!("同步配置 ({issues})"), ACCENT_AMBER)
+                            (format!("同步配置 ({issues})"), BtnVariant::Warning)
                         } else {
-                            ("同步配置".into(), BG_BTN_SUBTLE)
+                            ("同步配置".into(), BtnVariant::Secondary)
                         };
-                        if styled_btn_enabled(ui, &label, color, self.can_manage_boxes())
+                        if ui_btn_enabled(ui, &label, variant, self.can_manage_boxes())
                             .on_hover_text("同步托管沙盒规则，迁出旧影子并重载 Sandboxie")
                             .clicked()
                         {
                             self.trigger_sync_all(ctx);
                         }
-                        if styled_btn_enabled(ui, "刷新", BG_BTN_SUBTLE, !self.is_busy).clicked()
+                        if ui_btn_enabled(ui, "刷新", BtnVariant::Secondary, !self.is_busy)
+                            .clicked()
                         {
                             self.spawn_refresh(ctx, true);
                         }
@@ -2324,25 +2365,23 @@ impl BoxManagerApp {
                 if self.in_sandbox {
                     warning_banner(
                         ui,
-                        ACCENT_RED,
-                        ERROR_TEXT,
-                        TEXT_PRIMARY,
+                        ERROR,
                         "当前在沙盒内运行，无法修改宿主机配置或认证档案。请从宿主机打开 AgentBox。",
                     );
                 }
                 self.login_banner(ctx, ui);
                 if let Some(e) = &self.ini_read_error {
-                    ui.colored_label(ERROR_TEXT, format!("Sandboxie.ini 读取失败：{e}"));
+                    warning_banner(ui, ERROR, &format!("Sandboxie.ini 读取失败：{e}"));
                 }
                 if let Some(e) = &self.last_reload_error {
-                    ui.colored_label(WARNING_TEXT, format!("上次重载失败：{e}"));
+                    warning_banner(ui, WARNING, &format!("上次重载失败：{e}"));
                 }
                 if let Some(err) = &self.cfg.load_error {
-                    ui.colored_label(ERROR_TEXT, err);
-                    if styled_btn_enabled(
+                    warning_banner(ui, ERROR, err);
+                    if ui_btn_enabled(
                         ui,
                         "重置为默认配置",
-                        ACCENT_RED,
+                        BtnVariant::Danger,
                         !self.in_sandbox
                             && !self.is_config_locked()
                             && self.pending_vault_codex_login.is_none(),
@@ -2353,6 +2392,12 @@ impl BoxManagerApp {
                     }
                 }
             });
+        let rect = header.response.rect;
+        ctx.layer_painter(header.response.layer_id).hline(
+            rect.x_range(),
+            rect.bottom() - 0.5,
+            divider,
+        );
 
         egui::CentralPanel::default()
             .frame(
@@ -2360,13 +2405,10 @@ impl BoxManagerApp {
                     .fill(BG_BASE)
                     .inner_margin(egui::Margin::symmetric(16, 12)),
             )
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(9.0, 7.0);
-                match self.active_tab {
-                    ActiveTab::Launch => self.ui_tab_launch(ctx, ui),
-                    ActiveTab::AuthCenter => self.ui_tab_auth_center(ctx, ui),
-                    ActiveTab::ManageBoxes => self.ui_tab_manage(ctx, ui),
-                }
+            .show(ctx, |ui| match self.active_tab {
+                ActiveTab::Launch => self.ui_tab_launch(ctx, ui),
+                ActiveTab::AuthCenter => self.ui_tab_auth_center(ctx, ui),
+                ActiveTab::ManageBoxes => self.ui_tab_manage(ctx, ui),
             });
         self.ui_modals(ctx);
     }
@@ -2379,22 +2421,27 @@ impl BoxManagerApp {
             && self.pending_vault_codex_login.is_none()
     }
 
-    fn box_status(&self, info: &SandboxInfo) -> egui::RichText {
-        let (status, color) = if self.login_occupies(&info.name) {
-            ("登录占用中", WARNING_TEXT)
+    fn box_status(&self, info: &SandboxInfo, compact: bool) -> (String, Tint) {
+        let (status, tint) = if self.login_occupies(&info.name) {
+            ("登录占用中".into(), WARNING)
         } else if info.probe_error.is_some() {
-            ("状态未知", ERROR_TEXT)
+            ("状态未知".into(), ERROR)
         } else if info.issue_count() > 0 || self.last_reload_error.is_some() {
-            ("待同步", WARNING_TEXT)
+            ("待同步".into(), WARNING)
         } else if info.running_pids > 0 {
-            ("运行中", TEXT_SECONDARY)
+            let label = if compact {
+                "运行中".into()
+            } else {
+                format!("运行中 · {}", info.running_pids)
+            };
+            (label, RUNNING)
         } else {
-            ("已停止", TEXT_MUTED)
+            ("已停止".into(), NEUTRAL)
         };
         if info.account_warning.is_some() {
-            egui::RichText::new(format!("! {status}")).color(ERROR_TEXT)
+            (format!("! {status}"), ERROR)
         } else {
-            egui::RichText::new(status).color(color)
+            (status, tint)
         }
     }
 
@@ -2422,7 +2469,7 @@ impl BoxManagerApp {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.32);
                     ui.heading("暂无托管沙盒");
-                    if styled_btn(ui, "新建或纳管沙盒", ACCENT_BLUE).clicked() {
+                    if ui_btn(ui, "新建或纳管沙盒", BtnVariant::Primary).clicked() {
                         self.active_tab = ActiveTab::ManageBoxes;
                     }
                 });
@@ -2436,7 +2483,8 @@ impl BoxManagerApp {
             .frame(
                 egui::Frame::NONE
                     .fill(BG_SURFACE)
-                    .corner_radius(9.0)
+                    .corner_radius(10)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                     .inner_margin(10.0)
                     .outer_margin(egui::Margin {
                         right: 10,
@@ -2446,10 +2494,15 @@ impl BoxManagerApp {
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong("沙盒");
+                    ui.colored_label(TEXT_MUTED, self.sandboxes.len().to_string());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(self.can_manage_boxes(), egui::Button::new("+ 新建"))
-                            .clicked()
+                        if ui_btn_compact(
+                            ui,
+                            "+ 新建",
+                            BtnVariant::Secondary,
+                            self.can_manage_boxes(),
+                        )
+                        .clicked()
                         {
                             self.show_create = true;
                             self.show_adopt = false;
@@ -2463,16 +2516,28 @@ impl BoxManagerApp {
                     .show(ui, |ui| {
                         for info in &self.sandboxes {
                             let selected = self.selected_box.as_ref() == Some(&info.name);
-                            let row = egui::Frame::NONE
-                                .corner_radius(5.0)
-                                .inner_margin(6.0)
-                                .fill(if selected { BG_BTN_SUBTLE } else { BG_SURFACE })
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        color_dot(ui, &info.border_color);
-                                        ui.allocate_ui(
-                                            egui::vec2(ui.available_width() - 86.0, 20.0),
+                            let mut frame = egui::Frame::NONE
+                                .corner_radius(8)
+                                .inner_margin(Margin::symmetric(10, 5))
+                                .begin(ui);
+                            let inner = &mut frame.content_ui;
+                            inner.set_width(inner.available_width());
+                            inner.horizontal(|ui| {
+                                color_dot(ui, &info.border_color);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let (status, tint) = self.box_status(info, true);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(status)
+                                                    .small()
+                                                    .color(tint.text),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
                                                 ui.add(
                                                     egui::Label::new(&info.name)
@@ -2481,19 +2546,29 @@ impl BoxManagerApp {
                                                 );
                                             },
                                         );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.add(
-                                                    egui::Label::new(self.box_status(info))
-                                                        .selectable(false),
-                                                );
-                                            },
-                                        );
-                                    });
-                                })
-                                .response
-                                .interact(egui::Sense::click());
+                                    },
+                                );
+                            });
+                            let row = frame.allocate_space(ui).interact(egui::Sense::click());
+                            frame.frame.fill = if selected {
+                                BG_ROW_SELECTED
+                            } else if row.hovered() {
+                                BG_HOVER
+                            } else {
+                                BG_SURFACE
+                            };
+                            frame.paint(ui);
+                            if selected {
+                                let bar = egui::Rect::from_min_size(
+                                    row.rect.left_top() + vec2(0.0, 7.0),
+                                    vec2(3.0, row.rect.height() - 14.0),
+                                );
+                                ui.painter().rect_filled(
+                                    bar,
+                                    2,
+                                    parse_hex_color32(&info.border_color),
+                                );
+                            }
                             if row
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(format!(
@@ -2528,31 +2603,42 @@ impl BoxManagerApp {
         let occupied = self.login_occupies(name);
         ui.horizontal(|ui| {
             color_dot(ui, &info.border_color);
-            ui.heading(name);
-            if !occupied {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.menu_button("更多 ▾", |ui| self.box_menu(ctx, ui, info));
+            // Allocate fixed controls first; only the name is allowed to shrink.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !occupied {
+                    ui.menu_button("更多 ▾", |ui| self.box_menu(ctx, ui, info))
+                        .response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if self.stop_button(ui, info).clicked() {
+                        self.trigger_stop_box(ctx, name.clone());
+                    }
+                }
+                let (status, tint) = self.box_status(info, false);
+                pill_badge(ui, &status, tint);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let title = egui::RichText::new(name)
+                        .heading()
+                        .strong()
+                        .color(TEXT_PRIMARY);
+                    ui.add(egui::Label::new(title).truncate())
+                        .on_hover_text(name);
                 });
-            }
+            });
         });
         if occupied {
-            ui.colored_label(WARNING_TEXT, "登录占用中，请在顶部恢复栏完成或取消登录。");
+            warning_banner(ui, WARNING, "登录占用中，请在顶部恢复栏完成或取消登录。");
         }
-        ui.label(format!("实际登录态  {}", info.account_summary));
+        surface(ui, BG_RECESSED, Margin::symmetric(10, 7), |ui| {
+            ui.label(format!("实际登录态  {}", info.account_summary));
+        });
         if let Some(warn) = &info.account_warning {
-            warning_banner(
-                ui,
-                ACCENT_RED,
-                ERROR_TEXT,
-                TEXT_PRIMARY,
-                &format!("账号告警：{warn}"),
-            );
+            warning_banner(ui, ERROR, &format!("账号告警：{warn}"));
         }
         if let Some(e) = &info.probe_error {
-            ui.colored_label(ERROR_TEXT, format!("状态未知，无法启动：{e}"));
+            warning_banner(ui, ERROR, &format!("状态未知，无法启动：{e}"));
         }
         if info.issue_count() > 0 {
-            ui.colored_label(WARNING_TEXT, info.sync_status_text());
+            warning_banner(ui, WARNING, &info.sync_status_text());
         }
         if occupied {
             return;
@@ -2577,7 +2663,7 @@ impl BoxManagerApp {
             !self.is_config_locked() && !self.in_sandbox && self.cfg.load_error.is_none(),
             |ui| {
                 ui.horizontal(|ui| {
-                    ui.add_sized([64.0, 24.0], egui::Label::new("Chrome"));
+                    ui.add_sized([64.0, 30.0], egui::Label::new("Chrome"));
                     chrome_combo(
                         ui,
                         &self.chrome_profiles,
@@ -2590,12 +2676,12 @@ impl BoxManagerApp {
                         self.cfg.get_box_chrome_profile(name),
                         selected,
                     );
-                    if styled_btn_enabled(ui, "应用", ACCENT_BLUE, changed).clicked() {
+                    if ui_btn_enabled(ui, "应用", BtnVariant::Primary, changed).clicked() {
                         self.trigger_apply_chrome_profile(ctx, name.clone(), nonempty(selected));
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.add_sized([64.0, 24.0], egui::Label::new("Codex"));
+                    ui.add_sized([64.0, 30.0], egui::Label::new("Codex"));
                     profile_combo(
                         ui,
                         "box_codex",
@@ -2626,7 +2712,7 @@ impl BoxManagerApp {
                         self.cfg.get_box_codex_auth_profile(name),
                         selected,
                     );
-                    if styled_btn_enabled(ui, "应用", ACCENT_BLUE, changed).clicked() {
+                    if ui_btn_enabled(ui, "应用", BtnVariant::Primary, changed).clicked() {
                         self.trigger_apply_codex_profile(ctx, name.clone(), nonempty(selected));
                     }
                 });
@@ -2645,44 +2731,54 @@ impl BoxManagerApp {
             if targets.is_empty() {
                 continue;
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.weak(if gui { "GUI" } else { "CLI" });
-                for target in targets {
-                    let state = info.target_state(target.id);
-                    let running = gui && state.running;
-                    let wake = running && !state.visible;
-                    let (label, color) = if wake {
-                        (format!("唤起 {}", target.short_tag), ACCENT_TEAL)
-                    } else if running {
-                        (format!("{} (已运行)", target.short_tag), BG_BTN_SUBTLE)
-                    } else {
-                        (
-                            target.label.into(),
-                            if gui { ACCENT_BLUE } else { BG_BTN_SUBTLE },
-                        )
-                    };
-                    let disabled = if info.probe_error.is_some() {
-                        Some("沙盒状态未知，请刷新后重试")
-                    } else if running && !wake {
-                        Some("窗口已在运行")
-                    } else if !wake && !self.target_detected(target.id) {
-                        Some("未检测到路径，请在「管理」页指定可执行文件")
-                    } else if self.in_sandbox || self.is_config_locked() {
-                        Some("请在宿主机上等待配置就绪")
-                    } else {
-                        None
-                    };
-                    if styled_btn_enabled(ui, &label, color, disabled.is_none())
-                        .on_disabled_hover_text(disabled.unwrap_or_default())
-                        .clicked()
-                    {
-                        if wake {
-                            self.trigger_wake_target(ctx, target.id.into());
+            ui.horizontal(|ui| {
+                let label = egui::RichText::new(if gui { "GUI" } else { "CLI" }).color(TEXT_MUTED);
+                ui.add_sized([64.0, 30.0], egui::Label::new(label));
+                ui.horizontal_wrapped(|ui| {
+                    for target in targets {
+                        let state = info.target_state(target.id);
+                        let running = gui && state.running;
+                        let wake = running && !state.visible;
+                        let (label, variant) = if wake {
+                            (format!("唤起 {}", target.short_tag), BtnVariant::Teal)
+                        } else if running {
+                            (
+                                format!("{} (已运行)", target.short_tag),
+                                BtnVariant::Secondary,
+                            )
                         } else {
-                            self.trigger_launch_target(ctx, target.id.into());
+                            (
+                                target.label.into(),
+                                if gui {
+                                    BtnVariant::Primary
+                                } else {
+                                    BtnVariant::Secondary
+                                },
+                            )
+                        };
+                        let disabled = if info.probe_error.is_some() {
+                            Some("沙盒状态未知，请刷新后重试")
+                        } else if running && !wake {
+                            Some("窗口已在运行")
+                        } else if !wake && !self.target_detected(target.id) {
+                            Some("未检测到路径，请在「管理」页指定可执行文件")
+                        } else if self.in_sandbox || self.is_config_locked() {
+                            Some("请在宿主机上等待配置就绪")
+                        } else {
+                            None
+                        };
+                        if ui_btn_enabled(ui, &label, variant, disabled.is_none())
+                            .on_disabled_hover_text(disabled.unwrap_or_default())
+                            .clicked()
+                        {
+                            if wake {
+                                self.trigger_wake_target(ctx, target.id.into());
+                            } else {
+                                self.trigger_launch_target(ctx, target.id.into());
+                            }
                         }
                     }
-                }
+                });
             });
         }
     }
@@ -2699,17 +2795,31 @@ impl BoxManagerApp {
             && !current.unwrap_or_default().eq_ignore_ascii_case(selected)
     }
 
+    fn stop_button(&self, ui: &mut egui::Ui, info: &SandboxInfo) -> egui::Response {
+        let reason = if self.is_config_locked() || self.in_sandbox {
+            Some("请在宿主机等待配置就绪")
+        } else if info.probe_error.is_some() {
+            Some("沙盒状态未知，请先刷新确认")
+        } else if info.running_pids == 0 {
+            Some("当前沙盒未运行")
+        } else {
+            None
+        };
+        ui_btn_enabled(ui, "结束沙盒", BtnVariant::DangerSubtle, reason.is_none())
+            .on_hover_text("终止该沙盒内所有运行中进程")
+            .on_disabled_hover_text(reason.unwrap_or_default())
+    }
+
     fn box_menu(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, info: &SandboxInfo) {
+        ui.spacing_mut().button_padding = vec2(10.0, 4.0);
+        ui.spacing_mut().item_spacing.y = 4.0;
         let name = &info.name;
         let enabled = !self.is_config_locked() && !self.in_sandbox;
-        if ui
-            .add_enabled(enabled, egui::Button::new("测试打开链接"))
-            .clicked()
-        {
+        if ui_btn_enabled(ui, "测试打开链接", BtnVariant::Ghost, enabled).clicked() {
             ui.close_menu();
             self.trigger_test_chrome_breakout(ctx, name.clone());
         }
-        if ui.button("打开沙盒目录").clicked() {
+        if ui_btn(ui, "打开沙盒目录", BtnVariant::Ghost).clicked() {
             ui.close_menu();
             let dir = sandboxie::resolve_box_data_dir_best_effort(&self.cfg, name);
             if dir.exists() {
@@ -2718,40 +2828,27 @@ impl BoxManagerApp {
                 self.status_text = format!("沙盒目录将在首次启动后生成：{}", dir.display());
             }
         }
-        if ui
-            .add_enabled(
-                info.quarantine_dir.is_some(),
-                egui::Button::new("打开隔离区"),
-            )
-            .clicked()
+        if ui_btn_enabled(
+            ui,
+            "打开隔离区",
+            BtnVariant::Ghost,
+            info.quarantine_dir.is_some(),
+        )
+        .clicked()
             && let Some(dir) = &info.quarantine_dir
         {
             ui.close_menu();
             let _ = Command::new("explorer.exe").arg(dir).spawn();
         }
-        if ui
-            .add_enabled(self.can_manage_boxes(), egui::Button::new("编辑沙盒"))
-            .clicked()
+        if ui_btn_enabled(ui, "编辑沙盒", BtnVariant::Ghost, self.can_manage_boxes()).clicked()
         {
             ui.close_menu();
             self.load_box_into_editor(name);
             self.active_tab = ActiveTab::ManageBoxes;
         }
         ui.separator();
-        if ui
-            .add_enabled(
-                enabled && info.running_pids > 0,
-                egui::Button::new("关闭沙盒进程"),
-            )
-            .clicked()
-        {
-            ui.close_menu();
-            self.trigger_stop_box(ctx, name.clone());
-        }
         if self.cfg.is_agent_enabled("codex")
-            && ui
-                .add_enabled(enabled, egui::Button::new("重置 GPT 登录态…"))
-                .clicked()
+            && ui_btn_enabled(ui, "重置 GPT 登录态…", BtnVariant::Ghost, enabled).clicked()
         {
             ui.close_menu();
             self.modal = ModalState::ConfirmResetBoxGptAuth {
@@ -2759,9 +2856,7 @@ impl BoxManagerApp {
             };
         }
         if (self.cfg.is_agent_enabled("antigravity") || self.cfg.is_agent_enabled("gemini_cli"))
-            && ui
-                .add_enabled(enabled, egui::Button::new("重置 AG 登录态…"))
-                .clicked()
+            && ui_btn_enabled(ui, "重置 AG 登录态…", BtnVariant::Ghost, enabled).clicked()
         {
             ui.close_menu();
             self.modal = ModalState::ConfirmResetBoxAuth {
@@ -2780,7 +2875,8 @@ impl BoxManagerApp {
                     ui.horizontal(|ui| {
                         ui.heading("Codex 账号");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if styled_btn_enabled(ui, "+ 添加账号", ACCENT_BLUE, unlocked).clicked()
+                            if ui_btn_enabled(ui, "+ 添加账号", BtnVariant::Primary, unlocked)
+                                .clicked()
                             {
                                 self.add_account_mode = self
                                     .add_account_mode
@@ -2790,9 +2886,9 @@ impl BoxManagerApp {
                         });
                     });
                     if let Some(mode) = self.add_account_mode {
-                        ui.separator();
-                        ui.add_enabled_ui(unlocked, |ui| self.add_account_panel(ctx, ui, mode));
-                        ui.separator();
+                        tray(ui, |ui| {
+                            ui.add_enabled_ui(unlocked, |ui| self.add_account_panel(ctx, ui, mode));
+                        });
                     }
                     if self.codex_auth_profiles.is_empty() {
                         ui.weak("暂无账号档案");
@@ -2816,25 +2912,46 @@ impl BoxManagerApp {
                                 usage.push(&s.name);
                             }
                         }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(&p.id);
-                            ui.label(&p.account_display);
-                            ui.weak(if usage.is_empty() {
-                                "未使用".into()
-                            } else {
-                                usage.join("、")
-                            });
-                            if ui
-                                .add_enabled(
-                                    unlocked && self.pending_vault_codex_login.is_none(),
-                                    egui::Button::new("删除").small(),
+                        row_frame(ui, |ui| {
+                            ui.allocate_ui(vec2(180.0, 26.0), |ui| {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(&p.id).strong())
+                                        .truncate(),
                                 )
-                                .clicked()
-                            {
-                                self.modal = ModalState::ConfirmDeleteCodexProfile {
-                                    profile_id: p.id.clone(),
-                                };
-                            }
+                                .on_hover_text(&p.id);
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui_btn_compact(
+                                        ui,
+                                        "删除",
+                                        BtnVariant::DangerSubtle,
+                                        unlocked && self.pending_vault_codex_login.is_none(),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.modal = ModalState::ConfirmDeleteCodexProfile {
+                                            profile_id: p.id.clone(),
+                                        };
+                                    }
+                                    let used_by = if usage.is_empty() {
+                                        "未使用".into()
+                                    } else {
+                                        usage.join("、")
+                                    };
+                                    ui.allocate_ui(vec2(230.0, 26.0), |ui| {
+                                        pill_badge(ui, &used_by, NEUTRAL)
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(egui::Label::new(&p.account_display).truncate())
+                                                .on_hover_text(&p.account_display);
+                                        },
+                                    );
+                                },
+                            );
                         });
                     }
                 });
@@ -2867,10 +2984,10 @@ impl BoxManagerApp {
                                     );
                                 }
                             });
-                            if styled_btn_enabled(
+                            if ui_btn_enabled(
                                 ui,
                                 "应用",
-                                ACCENT_BLUE,
+                                BtnVariant::Primary,
                                 !self.host_codex_profile_sel.is_empty(),
                             )
                             .on_hover_text("切换宿主机 Codex 登录态，首次切换前自动备份原账号")
@@ -2884,12 +3001,8 @@ impl BoxManagerApp {
                         });
                     });
                 });
-                egui::CollapsingHeader::new(format!(
-                    "Chrome Profiles ({})",
-                    self.chrome_profiles.len()
-                ))
-                .id_salt("profiles")
-                .show(ui, |ui| {
+                let profiles = format!("Chrome Profiles ({})", self.chrome_profiles.len());
+                collapsible_card(ui, "profiles", profiles, false, |ui| {
                     if self.chrome_profiles.is_empty() {
                         ui.weak("未检测到 Chrome Profile");
                     }
@@ -2914,9 +3027,7 @@ impl BoxManagerApp {
                         });
                     }
                 });
-                egui::CollapsingHeader::new("Chrome 扩展同步").show(ui, |ui| {
-                    self.render_chrome_ext_sync_card(ctx, ui);
-                });
+                self.render_chrome_ext_sync_card(ctx, ui);
             });
     }
 
@@ -2969,16 +3080,16 @@ impl BoxManagerApp {
         mut mode: AddAccountMode,
     ) {
         use AddAccountMode::*;
-        ui.horizontal_wrapped(|ui| {
-            for (value, label) in [
+        segments(
+            ui,
+            &mut mode,
+            &[
                 (Login, "浏览器登录"),
                 (Host, "从宿主机导入"),
                 (File, "从本地 JSON 导入"),
                 (Box, "从已有沙盒导入"),
-            ] {
-                ui.selectable_value(&mut mode, value, label);
-            }
-        });
+            ],
+        );
         self.add_account_mode = Some(mode);
         if mode == Login {
             ui.horizontal(|ui| {
@@ -2992,7 +3103,7 @@ impl BoxManagerApp {
             });
             ui.weak("授权后自动保存账号档案，并尝试还原临时使用的沙盒。");
         } else {
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 if mode == Box {
                     let selected = &self.import_codex_from_box;
                     let label = if selected.is_empty() {
@@ -3009,9 +3120,11 @@ impl BoxManagerApp {
                         .show_ui(ui, |ui| {
                             for s in &self.sandboxes {
                                 if self.login_occupies(&s.name) {
-                                    ui.add_enabled(
+                                    ui_btn_enabled(
+                                        ui,
+                                        &format!("{} · 登录占用中", s.name),
+                                        BtnVariant::Ghost,
                                         false,
-                                        egui::Button::new(format!("{} · 登录占用中", s.name)),
                                     );
                                 } else {
                                     ui.selectable_value(
@@ -3024,10 +3137,7 @@ impl BoxManagerApp {
                         });
                 }
                 ui.label("档案名（可选）");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_codex_profile_id)
-                        .hint_text("留空自动命名"),
-                );
+                ui.add(text_input(&mut self.new_codex_profile_id).hint_text("留空自动命名"));
             });
         }
         let blocker = self.add_account_blocker(mode);
@@ -3037,14 +3147,14 @@ impl BoxManagerApp {
                 if mode == Login
                     && self.pending_vault_codex_login.is_none()
                     && !matches!(self.login_state, LoginState::Invalid(_))
-                    && ui.button("前往管理").clicked()
+                    && ui_btn(ui, "前往管理", BtnVariant::Secondary).clicked()
                 {
                     self.active_tab = ActiveTab::ManageBoxes;
                 }
             });
         }
         ui.horizontal(|ui| {
-            if ui.button("取消").clicked() {
+            if ui_btn(ui, "取消", BtnVariant::Secondary).clicked() {
                 self.add_account_mode = None;
                 self.new_codex_profile_id.clear();
                 return;
@@ -3054,7 +3164,7 @@ impl BoxManagerApp {
                 File => "选择文件并导入...",
                 Host | Box => "导入",
             };
-            if !styled_btn_enabled(ui, action, ACCENT_BLUE, blocker.is_none()).clicked() {
+            if !ui_btn_enabled(ui, action, BtnVariant::Primary, blocker.is_none()).clicked() {
                 return;
             }
             let source = match mode {
@@ -3078,7 +3188,7 @@ impl BoxManagerApp {
     }
 
     fn render_chrome_ext_sync_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        card_frame(ui, |ui| {
+        collapsible_card(ui, "extensions", "Chrome 扩展同步", false, |ui| {
             section_title(
                 ui,
                 &format!(
@@ -3097,6 +3207,7 @@ impl BoxManagerApp {
                     let prev_source = source_prof.clone();
                     egui::ComboBox::from_id_salt("auth_center_chrome_ext_src_combo")
                         .width(200.0)
+                        .truncate()
                         .selected_text(&source_prof)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
@@ -3148,7 +3259,7 @@ impl BoxManagerApp {
                         .filter(|e| e.is_web_store())
                         .map(|e| e.id.clone())
                         .collect();
-                    if styled_btn_enabled(ui, "全选", BG_BTN_SUBTLE, !all_webstore_ids.is_empty())
+                    if ui_btn_enabled(ui, "全选", BtnVariant::Secondary, !all_webstore_ids.is_empty())
                         .clicked()
                     {
                         let ids = all_webstore_ids.clone();
@@ -3162,10 +3273,10 @@ impl BoxManagerApp {
                             None,
                         );
                     }
-                    if styled_btn_enabled(
+                    if ui_btn_enabled(
                         ui,
                         "全选(排除ChatGPT)",
-                        BG_BTN_SUBTLE,
+                        BtnVariant::Secondary,
                         !all_webstore_ids.is_empty(),
                     )
                     .on_hover_text("选中全部标准商店扩展，但排除名称含 ChatGPT 的扩展，防止带入扩展内会话")
@@ -3190,10 +3301,10 @@ impl BoxManagerApp {
                             None,
                         );
                     }
-                    if styled_btn_enabled(
+                    if ui_btn_enabled(
                         ui,
                         "清空勾选",
-                        BG_BTN_SUBTLE,
+                        BtnVariant::Secondary,
                         !self.cfg.chrome_shared_extension_ids.is_empty(),
                     )
                     .clicked()
@@ -3282,20 +3393,10 @@ impl BoxManagerApp {
                                             ui.weak("无本地数据");
                                         }
                                         if !ext.is_web_store() {
-                                            pill_badge(
-                                                ui,
-                                                "非商店扩展(仅同步数据)",
-                                                egui::Color32::from_rgb(92, 45, 18),
-                                                egui::Color32::from_rgb(253, 186, 116),
-                                            );
+                                            pill_badge(ui, "非商店扩展(仅同步数据)", WARNING);
                                         }
                                         if may_have_ext_session {
-                                            pill_badge(
-                                                ui,
-                                                "可能含扩展内会话",
-                                                egui::Color32::from_rgb(113, 63, 18),
-                                                egui::Color32::from_rgb(253, 224, 71),
-                                            );
+                                            pill_badge(ui, "可能含扩展内会话", WARNING);
                                         }
                                     });
                                 }
@@ -3363,6 +3464,7 @@ impl BoxManagerApp {
                     };
                     egui::ComboBox::from_id_salt("auth_center_chrome_ext_target_combo")
                         .width(230.0)
+                        .truncate()
                         .selected_text(target_label)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
@@ -3390,12 +3492,12 @@ impl BoxManagerApp {
                         vec![self.chrome_ext_sync_target.clone()]
                     };
                     let can_sync = selected_ext_count > 0 && !targets_to_sync.is_empty();
-                    if styled_btn_enabled(
+                    if ui_btn_enabled(
                         ui,
                         &format!(
                             "一键同步所选扩展与数据 ({selected_ext_count} 个 · 需先关闭 Chrome)"
                         ),
-                        ACCENT_BLUE,
+                        BtnVariant::Primary,
                         can_sync,
                     )
                     .on_hover_text(
@@ -3430,7 +3532,7 @@ impl BoxManagerApp {
                     ("冲突目录", &self.cfg.conflict_dll_dirs)
                 };
                 let unsafe_dirs: Vec<_> = dirs.iter()
-                    .filter(|d| shared && !sandboxie::is_safe_user_dir_for_ini_rule(d, &self.cfg, true))
+                    .filter(|d| !sandboxie::is_safe_user_dir_for_ini_rule(d, &self.cfg, shared))
                     .cloned().collect();
                 let warn = !unsafe_dirs.is_empty();
                 let title = format!("{title} ({})", dirs.len());
@@ -3439,12 +3541,11 @@ impl BoxManagerApp {
                 } else {
                     egui::RichText::new(title)
                 };
-                egui::CollapsingHeader::new(heading).id_salt(("dirs", shared, warn)).default_open(warn)
-                    .show(ui, |ui| {
-                        ui.add_enabled_ui(unlocked, |ui| self.directory_rules(ctx, ui, shared, &unsafe_dirs));
-                    });
+                collapsible_card(ui, ("dirs", shared, warn), heading, warn, |ui| {
+                    ui.add_enabled_ui(unlocked, |ui| self.directory_rules(ctx, ui, shared, &unsafe_dirs));
+                });
             }
-            egui::CollapsingHeader::new("运行选项").show(ui, |ui| {
+            collapsible_card(ui, "options", "运行选项", false, |ui| {
                 ui.add_enabled_ui(unlocked, |ui| {
                     if self.cfg.is_agent_enabled("antigravity") {
                         let mut cdp = self.cfg.enable_cdp_theme_daemon;
@@ -3462,25 +3563,26 @@ impl BoxManagerApp {
                     }
                 });
             });
-            egui::CollapsingHeader::new("基础路径").show(ui, |ui| {
+            collapsible_card(ui, "paths", "基础路径", false, |ui| {
                 ui.add_enabled_ui(unlocked, |ui| self.basic_paths(ctx, ui));
             });
-            egui::CollapsingHeader::new("宿主机协议辅助").show(ui, |ui| {
+            collapsible_card(ui, "protocols", "宿主机协议辅助", false, |ui| {
                 ui.add_enabled_ui(!self.is_config_locked() && !self.in_sandbox, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("修复宿主机链接用 Chrome 打开")
+                        if ui_btn(ui, "修复宿主机链接用 Chrome 打开", BtnVariant::Secondary)
                             .on_hover_text("确认后修改当前用户的 HTTP / HTTPS 打开命令").clicked() {
                             self.modal = ModalState::ConfirmFixChromeRegistry;
                         }
                         let blocked = self.antigravity_protocol_blocked;
                         let label = if blocked { "恢复 antigravity:// 自动唤起" } else { "屏蔽 antigravity:// 自动唤起" };
-                        if ui.button(label).on_hover_text("防止浏览器授权后唤起宿主机应用，屏蔽前备份原命令").clicked() {
+                        if ui_btn(ui, label, BtnVariant::Secondary).on_hover_text("防止浏览器授权后唤起宿主机应用，屏蔽前备份原命令").clicked() {
                             self.modal = ModalState::ConfirmToggleAntigravityProtocol { currently_blocked: blocked };
                         }
                     });
                 });
             });
-            if styled_btn_enabled(ui, "打开 Sandboxie", BG_BTN_SUBTLE, !self.is_busy && !self.in_sandbox).clicked() {
+            ui.add_space(4.0);
+            if ui_btn_enabled(ui, "打开 Sandboxie", BtnVariant::Secondary, !self.is_busy && !self.in_sandbox).clicked() {
                 self.launch_sandman();
             }
         });
@@ -3491,17 +3593,17 @@ impl BoxManagerApp {
         ui.horizontal(|ui| {
             ui.heading("沙盒管理");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if styled_btn_enabled(ui, "+ 新建沙盒", ACCENT_BLUE, enabled).clicked() {
+                if ui_btn_enabled(ui, "+ 新建沙盒", BtnVariant::Primary, enabled).clicked() {
                     self.show_create = !self.show_create;
                     self.show_adopt = false;
                 }
                 let count = self.unmanaged_boxes.len();
-                let (label, fill) = if count == 0 {
-                    ("纳管已有沙盒".into(), BG_BTN_SUBTLE)
+                let (label, variant) = if count == 0 {
+                    ("纳管已有沙盒".into(), BtnVariant::Secondary)
                 } else {
-                    (format!("纳管已有沙盒 ({count})"), ACCENT_TEAL)
+                    (format!("纳管已有沙盒 ({count})"), BtnVariant::Teal)
                 };
-                if styled_btn_enabled(ui, &label, fill, enabled).clicked() {
+                if ui_btn_enabled(ui, &label, variant, enabled).clicked() {
                     self.show_adopt = !self.show_adopt;
                     self.show_create = false;
                 }
@@ -3511,61 +3613,64 @@ impl BoxManagerApp {
             ui.colored_label(WARNING_TEXT, "登录期间暂停沙盒管理和全量同步。");
         }
         if enabled && self.show_create {
-            ui.horizontal_wrapped(|ui| {
-                box_fields(
-                    ui,
-                    "create",
-                    &mut self.create_box_name,
-                    &mut self.create_box_color,
-                );
-                if styled_btn(ui, "确定", ACCENT_BLUE)
-                    .on_hover_text("创建后自动同步规则")
-                    .clicked()
-                {
-                    self.save_box(ctx, None);
-                }
-                if ui.button("取消").clicked() {
-                    self.show_create = false;
-                    self.create_box_name.clear();
-                }
+            tray(ui, |ui| {
+                ui.horizontal(|ui| {
+                    box_fields(
+                        ui,
+                        "create",
+                        &mut self.create_box_name,
+                        &mut self.create_box_color,
+                    );
+                    if ui_btn(ui, "确定", BtnVariant::Primary)
+                        .on_hover_text("创建后自动同步规则")
+                        .clicked()
+                    {
+                        self.save_box(ctx, None);
+                    }
+                    if ui_btn(ui, "取消", BtnVariant::Secondary).clicked() {
+                        self.show_create = false;
+                        self.create_box_name.clear();
+                    }
+                });
             });
         }
         if enabled && self.show_adopt {
-            if self.unmanaged_boxes.is_empty() {
-                ui.weak("没有可纳管的沙盒");
-            }
-            ui.horizontal_wrapped(|ui| {
-                for name in self.unmanaged_boxes.clone() {
-                    if ui.button(format!("纳管 {name}")).clicked() {
-                        self.mutate_and_save_cfg(
-                            ctx,
-                            |c| c.add_managed_box(&name),
-                            format!("已纳管 [{name}]，请同步配置。"),
-                            Some(true),
-                        );
-                    }
+            tray(ui, |ui| {
+                if self.unmanaged_boxes.is_empty() {
+                    ui.weak("没有可纳管的沙盒");
                 }
+                ui.horizontal_wrapped(|ui| {
+                    for name in self.unmanaged_boxes.clone() {
+                        if ui_btn(ui, &format!("纳管 {name}"), BtnVariant::Secondary).clicked() {
+                            self.mutate_and_save_cfg(
+                                ctx,
+                                |c| c.add_managed_box(&name),
+                                format!("已纳管 [{name}]，请同步配置。"),
+                                Some(true),
+                            );
+                        }
+                    }
+                });
             });
         }
         for i in 0..self.sandboxes.len() {
             let info = &self.sandboxes[i];
             let name = info.name.clone();
             let editing = self.edit_target_box == name;
-            let edit = ui
-                .horizontal(|ui| {
-                    color_dot(ui, &info.border_color);
-                    ui.strong(&name);
-                    ui.label(self.box_status(info));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_enabled(
-                            enabled,
-                            egui::Button::new(if editing { "收起" } else { "编辑" }),
-                        )
-                        .clicked()
-                    })
-                    .inner
-                })
-                .inner;
+            let mut edit = false;
+            row_frame(ui, |ui| {
+                color_dot(ui, &info.border_color);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if editing { "收起" } else { "编辑" };
+                    edit = ui_btn_compact(ui, label, BtnVariant::Secondary, enabled).clicked();
+                    let (status, tint) = self.box_status(info, false);
+                    pill_badge(ui, &status, tint);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&name).strong()).truncate())
+                            .on_hover_text(&name);
+                    });
+                });
+            });
             if edit {
                 if editing {
                     self.edit_target_box.clear();
@@ -3575,39 +3680,40 @@ impl BoxManagerApp {
             }
             if enabled && self.edit_target_box == name {
                 ui.push_id(&name, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        box_fields(
-                            ui,
-                            "edit",
-                            &mut self.edit_new_name,
-                            &mut self.edit_color_hex,
-                        );
-                        if styled_btn(ui, "保存并同步", ACCENT_BLUE)
-                            .on_hover_text("改名时自动停止进程并迁移目录")
-                            .clicked()
-                        {
-                            self.save_box(ctx, Some(&name));
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button("移出托管名单")
-                            .on_hover_text("保留 Sandboxie 中的沙盒和数据")
-                            .clicked()
-                            && self.mutate_and_save_cfg(
-                                ctx,
-                                |c| c.remove_managed_box(&name),
-                                format!("已移出托管名单，保留沙盒 [{name}]。"),
-                                Some(true),
-                            )
-                        {
-                            self.edit_target_box.clear();
-                        }
-                        if styled_btn(ui, "删除沙盒…", ACCENT_RED).clicked() {
-                            self.modal = ModalState::ConfirmDeleteBox {
-                                target: name.clone(),
-                            };
-                        }
+                    tray(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            box_fields(
+                                ui,
+                                "edit",
+                                &mut self.edit_new_name,
+                                &mut self.edit_color_hex,
+                            );
+                            if ui_btn(ui, "保存并同步", BtnVariant::Primary)
+                                .on_hover_text("改名时自动停止进程并迁移目录")
+                                .clicked()
+                            {
+                                self.save_box(ctx, Some(&name));
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui_btn(ui, "移出托管名单", BtnVariant::Secondary)
+                                .on_hover_text("保留 Sandboxie 中的沙盒和数据")
+                                .clicked()
+                                && self.mutate_and_save_cfg(
+                                    ctx,
+                                    |c| c.remove_managed_box(&name),
+                                    format!("已移出托管名单，保留沙盒 [{name}]。"),
+                                    Some(true),
+                                )
+                            {
+                                self.edit_target_box.clear();
+                            }
+                            if ui_btn(ui, "删除沙盒…", BtnVariant::DangerSubtle).clicked() {
+                                self.modal = ModalState::ConfirmDeleteBox {
+                                    target: name.clone(),
+                                };
+                            }
+                        });
                     });
                 });
             }
@@ -3658,7 +3764,7 @@ impl BoxManagerApp {
                 ui.make_persistent_id(("paths", preset.id)),
                 false,
             );
-            ui.horizontal(|ui| {
+            row_frame(ui, |ui| {
                 let mut enabled = self.cfg.is_agent_enabled(preset.id);
                 if ui
                     .checkbox(&mut enabled, preset.name)
@@ -3683,55 +3789,56 @@ impl BoxManagerApp {
                         .filter(|t| self.target_detected(t.id))
                         .count();
                     if found == preset.targets.len() {
-                        ui.weak("已检测");
+                        pill_badge(ui, "已检测", RUNNING);
                     } else {
-                        ui.colored_label(
-                            WARNING_TEXT,
-                            format!("已检测 {found}/{}", preset.targets.len()),
+                        pill_badge(
+                            ui,
+                            &format!("已检测 {found}/{}", preset.targets.len()),
+                            WARNING,
                         );
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(if paths.is_open() {
-                            "路径 ▴"
-                        } else {
-                            "路径 ▾"
-                        })
-                        .clicked()
-                    {
+                    let label = if paths.is_open() {
+                        "路径 ▴"
+                    } else {
+                        "路径 ▾"
+                    };
+                    if ui_btn_compact(ui, label, BtnVariant::Ghost, true).clicked() {
                         paths.toggle(ui);
                     }
                 });
             });
             paths.show_body_unindented(ui, |ui| {
-                for target in preset.targets {
-                    ui.horizontal_wrapped(|ui| {
-                        let label = ui.label(target.label);
-                        if target.id == "gpt_desktop" {
-                            label.on_hover_text("桌面端与 CLI 共用沙盒账号。若 MSIX 受 AppContainer 限制，可指定解包版 ChatGPT.exe 或使用 Codex CLI。");
-                        }
-                        let path = self.resolved_target_exes.get(target.id).and_then(Option::as_ref);
-                        let custom = self.cfg.custom_tool_paths.get(target.id);
-                        if let Some(p) = path {
-                            ui.weak(p.display().to_string());
-                        } else {
-                            ui.colored_label(WARNING_TEXT, "未检测到路径");
-                        }
-                        if ui.button("浏览…").clicked() {
-                            let dialog = rfd::FileDialog::new().set_title(format!("选择 {}", target.label));
-                            let dialog = match target.kind {
-                                TargetKind::ElectronGui { .. } => dialog.add_filter("Executable", &["exe"]),
-                                TargetKind::TerminalCli => dialog.add_filter("CLI", &["exe", "cmd", "bat"]),
-                            };
-                            if let Some(file) = dialog.pick_file() {
-                                self.set_tool_path(ctx, target.id, Some(file.to_string_lossy().into_owned()));
+                tray(ui, |ui| {
+                    for target in preset.targets {
+                        ui.horizontal_wrapped(|ui| {
+                            let label = ui.label(target.label);
+                            if target.id == "gpt_desktop" {
+                                label.on_hover_text("桌面端与 CLI 共用沙盒账号。若 MSIX 受 AppContainer 限制，可指定解包版 ChatGPT.exe 或使用 Codex CLI。");
                             }
-                        } else if custom.is_some() && ui.button("恢复自动探测").clicked() {
-                            self.set_tool_path(ctx, target.id, None);
-                        }
-                    });
-                }
+                            let path = self.resolved_target_exes.get(target.id).and_then(Option::as_ref);
+                            let custom = self.cfg.custom_tool_paths.get(target.id);
+                            if let Some(p) = path {
+                                ui.weak(p.display().to_string());
+                            } else {
+                                ui.colored_label(WARNING_TEXT, "未检测到路径");
+                            }
+                            if ui_btn_compact(ui, "浏览…", BtnVariant::Secondary, true).clicked() {
+                                let dialog = rfd::FileDialog::new().set_title(format!("选择 {}", target.label));
+                                let dialog = match target.kind {
+                                    TargetKind::ElectronGui { .. } => dialog.add_filter("Executable", &["exe"]),
+                                    TargetKind::TerminalCli => dialog.add_filter("CLI", &["exe", "cmd", "bat"]),
+                                };
+                                if let Some(file) = dialog.pick_file() {
+                                    self.set_tool_path(ctx, target.id, Some(file.to_string_lossy().into_owned()));
+                                }
+                            } else if custom.is_some() && ui_btn_compact(ui, "恢复自动探测", BtnVariant::Secondary, true).clicked() {
+                                self.set_tool_path(ctx, target.id, None);
+                            }
+                        });
+                    }
+                });
             });
         }
     }
@@ -3784,10 +3891,14 @@ impl BoxManagerApp {
         if !unsafe_dirs.is_empty() {
             ui.colored_label(
                 WARNING_TEXT,
-                "历史共享目录可能破坏账号隔离。清理后请同步配置。",
+                if shared {
+                    "历史共享目录可能破坏账号隔离。清理后请同步配置。"
+                } else {
+                    "冲突目录存在无效路径。清理后请同步配置。"
+                },
             );
-            if styled_btn(ui, "一键清理不安全目录", ACCENT_AMBER).clicked() {
-                self.remove_dirs(ctx, true, unsafe_dirs);
+            if ui_btn(ui, "一键清理不安全目录", BtnVariant::Warning).clicked() {
+                self.remove_dirs(ctx, shared, unsafe_dirs);
             }
         }
         let dirs = if shared {
@@ -3797,21 +3908,27 @@ impl BoxManagerApp {
         };
         let mut remove = None;
         for dir in dirs {
-            ui.horizontal_wrapped(|ui| {
-                if unsafe_dirs.contains(dir) {
-                    ui.colored_label(WARNING_TEXT, dir);
-                } else {
-                    ui.label(dir);
-                }
-                if ui.small_button("移除").clicked() {
-                    remove = Some(dir.clone());
-                }
+            row_frame(ui, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui_btn_compact(ui, "移除", BtnVariant::DangerSubtle, true).clicked() {
+                        remove = Some(dir.clone());
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let color = if unsafe_dirs.contains(dir) {
+                            WARNING_TEXT
+                        } else {
+                            TEXT_SECONDARY
+                        };
+                        ui.add(egui::Label::new(egui::RichText::new(dir).color(color)).truncate())
+                            .on_hover_text(dir);
+                    });
+                });
             });
         }
         if let Some(dir) = remove {
             self.remove_dirs(ctx, shared, &[dir]);
         }
-        if ui.button("+ 添加目录").clicked()
+        if ui_btn(ui, "+ 添加目录", BtnVariant::Secondary).clicked()
             && let Some(folder) = rfd::FileDialog::new()
                 .set_title(if shared {
                     "选择共享项目目录"
@@ -3877,12 +3994,9 @@ impl BoxManagerApp {
                 let enabled = file || !pending;
                 ui.add_enabled(
                     enabled,
-                    egui::TextEdit::singleline(value).desired_width(470.0),
+                    text_input(value).desired_width(470.0),
                 );
-                if ui
-                    .add_enabled(enabled, egui::Button::new("浏览…"))
-                    .clicked()
-                {
+                if ui_btn_enabled(ui, "浏览…", BtnVariant::Secondary, enabled).clicked() {
                     let dialog = rfd::FileDialog::new().set_title(label);
                     if file {
                         if let Some(p) = dialog.add_filter("Executable", &["exe"]).pick_file() {
@@ -3895,7 +4009,7 @@ impl BoxManagerApp {
                 ui.end_row();
             }
         });
-        if styled_btn(ui, "保存路径", ACCENT_BLUE).clicked() {
+        if ui_btn(ui, "保存路径", BtnVariant::Primary).clicked() {
             let sbie = sandboxie::normalize_windows_dir_path(&self.path_sbie_dir);
             let root = sandboxie::normalize_windows_dir_path(&self.path_root_dir);
             if pending
@@ -3941,10 +4055,17 @@ fn color_dot(ui: &mut egui::Ui, hex: &str) {
         .circle_filled(r.center(), 4.5, parse_hex_color32(hex));
 }
 
+fn text_input(value: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(value)
+        .margin(Margin::symmetric(9, 4))
+        .min_size(vec2(0.0, 30.0))
+        .vertical_align(egui::Align::Center)
+}
+
 fn box_fields(ui: &mut egui::Ui, id: &str, name: &mut String, color: &mut String) {
     ui.label("名称");
     ui.add(
-        egui::TextEdit::singleline(name)
+        text_input(name)
             .desired_width(150.0)
             .hint_text("例如 work_box"),
     );
@@ -3959,14 +4080,15 @@ fn box_fields(ui: &mut egui::Ui, id: &str, name: &mut String, color: &mut String
                 ui.selectable_value(color, hex.into(), format!("{hex} {label}"));
             }
         });
-    ui.add(egui::TextEdit::singleline(color).desired_width(74.0));
+    ui.add(text_input(color).desired_width(74.0));
 }
 
 fn profile_combo(ui: &mut egui::Ui, id: &str, label: String, list: impl FnOnce(&mut egui::Ui)) {
     // ComboBox::width is a minimum. Bound the child so a long label cannot push Apply off-screen.
-    ui.allocate_ui(egui::vec2(350.0, 24.0), |ui| {
+    let width = (ui.available_width() - 72.0).clamp(100.0, 350.0);
+    ui.allocate_ui(vec2(width, 30.0), |ui| {
         egui::ComboBox::from_id_salt(id)
-            .width(350.0)
+            .width(width)
             .truncate()
             .selected_text(&label)
             .show_ui(ui, list)
@@ -4017,10 +4139,10 @@ impl BoxManagerApp {
                         ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if styled_btn(
+                            if ui_btn(
                                 ui,
                                 "自动关闭并彻底同步",
-                                egui::Color32::from_rgb(5, 150, 105),
+                                BtnVariant::Primary,
                             )
                             .clicked()
                             {
@@ -4037,10 +4159,10 @@ impl BoxManagerApp {
                                     },
                                 );
                             }
-                            if styled_btn(
+                            if ui_btn(
                                 ui,
                                 "仅同步配置(不关闭)",
-                                BG_BTN_SUBTLE,
+                                BtnVariant::Secondary,
                             )
                             .clicked()
                             {
@@ -4057,7 +4179,7 @@ impl BoxManagerApp {
                                     },
                                 );
                             }
-                            if styled_btn(ui, "取消", egui::Color32::from_rgb(38, 43, 54))
+                            if ui_btn(ui, "取消", BtnVariant::Secondary)
                                 .clicked()
                             {
                                 self.modal = ModalState::None;
@@ -4077,10 +4199,10 @@ impl BoxManagerApp {
                         ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if styled_btn(
+                            if ui_btn(
                                 ui,
                                 "删除并清空数据",
-                                egui::Color32::from_rgb(153, 27, 27),
+                                BtnVariant::Danger,
                             )
                             .clicked()
                             {
@@ -4097,10 +4219,10 @@ impl BoxManagerApp {
                                     },
                                 );
                             }
-                            if styled_btn(
+                            if ui_btn(
                                 ui,
                                 "仅删配置(保留数据)",
-                                ACCENT_BLUE,
+                                BtnVariant::Primary,
                             )
                             .clicked()
                             {
@@ -4117,7 +4239,7 @@ impl BoxManagerApp {
                                     },
                                 );
                             }
-                            if styled_btn(ui, "取消", egui::Color32::from_rgb(38, 43, 54))
+                            if ui_btn(ui, "取消", BtnVariant::Secondary)
                                 .clicked()
                             {
                                 self.modal = ModalState::None;
@@ -4135,17 +4257,17 @@ impl BoxManagerApp {
                         ui.label("检测到 Sandboxie 服务 (SbieSvc) 尚未运行，无法直接启动沙盒。\n是否立即打开 Sandboxie-Plus 主面板 (SandMan.exe) 加载驱动？");
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if styled_btn(
+                            if ui_btn(
                                 ui,
                                 "打开 SandMan.exe",
-                                egui::Color32::from_rgb(37, 99, 235),
+                                BtnVariant::Primary,
                             )
                             .clicked()
                             {
                                 self.modal = ModalState::None;
                                 self.launch_sandman();
                             }
-                            if styled_btn(ui, "取消", egui::Color32::from_rgb(38, 43, 54))
+                            if ui_btn(ui, "取消", BtnVariant::Secondary)
                                 .clicked()
                             {
                                 self.modal = ModalState::None;
@@ -4169,10 +4291,10 @@ impl BoxManagerApp {
                         ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if styled_btn_enabled(
+                            if ui_btn_enabled(
                                 ui,
                                 "确认重置",
-                                egui::Color32::from_rgb(153, 27, 27),
+                                BtnVariant::Danger,
                                 !self.in_sandbox && !self.is_config_locked(),
                             )
                             .clicked()
@@ -4210,7 +4332,7 @@ impl BoxManagerApp {
                                 }
                                 self.modal = ModalState::None;
                             }
-                            if styled_btn(ui, "取消", egui::Color32::from_rgb(38, 43, 54))
+                            if ui_btn(ui, "取消", BtnVariant::Secondary)
                                 .clicked()
                             {
                                 self.modal = ModalState::None;
@@ -4231,10 +4353,10 @@ impl BoxManagerApp {
                         ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if styled_btn(
+                            if ui_btn(
                                 ui,
                                 "确认写入",
-                                egui::Color32::from_rgb(37, 99, 235),
+                                BtnVariant::Primary,
                             )
                             .clicked()
                             {
@@ -4251,7 +4373,7 @@ impl BoxManagerApp {
                                 }
                                 self.modal = ModalState::None;
                             }
-                            if styled_btn(ui, "取消", egui::Color32::from_rgb(38, 43, 54))
+                            if ui_btn(ui, "取消", BtnVariant::Secondary)
                                 .clicked()
                             {
                                 self.modal = ModalState::None;
@@ -4271,17 +4393,17 @@ impl BoxManagerApp {
                         ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if styled_btn(
+                            if ui_btn(
                                 ui,
                                 "确认重置",
-                                egui::Color32::from_rgb(180, 83, 9),
+                                BtnVariant::Warning,
                             )
                             .clicked()
                             {
                                 self.modal = ModalState::None;
                                 self.trigger_reset_box_auth(ctx, target);
                             }
-                            if styled_btn(ui, "取消", egui::Color32::from_rgb(38, 43, 54))
+                            if ui_btn(ui, "取消", BtnVariant::Secondary)
                                 .clicked()
                             {
                                 self.modal = ModalState::None;
@@ -4301,17 +4423,17 @@ impl BoxManagerApp {
                         ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if styled_btn(
+                            if ui_btn(
                                 ui,
                                 "确认重置",
-                                egui::Color32::from_rgb(180, 83, 9),
+                                BtnVariant::Warning,
                             )
                             .clicked()
                             {
                                 self.modal = ModalState::None;
                                 self.trigger_reset_box_gpt_auth(ctx, target);
                             }
-                            if styled_btn(ui, "取消", egui::Color32::from_rgb(38, 43, 54))
+                            if ui_btn(ui, "取消", BtnVariant::Secondary)
                                 .clicked()
                             {
                                 self.modal = ModalState::None;
@@ -4331,17 +4453,17 @@ impl BoxManagerApp {
                         ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if styled_btn(
+                            if ui_btn(
                                 ui,
                                 "确认删除",
-                                egui::Color32::from_rgb(153, 27, 27),
+                                BtnVariant::Danger,
                             )
                             .clicked()
                             {
                                 self.modal = ModalState::None;
                                 self.trigger_delete_codex_profile(ctx, profile_id);
                             }
-                            if styled_btn(ui, "取消", egui::Color32::from_rgb(38, 43, 54))
+                            if ui_btn(ui, "取消", BtnVariant::Secondary)
                                 .clicked()
                             {
                                 self.modal = ModalState::None;
@@ -4369,12 +4491,7 @@ impl BoxManagerApp {
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             let confirm_label = if currently_blocked { "确认恢复" } else { "确认屏蔽" };
-                            let confirm_col = if currently_blocked {
-                                egui::Color32::from_rgb(5, 150, 105)
-                            } else {
-                                egui::Color32::from_rgb(37, 99, 235)
-                            };
-                            if styled_btn(ui, confirm_label, confirm_col).clicked() {
+                            if ui_btn(ui, confirm_label, BtnVariant::Primary).clicked() {
                                 let res = if currently_blocked {
                                     let fallback = self.cfg.resolve_target_exe("ag_agent");
                                     winapi::restore_host_antigravity_protocol(fallback.as_deref())
@@ -4391,7 +4508,7 @@ impl BoxManagerApp {
                                     winapi::is_antigravity_protocol_blocked();
                                 self.modal = ModalState::None;
                             }
-                            if styled_btn(ui, "取消", egui::Color32::from_rgb(38, 43, 54))
+                            if ui_btn(ui, "取消", BtnVariant::Secondary)
                                 .clicked()
                             {
                                 self.modal = ModalState::None;
@@ -4412,7 +4529,7 @@ impl BoxManagerApp {
                                 ui.label(&message);
                             });
                         ui.add_space(12.0);
-                        if styled_btn(ui, "确定", egui::Color32::from_rgb(37, 99, 235)).clicked() {
+                        if ui_btn(ui, "确定", BtnVariant::Primary).clicked() {
                             self.modal = ModalState::None;
                         }
                     });
@@ -4421,33 +4538,59 @@ impl BoxManagerApp {
     }
 }
 
-fn warning_banner(
-    ui: &mut egui::Ui,
-    fill: egui::Color32,
-    stroke: egui::Color32,
-    text_col: egui::Color32,
-    msg: &str,
-) {
+fn surface(ui: &mut egui::Ui, bg: Color32, margin: Margin, body: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::NONE
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0, stroke))
-        .corner_radius(8.0)
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .fill(bg)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(if bg == BG_SURFACE { 10 } else { 8 })
+        .inner_margin(margin)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(msg).color(text_col).strong().size(12.0));
+            body(ui);
         });
 }
 
-fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+fn card_frame(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    surface(ui, BG_SURFACE, Margin::same(14), body);
+}
+
+fn tray(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    surface(ui, BG_RECESSED, Margin::same(12), body);
+}
+
+fn row_frame(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    surface(ui, BG_ELEVATED, Margin::symmetric(10, 7), |ui| {
+        ui.spacing_mut().interact_size.y = 26.0;
+        ui.horizontal(body);
+    });
+}
+
+fn collapsible_card(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    title: impl Into<egui::WidgetText>,
+    open: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    card_frame(ui, |ui| {
+        egui::CollapsingHeader::new(title)
+            .id_salt(id)
+            .default_open(open)
+            .show(ui, body)
+            .header_response
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+    });
+}
+
+fn warning_banner(ui: &mut egui::Ui, tint: Tint, msg: &str) {
     egui::Frame::NONE
-        .fill(BG_SURFACE)
-        .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(10.0)
-        .inner_margin(14.0)
+        .fill(tint.bg)
+        .stroke(Stroke::new(1.0, tint.border))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            add_contents(ui);
+            ui.colored_label(tint.text, msg);
         });
 }
 
@@ -4463,46 +4606,157 @@ fn section_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     }
 }
 
-fn pill_badge(
-    ui: &mut egui::Ui,
-    text: &str,
-    bg: egui::Color32,
-    text_col: egui::Color32,
-) {
+fn pill_badge(ui: &mut egui::Ui, text: &str, tint: Tint) {
     egui::Frame::NONE
-        .fill(bg)
-        .corner_radius(10.0)
-        .inner_margin(egui::Margin::symmetric(7, 2))
+        .fill(tint.bg)
+        .stroke(Stroke::new(1.0, tint.border))
+        .corner_radius(12)
+        .outer_margin(Margin::symmetric(
+            0,
+            if ui.spacing().interact_size.y < 30.0 {
+                2
+            } else {
+                4
+            },
+        ))
+        .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(11.0).strong().color(text_col));
+            ui.add(
+                egui::Label::new(egui::RichText::new(text).small().color(tint.text))
+                    .truncate()
+                    .selectable(false),
+            )
+            .on_hover_text(text);
         });
 }
 
-fn styled_btn(ui: &mut egui::Ui, label: &str, fill: egui::Color32) -> egui::Response {
-    styled_btn_enabled(ui, label, fill, true)
+fn widget(fill: Color32, border: Color32, text: Color32) -> egui::style::WidgetVisuals {
+    egui::style::WidgetVisuals {
+        bg_fill: fill,
+        weak_bg_fill: fill,
+        bg_stroke: Stroke::new(1.0, border),
+        corner_radius: CornerRadius::same(7),
+        fg_stroke: Stroke::new(1.0, text),
+        expansion: 0.0,
+    }
 }
 
-fn styled_btn_enabled(
+fn ui_btn(ui: &mut egui::Ui, label: &str, variant: BtnVariant) -> egui::Response {
+    ui_btn_enabled(ui, label, variant, true)
+}
+
+fn ui_btn_compact(
     ui: &mut egui::Ui,
     label: &str,
-    active_fill: egui::Color32,
+    variant: BtnVariant,
     enabled: bool,
 ) -> egui::Response {
-    let (fill, text_col) = if enabled {
-        (active_fill, egui::Color32::from_rgb(249, 250, 251))
+    button(ui, label, variant, enabled, true)
+}
+
+fn ui_btn_enabled(
+    ui: &mut egui::Ui,
+    label: &str,
+    variant: BtnVariant,
+    enabled: bool,
+) -> egui::Response {
+    button(ui, label, variant, enabled, false)
+}
+
+fn button(
+    ui: &mut egui::Ui,
+    label: &str,
+    variant: BtnVariant,
+    enabled: bool,
+    compact: bool,
+) -> egui::Response {
+    use BtnVariant::*;
+    let enabled = enabled && ui.is_enabled();
+    let padding = if compact {
+        vec2(9.0, 3.0)
     } else {
-        (
-            egui::Color32::from_rgb(41, 47, 58),
-            egui::Color32::from_rgb(112, 120, 134),
+        ui.spacing().button_padding
+    };
+    let height = if compact { 26.0 } else { 30.0 };
+    let draw = |ui: &mut egui::Ui| {
+        ui.spacing_mut().button_padding = padding;
+        ui.spacing_mut().interact_size.y = height;
+        let w = &mut ui.visuals_mut().widgets;
+        if !enabled {
+            w.inactive = widget(BG_RECESSED, BORDER_SUBTLE, TEXT_DISABLED);
+        } else {
+            let mut solid = |colors: [[u8; 3]; 3]| {
+                let [base, hover, active] = colors.map(|[r, g, b]| Color32::from_rgb(r, g, b));
+                w.inactive = widget(base, hover, TEXT_PRIMARY);
+                w.hovered = widget(hover, hover, Color32::WHITE);
+                w.active = widget(active, base, TEXT_PRIMARY);
+            };
+            match variant {
+                Secondary => {}
+                Ghost => {
+                    w.inactive = widget(Color32::TRANSPARENT, Color32::TRANSPARENT, TEXT_SECONDARY);
+                }
+                DangerSubtle => {
+                    w.inactive = widget(ERROR.bg, ERROR.border, ERROR.text);
+                    w.hovered = widget(
+                        Color32::from_rgb(76, 30, 38),
+                        Color32::from_rgb(192, 71, 84),
+                        TEXT_PRIMARY,
+                    );
+                    w.active = widget(Color32::from_rgb(92, 34, 44), ERROR.border, ERROR.text);
+                }
+                Primary => solid([[37, 99, 235], [59, 130, 246], [29, 78, 216]]),
+                Teal => solid([[13, 148, 136], [20, 184, 166], [15, 118, 110]]),
+                Warning => solid([[180, 83, 9], [217, 119, 6], [146, 64, 14]]),
+                Danger => solid([[185, 28, 28], [220, 38, 38], [153, 27, 27]]),
+            }
+        }
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(label).wrap_mode(egui::TextWrapMode::Extend),
         )
     };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(egui::RichText::new(label).size(12.5).color(text_col))
-            .fill(fill)
-            .corner_radius(6.0)
-            .min_size(egui::vec2(0.0, 29.0)),
-    )
+    // A plain scope starts after the previous item, even when this button needs a new line.
+    let response = if ui.layout().main_wrap() {
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let width = ui
+            .painter()
+            .layout_no_wrap(label.into(), font, TEXT_PRIMARY)
+            .size()
+            .x;
+        ui.allocate_ui(vec2(width + 2.0 * padding.x, height), draw)
+    } else {
+        ui.scope(draw)
+    }
+    .inner;
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+fn segments<T: Copy + PartialEq>(ui: &mut egui::Ui, current: &mut T, choices: &[(T, &str)]) {
+    egui::Frame::NONE
+        .fill(BG_BASE)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(9)
+        .inner_margin(3)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for &(value, label) in choices {
+                    let variant = if value == *current {
+                        BtnVariant::Secondary
+                    } else {
+                        BtnVariant::Ghost
+                    };
+                    if ui_btn(ui, label, variant).clicked() {
+                        *current = value;
+                    }
+                }
+            });
+        });
 }
 
 fn parse_hex_color32(hex: &str) -> egui::Color32 {
@@ -4551,16 +4805,58 @@ fn setup_chinese_fonts(ctx: &egui::Context) {
 }
 
 fn setup_dark_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG_SURFACE;
-    visuals.panel_fill = BG_BASE;
-    visuals.extreme_bg_color = BG_ELEVATED;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.widgets.inactive.bg_fill = BG_ELEVATED;
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(44, 53, 70);
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(51, 65, 85);
-    visuals.selection.bg_fill = ACCENT_BLUE;
-    ctx.set_visuals(visuals);
+    use egui::{FontId, TextStyle};
+    ctx.style_mut(|style| {
+        style.text_styles = [
+            (TextStyle::Heading, FontId::proportional(17.5)),
+            (TextStyle::Body, FontId::proportional(13.5)),
+            (TextStyle::Button, FontId::proportional(13.0)),
+            (TextStyle::Small, FontId::proportional(11.5)),
+            (TextStyle::Monospace, FontId::monospace(12.5)),
+        ]
+        .into();
+        let spacing = &mut style.spacing;
+        spacing.item_spacing = vec2(8.0, 8.0);
+        spacing.button_padding = vec2(12.0, 5.5);
+        spacing.interact_size = vec2(40.0, 30.0);
+        spacing.combo_height = 260.0;
+        spacing.menu_margin = Margin::same(6);
+        spacing.menu_spacing = 4.0;
+        spacing.window_margin = Margin::same(18);
+        spacing.indent = 16.0;
+        spacing.icon_width = 16.0;
+        spacing.icon_spacing = 6.0;
+        spacing.scroll = egui::style::ScrollStyle::thin();
+
+        style.visuals = egui::Visuals::dark();
+        let v = &mut style.visuals;
+        v.window_fill = BG_SURFACE;
+        v.panel_fill = BG_BASE;
+        v.extreme_bg_color = BG_RECESSED;
+        v.faint_bg_color = Color32::from_rgb(23, 28, 39);
+        v.window_corner_radius = CornerRadius::same(12);
+        v.window_stroke = Stroke::new(1.0, BORDER_CONTROL);
+        v.menu_corner_radius = CornerRadius::same(8);
+        v.window_shadow = egui::epaint::Shadow {
+            offset: [0, 8],
+            blur: 28,
+            spread: 2,
+            color: Color32::from_black_alpha(100),
+        };
+        v.popup_shadow = egui::epaint::Shadow {
+            offset: [0, 4],
+            blur: 16,
+            spread: 1,
+            color: Color32::from_black_alpha(88),
+        };
+        v.widgets.noninteractive = widget(BG_SURFACE, BORDER_SUBTLE, TEXT_SECONDARY);
+        v.widgets.inactive = widget(BG_ELEVATED, BORDER_CONTROL, TEXT_PRIMARY);
+        v.widgets.hovered = widget(BG_HOVER, BORDER_HOVER, TEXT_PRIMARY);
+        v.widgets.active = widget(BG_ACTIVE, BORDER_FOCUS, TEXT_PRIMARY);
+        v.widgets.open = widget(BG_ROW_SELECTED, BORDER_FOCUS, TEXT_PRIMARY);
+        v.selection.bg_fill = Color32::from_rgb(34, 67, 118);
+        v.selection.stroke = Stroke::new(1.0, BORDER_FOCUS);
+    });
 }
 
 #[cfg(test)]
@@ -4659,6 +4955,14 @@ mod ui_tests {
     }
 
     fn labels(app: &mut BoxManagerApp, size: egui::Vec2) -> Vec<(String, egui::Rect, egui::Rect)> {
+        labels_after_scroll(app, size, 0.0)
+    }
+
+    fn labels_after_scroll(
+        app: &mut BoxManagerApp,
+        size: egui::Vec2,
+        scroll: f32,
+    ) -> Vec<(String, egui::Rect, egui::Rect)> {
         let ctx = egui::Context::default();
         setup_chinese_fonts(&ctx);
         setup_dark_style(&ctx);
@@ -4667,6 +4971,16 @@ mod ui_tests {
             ..Default::default()
         };
         let _ = ctx.run(input.clone(), |ctx| app.render(ctx));
+        if scroll > 0.0 {
+            let mut wheel = input.clone();
+            wheel
+                .events
+                .push(egui::Event::PointerMoved((size * 0.65).to_pos2()));
+            let _ = ctx.run(wheel, |ctx| {
+                ctx.input_mut(|input| input.smooth_scroll_delta.y = -scroll);
+                app.render(ctx);
+            });
+        }
         ctx.run(input, |ctx| app.render(ctx))
             .shapes
             .into_iter()
@@ -4689,7 +5003,8 @@ mod ui_tests {
         let mut app = app();
         let name = "W".repeat(32);
         app.sandboxes[0].name = name.clone();
-        app.selected_box = Some(name);
+        app.selected_box = Some(name.clone());
+        app.sandboxes[0].running_pids = 12;
         app.cfg
             .set_box_chrome_profile(app.selected_box.as_ref().unwrap(), Some(&"P".repeat(80)));
         for i in 0..30 {
@@ -4699,7 +5014,16 @@ mod ui_tests {
         }
         for size in [egui::vec2(960.0, 650.0), egui::vec2(1140.0, 760.0)] {
             let rows = labels(&mut app, size);
-            let mut controls = vec!["更多 ▾", "Chrome", "Codex", "应用", "GUI", "CLI"];
+            let mut controls = vec![
+                "运行中 · 12",
+                "结束沙盒",
+                "更多 ▾",
+                "Chrome",
+                "Codex",
+                "应用",
+                "GUI",
+                "CLI",
+            ];
             controls.extend(
                 BUILTIN_PRESETS
                     .iter()
@@ -4707,7 +5031,19 @@ mod ui_tests {
                     .map(|t| t.label),
             );
             assert_eq!(rows.iter().filter(|(t, _, _)| t == "应用").count(), 2);
-            let mut seen = Vec::new();
+            let (_, heading, clip) = rows
+                .iter()
+                .find(|(s, r, _)| s == &name && r.left() > 235.0)
+                .unwrap();
+            assert!(clip.contains_rect(*heading) && heading.is_finite());
+            let mut seen = vec![*heading];
+            for label in ["运行中 · 12", "结束沙盒", "更多 ▾"] {
+                let (_, rect, _) = rows.iter().find(|(s, _, _)| s == label).unwrap();
+                assert!(
+                    (rect.center().y - heading.center().y).abs() < 1.0,
+                    "{label} left the header"
+                );
+            }
             for label in controls {
                 let mut found = false;
                 for (text, rect, clip) in rows.iter().filter(|(t, _, _)| t == label) {
@@ -4727,6 +5063,141 @@ mod ui_tests {
                 }
                 assert!(found, "missing {label}");
             }
+        }
+    }
+
+    #[test]
+    fn stop_button_respects_process_state_and_ownership() {
+        let mut app = app();
+        let check = |app: &mut BoxManagerApp, expected: Option<bool>| {
+            let rows = labels(app, vec2(960.0, 650.0));
+            for label in ["结束沙盒", "更多 ▾"] {
+                assert_eq!(
+                    rows.iter().filter(|(s, _, _)| s == label).count(),
+                    usize::from(expected.is_some())
+                );
+            }
+            if let Some(enabled) = expected {
+                egui::__run_test_ui(|ui| {
+                    assert_eq!(app.stop_button(ui, &app.sandboxes[0]).enabled(), enabled);
+                });
+            }
+        };
+        check(&mut app, Some(false));
+        app.sandboxes[0].running_pids = 2;
+        check(&mut app, Some(true));
+        app.sandboxes[0].probe_error = Some("unknown".into());
+        check(&mut app, Some(false));
+        app.sandboxes[0].probe_error = None;
+        app.in_sandbox = true;
+        check(&mut app, Some(false));
+        app.in_sandbox = false;
+        app.is_busy = true;
+        check(&mut app, Some(false));
+        app.is_busy = false;
+        app.pending_config_reload = true;
+        check(&mut app, Some(false));
+        app.pending_config_reload = false;
+        app.pending_vault_codex_login = Some(session());
+        check(&mut app, None);
+    }
+
+    #[test]
+    fn account_and_management_controls_fit_both_window_sizes() {
+        let mut app = app();
+        app.codex_auth_profiles.push(CodexAuthProfileInfo {
+            id: "personal".into(),
+            account_display: "test@example.com".into(),
+            file_path: PathBuf::new(),
+        });
+        app.show_create = true;
+        app.cfg.project_dirs.push("bad*path".into());
+        app.cfg.conflict_dll_dirs.push("invalid*dir".into());
+        for size in [vec2(960.0, 650.0), vec2(1140.0, 760.0)] {
+            let check = |rows: &[(String, egui::Rect, egui::Rect)], controls: &[&str]| {
+                for label in controls {
+                    let (index, (_, rect, clip)) = rows
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (s, _, _))| s == label)
+                        .unwrap_or_else(|| panic!("missing {label} at {size:?}"));
+                    assert!(
+                        rect.is_finite()
+                            && rect.is_positive()
+                            && clip.expand(1.0).contains_rect(*rect)
+                            && egui::Rect::from_min_size(egui::Pos2::ZERO, size)
+                                .contains_rect(*rect),
+                        "{label} {rect:?} {clip:?} at {size:?}"
+                    );
+                    for (i, (other, bounds, _)) in rows.iter().enumerate() {
+                        if i != index && bounds.is_positive() {
+                            assert!(
+                                !rect.intersects(*bounds),
+                                "{label} {rect:?} overlaps {other} {bounds:?}"
+                            );
+                        }
+                    }
+                }
+            };
+            app.active_tab = ActiveTab::AuthCenter;
+            for mode in [AddAccountMode::Login, AddAccountMode::Box] {
+                app.add_account_mode = Some(mode);
+                let rows = labels(&mut app, size);
+                check(
+                    &rows,
+                    &[
+                        "工作台",
+                        "账号",
+                        "管理",
+                        "刷新",
+                        "同步配置",
+                        "+ 添加账号",
+                        "浏览器登录",
+                        "从宿主机导入",
+                        "从本地 JSON 导入",
+                        "从已有沙盒导入",
+                        "取消",
+                        "personal",
+                        "test@example.com",
+                        "未使用",
+                        "删除",
+                        "应用",
+                        "Chrome Profiles (0)",
+                        "Chrome 扩展同步",
+                    ],
+                );
+                if mode == AddAccountMode::Login {
+                    check(&rows, &["登录浏览器", "开始登录"]);
+                } else {
+                    check(&rows, &["Work", "档案名（可选）", "导入"]);
+                }
+            }
+            app.active_tab = ActiveTab::ManageBoxes;
+            check(
+                &labels(&mut app, size),
+                &[
+                    "沙盒管理",
+                    "+ 新建沙盒",
+                    "纳管已有沙盒",
+                    "名称",
+                    "颜色",
+                    "例如 work_box",
+                    "#00cc66 绿色",
+                    "#00cc66",
+                    "确定",
+                    "取消",
+                    "Work",
+                    "已停止",
+                    "编辑",
+                    "Agent 预设",
+                    "路径 ▾",
+                ],
+            );
+            let dirs = labels_after_scroll(&mut app, size, 540.0);
+            check(
+                &dirs,
+                &["一键清理不安全目录", "bad*path", "移除", "invalid*dir"],
+            );
         }
     }
 
@@ -4776,7 +5247,7 @@ mod ui_tests {
                 assert!(
                     !rows
                         .iter()
-                        .any(|(s, _, _)| matches!(s.as_str(), "应用" | "更多 ▾" | "CLI"))
+                        .any(|(s, _, _)| matches!(s.as_str(), "应用" | "结束沙盒" | "更多 ▾" | "CLI"))
                 );
             }
         }
@@ -4813,7 +5284,9 @@ mod ui_tests {
         app.login_state = LoginState::Invalid("login_failed".into());
         app.in_sandbox = true;
         app.is_admin = true;
-        let rows = labels(&mut app, egui::vec2(1140.0, 760.0));
+        let size = egui::vec2(1140.0, 760.0);
+        let mut rows = labels(&mut app, size);
+        rows.extend(labels_after_scroll(&mut app, size, 420.0));
         for alert in [
             "沙盒内运行",
             "管理员权限",
