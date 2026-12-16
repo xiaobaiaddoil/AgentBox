@@ -998,3 +998,33 @@
   - `docs/ARCHITECTURE_AND_GUIDE.md`：同步工作台「结束沙盒」按钮说明与宿主机验收清单。
   - `progress.md`：记录本轮美化与验证部署结果。
 - 回滚方式：可通过 `git revert <commit_sha>` 回退至提交 `00a6d33`（未推送远端、未合并 `main`）。
+
+## 2026-12-17 - Task: 沙盒全盘直通宿主机目录与原生用户令牌（分支 `feature/sandbox-full-host-access`）
+
+### What was done
+- 从 `main` (`2cd1713`) 在独立工作区 `E:\Projects\AgentBox-full-host-access` 检出新分支 `feature/sandbox-full-host-access`（保护原工作区 `feature/agent-updater` 未提交改动不受影响）。
+- 实现默认开启、可无损双向切换的「沙盒全盘直通宿主机目录（开发无阻）」能力（`fullHostAccess: true`）：
+  - 向托管沙盒写入全盘 `OpenPipePath=A:\`..`Z:\`（*Open for All*，覆盖宿主机程序与沙盒内新编译/安装的二进制，且不放通 `\Device\NamedPipe\*`）及 `OpenPipePath=\Device\Mup\*`（放通 WSL `\\wsl.localhost\...` 与 UNC 网络路径）。
+  - 写入 `DontOpenForBoxed=n`、`BlockNetworkFiles=n`（同步自动清理冲突的 `BlockNetworkFiles=y` / `DontOpenForBoxed=y` / `OriginalToken=n`）及免费版 Sandboxie-Plus 支持的 `OriginalToken=y`（保留宿主机原生用户令牌，消除 `mklink`/junction 与开发工具链受限令牌阻拦）。
+  - 强化高优先级多账号与跨盒隔离护栏：新增 OS Web Vault（`%LocalAppData%\Microsoft\Vault` / `%AppData%\Microsoft\Vault`）与 Antigravity 更新器（`%LocalAppData%\antigravity-updater`）`WriteFilePath` 隔离；开启全盘直通时自动生成跨沙盒根目录 `ClosedFilePath=<sandboxRootDir>\*`（同步覆盖 `[GlobalSettings] FileRootPath` 并拦截危险根路径）以及 `ReadFilePath=<sandboxieDir>\Sandboxie.ini`；关闭开关并同步可无损清理全部全盘规则并回退至 `projectDirs` 白名单模式。
+  - 精化 GPT/Codex Fail-Closed 预检 `check_gpt_auth_isolation_error`：在核验 12 项核心 GPT `WriteFilePath` 与无 `OpenCredentials` 后，仅放行直接位于 `[box_name]` 上、无进程前缀的裸盘符根路径 `OpenPipePath=X:\`，对其余通配/进程作用域/继承开放/目录重叠规则一律继续拦截。
+- 在「管理 → 运行选项」新增「沙盒全盘直通宿主机目录（开发无阻）」开关与「共享目录」标题直通状态标识，并同步更新 `config.example.json`、`README.md`、`docs/ARCHITECTURE_AND_GUIDE.md` 与项目共同记忆。
+
+### Testing
+- `cargo test`：**94 passed; 0 failed**（1.03s；含新增 3 项沙盒规则/切换对称性/GPT 预检/跨盒根保护单测与 1 项 UI 开关回归测试）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**0 errors; 0 warnings**（3.58s）。
+- `git diff --check`：**0 异常**。
+- `cargo build --release`：**0 errors; 0 warnings**（52.55s）；已复制产物至工作区根目录 `E:\Projects\AgentBox-full-host-access\AgentBox.exe`（`5,229,056` bytes，SHA-256 = `4EEA47C09FD30111D8674D2BBF8F11B6916E52F4A6F098465352E77F93AF2226`）。
+- **验证缺口说明**：当前未直接修改宿主机真实 `Sandboxie.ini` 或在宿主机实机重载 Sandboxie-Plus 驱动，需用户在宿主机运行新构建的 `AgentBox.exe` 点击「同步配置」并按 `docs/ARCHITECTURE_AND_GUIDE.md` 宿主机验收清单实测跨盘读写、`mklink`、跨盒阻断与多账号隔离效果。
+
+### Notes
+- 改动文件清单：
+  - `src/config.rs`：新增 `full_host_access`（`fullHostAccess`，默认 `true`）配置项并兼容旧配置。
+  - `src/agents.rs`：在 `antigravity` 预设 `isolated_raw_paths` 中补充 `%LocalAppData%\antigravity-updater`。
+  - `src/sandboxie.rs`：新增全盘 `OpenPipePath`、原生令牌与网络策略规则生成/冲突清理/对称回退、跨盒根目录 `ClosedFilePath`、`Sandboxie.ini` `ReadFilePath`、OS Vault `WriteFilePath`、精化 GPT Fail-Closed 预检及 3 项单元测试。
+  - `src/ui.rs`：在「管理 → 运行选项」增加全盘直通开关、在「共享目录」标题增加开启提示并补充 UI 回归测试。
+  - `config.example.json`：补充 `"fullHostAccess": true` 示例字段。
+  - `README.md` & `docs/ARCHITECTURE_AND_GUIDE.md`：更新全盘直通边界说明与宿主机验收清单。
+  - `.agents/memory/notes/2026-12-17-sandbox-full-host-access.md` & `.agents/memory/INDEX.md`：沉淀全盘直通与多账号隔离共存的长期架构决策。
+  - `progress.md`：追加本轮实施与验证记录。
+- 回滚方式：所有改动均在本地独立分支 `feature/sandbox-full-host-access`（未推送远端、未合并 `main`），可随时通过 `git worktree remove E:\Projects\AgentBox-full-host-access` + `git branch -D feature/sandbox-full-host-access` 丢弃，或在 UI 关闭「沙盒全盘直通宿主机目录」开关后点击「同步配置」无损回退 `Sandboxie.ini`。

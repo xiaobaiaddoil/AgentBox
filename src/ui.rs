@@ -3538,6 +3538,8 @@ impl BoxManagerApp {
                 let title = format!("{title} ({})", dirs.len());
                 let heading = if warn {
                     egui::RichText::new(format!("{title} · 存在不安全目录")).color(WARNING_TEXT).strong()
+                } else if shared && self.cfg.full_host_access {
+                    egui::RichText::new(format!("{title} · 全盘直通已开启"))
                 } else {
                     egui::RichText::new(title)
                 };
@@ -3547,6 +3549,25 @@ impl BoxManagerApp {
             }
             collapsible_card(ui, "options", "运行选项", false, |ui| {
                 ui.add_enabled_ui(unlocked, |ui| {
+                    let mut full_access = self.cfg.full_host_access;
+                    if ui
+                        .checkbox(&mut full_access, "沙盒全盘直通宿主机目录（开发无阻）")
+                        .on_hover_text(
+                            "所有托管沙盒对宿主机全部盘符 (A:\\..Z:\\) 及 WSL/UNC (\\Device\\Mup\\*) 具备直通读写权限（含盒内新编译/安装程序），并保留原生用户令牌 (OriginalToken=y)；同时严格保留账号 WriteFilePath、跨盒 ClosedFilePath、Sandboxie.ini 只读保护与注册表/凭据隔离。关闭后回退至共享目录白名单模式。更改后请同步配置。",
+                        )
+                        .changed()
+                    {
+                        self.mutate_and_save_cfg(
+                            ctx,
+                            |c| c.full_host_access = full_access,
+                            if full_access {
+                                "已开启沙盒全盘直通宿主机目录，请同步配置。".into()
+                            } else {
+                                "已关闭全盘直通（回退为共享目录白名单），请同步配置。".into()
+                            },
+                            Some(false),
+                        );
+                    }
                     if self.cfg.is_agent_enabled("antigravity") {
                         let mut cdp = self.cfg.enable_cdp_theme_daemon;
                         if ui.checkbox(&mut cdp, "Antigravity 主题 / 汉化 CDP 守护")
@@ -5330,5 +5351,27 @@ mod ui_tests {
         app.drain_worker_events(&egui::Context::default());
         assert_eq!(app.launch_chrome_profile_sel, "Profile 1");
         assert!(app.launch_codex_profile_sel.is_empty());
+    }
+
+    #[test]
+    fn full_host_access_toggle_and_heading_reflect_config() {
+        let mut app = app();
+        app.active_tab = ActiveTab::ManageBoxes;
+        assert!(app.cfg.full_host_access);
+        let size = egui::vec2(1140.0, 760.0);
+        let mut rows = labels(&mut app, size);
+        rows.extend(labels_after_scroll(&mut app, size, 480.0));
+        assert!(
+            rows.iter().any(|(s, _, _)| s.contains("全盘直通已开启")),
+            "expected full host access indicator on shared dirs heading"
+        );
+
+        app.cfg.full_host_access = false;
+        let mut rows_off = labels(&mut app, size);
+        rows_off.extend(labels_after_scroll(&mut app, size, 480.0));
+        assert!(
+            !rows_off.iter().any(|(s, _, _)| s.contains("全盘直通已开启")),
+            "indicator must disappear when full_host_access is disabled"
+        );
     }
 }

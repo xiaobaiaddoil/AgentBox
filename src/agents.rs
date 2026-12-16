@@ -204,6 +204,7 @@ pub const BUILTIN_PRESETS: &[AgentPreset] = &[
         isolated_raw_paths: &[
             r"%AppData%\Antigravity",
             r"%AppData%\Antigravity IDE",
+            r"%LocalAppData%\antigravity-updater",
             r"%LocalAppData%\Temp\ag-theme-daemon-*",
             r"%LocalAppData%\Temp\ag-theme-daemon.log",
             r"%LocalAppData%\Temp\ag-cdp-relaunch-guard.json",

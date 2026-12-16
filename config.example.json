@@ -18,6 +18,7 @@
   "chromeExe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
   "enableCdpThemeDaemon": true,
   "protectInstallDirs": true,
+  "fullHostAccess": true,
   "boxChromeProfiles": {
     "Account_1": "Default",
     "Account_2": "Profile 1"

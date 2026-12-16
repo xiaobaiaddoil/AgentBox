@@ -8,7 +8,7 @@
 
 - `src/agents.rs`：声明式多 Agent 预设注册表（`BUILTIN_PRESETS`），统一定义 **Google Antigravity、Cursor、Windsurf、Claude Code、OpenAI GPT / Codex (桌面端 + CLI)、Gemini CLI** 的共享路径、隔离路径、驻留回收进程、路径自动探测（含 `WindowsApps` 重解析点别名与 AppModel 注册表识别）与只读账号识别探针（含 Codex JWT 载荷只读提取邮箱与套餐计划）。
 - `src/config.rs`：`config.json` 原子读写、损坏备份保护（`config.json.corrupt-*`）、v1 → v2 无损向后兼容升级（旧配置自动保持 `enabledAgents: ["antigravity"]` 不破坏现有沙盒；遗留的 `enableLocalRelay` / `localRelayPort` 字段读取时自动忽略、保存时不再写回）、Chrome `Local State` Profile 枚举。
-- `src/sandboxie.rs`：Sandboxie-Plus 核心引擎——按已启用预设汇总去重 `OpenFilePath` / `WriteFilePath` / `ReadFilePath` / `ClosedFilePath` / `LingerProcess`；托管白名单过滤；时间戳轮转备份与原子写；无损隔离区影子迁移（`_agbm_quarantine`）；多目标进程与窗口可见性探测；原生 Win32 沙盒内 Chrome Profile 绑定与启动自愈；GUI 防双开与 CLI 隔离 PowerShell 终端启动（全链路不探测、不注入任何代理配置）。
+- `src/sandboxie.rs`：Sandboxie-Plus 核心引擎——按已启用预设汇总去重 `OpenFilePath` / `OpenPipePath` / `WriteFilePath` / `ReadFilePath` / `ClosedFilePath` / `LingerProcess` 与全盘直通策略（`DontOpenForBoxed=n` / `BlockNetworkFiles=n` / `OriginalToken=y`）；托管白名单过滤；时间戳轮转备份与原子写；无损隔离区影子迁移（`_agbm_quarantine`）；多目标进程与窗口可见性探测；原生 Win32 沙盒内 Chrome Profile 绑定与启动自愈；GUI 防双开与 CLI 隔离 PowerShell 终端启动（全链路不探测、不注入任何代理配置）。
 - `src/winapi.rs`：Win32 封装（UAC 提权、`MoveFileExW` 原子替换、`GetLocalTime`、SCM `SbieSvc` 状态、`OpenProcess`+`QueryFullProcessImageNameW`、`EnumWindows` 可见性检测与窗口唤起、Chrome 与系统 `UserChoice` ProgId 注册表探测、`HKCR`/`HKCU` 写入）。
 - `src/ui.rs`：3 标签页极简异步暗色界面（Less is More，1.5 秒后台轮询）：
   - **「工作台」**：左栏沙盒列表 + 右栏当前沙盒控制区（运行状态、实际登录态、`结束沙盒`、`更多 ▾` 次级动作菜单、Chrome / Codex 身份绑定与变更才启用的 `应用` 按钮、GUI / CLI 启动行）；
@@ -46,6 +46,11 @@
      2. 仅为已勾选的商店扩展追加当前 Windows 用户的外部安装注册。非商店扩展只复制数据。
    - 切换源时剔除新源不存在的勾选项。单一目标失效后必须重新选择。复制失败时还原当前子目录，保留已完成的目录，后续目标不执行。检查结果弹窗中的还原状态和备份路径。
 10. **零代理干预边界（Zero Proxy Config）**：AgentBox 完全不关注也不管理任何代理设置——不提供本地中继配置，不读取宿主机 WinINET `ProxyEnable` / `ProxyServer`，不向沙盒 RegHive、环境变量（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`）或浏览器/CLI 启动参数注入任何代理信息，全部网络接管交由操作系统或外部网络工具（如透明接管/分流软件）统一处理。旧版 `config.json` 中遗留的 `enableLocalRelay` / `localRelayPort` 字段会在反序列化时静默忽略，再次保存配置后自动去除。
+11. **全盘目录直通与多账号隔离共存边界（Full Host Access）**：
+    - `config.json` 新增 `fullHostAccess`（默认 `true`，可在「管理 → 运行选项」勾选切换，关闭后点击「同步配置」可无损清理全部全盘规则并回退至 `projectDirs` 白名单模式）。
+    - 开启时向每个托管沙盒写入全盘 `OpenPipePath=A:\`..`Z:\`（*Open for All*，对宿主机程序及沙盒内新编译/安装的二进制全部生效；绝不使用 `OpenPipePath=*`，确保 `\Device\NamedPipe\*` 命名管道隔离不被破坏）、`OpenPipePath=\Device\Mup\*`（放通 WSL `\\wsl.localhost\...` 与 UNC 网络路径）、`DontOpenForBoxed=n`、`BlockNetworkFiles=n`（并自动移除冲突的 `BlockNetworkFiles=y` / `DontOpenForBoxed=y` / `OriginalToken=n`）以及免费版 Sandboxie-Plus 原生支持的 `OriginalToken=y`（保留宿主机原始用户令牌，消除受限令牌导致的 `mklink`/junction 与开发工具链权限阻拦）。
+    - **高优先级隔离不变量**：依托 Sandboxie-Plus 经典优先级 `Closed > Write > Read > Open > Normal`（及 `UseRuleSpecificity=y` 下的精确路径优先），所有已启用预设的账号/凭据/运行态 `WriteFilePath`、OS 凭据与 Web Vault（`%LocalAppData%\Microsoft\{Credentials,Vault}` / `%AppData%\Microsoft\{Credentials,Vault}`）、Antigravity 更新器（`%LocalAppData%\antigravity-updater`）、跨沙盒根目录保护 `ClosedFilePath=<sandboxRootDir>\*`（同步覆盖 `[GlobalSettings] FileRootPath`）、Codex 认证档案库 `ClosedFilePath=%LocalAppData%\AgentBox\codex_auth_profiles\*`、`ReadFilePath=<sandboxieDir>\Sandboxie.ini` 以及虚拟注册表 `RegHive` / WinCred Hook 均保持严格隔离。
+    - `check_gpt_auth_isolation_error` 在核验全部 12 项核心 GPT `WriteFilePath` 完整生效且未开启 `OpenCredentials` 后，仅放行直接位于 `[box_name]` 上、无进程前缀的裸盘符根路径 `OpenPipePath=X:\`；对通配符 `*` / `C:\*`、带进程前缀规则（如 `codex.exe,C:\`）、`OpenFilePath=C:\`、`[GlobalSettings]`/`[Template_*]` 继承开放规则及直接覆盖 `.codex` / `%AppData%\Codex` 的规则一律保持 Fail-Closed 拦截。
 
 ---
 
@@ -53,7 +58,9 @@
 
 1. 关闭旧版 `AgentBox.exe`，从宿主机直接双击根目录 **`AgentBox.exe`**。
 2. 确认界面已收敛为 **「工作台 / 账号 / 管理」** 3 个顶层标签页，且不再出现任何代理/中继配置项；原有托管沙盒、登录账号与 Chrome / Codex 绑定均原样继承（旧 `config.json` 若含 `enableLocalRelay` / `localRelayPort` 不报错且不丢失数据）。
-3. 切到 **「管理」**，确认沙盒列表、单行 `Agent 预设`（含展开路径检查）、默认折叠的共享/冲突目录与系统选项均可正常展开保存，并点一次右上角 **「同步配置」**。
+3. 切到 **「管理」**，确认沙盒列表、单行 `Agent 预设`（含展开路径检查）、默认折叠的共享/冲突目录与「运行选项」（含默认开启的 **「沙盒全盘直通宿主机目录（开发无阻）」** 开关及共享目录标题的 `全盘直通已开启` 标识）均可正常展开保存，并点一次右上角 **「同步配置」**。
+   - 同步后检查 `Sandboxie.ini` 对应托管沙盒段：确认已写入 `OpenPipePath=A:\`..`Z:\`、`OpenPipePath=\Device\Mup\*`、`DontOpenForBoxed=n`、`BlockNetworkFiles=n`、`OriginalToken=y`、`ClosedFilePath=<沙盒根目录>\*`、`ReadFilePath=<Sandboxie.ini>`，且原有 `BlockNetworkFiles=y` 已移除、所有账号 `WriteFilePath` 完整保留。
+   - 从沙盒内启动任意 Agent / 隔离终端，验证：① 可在任意宿主机盘符/非 `projectDirs` 目录直接读写文件、执行 `mklink /J` 与编译运行新生成二进制，且文件真实落在宿主机而非沙盒 `drive\` 影子目录；② 无法读取其他沙盒的数据目录或 Codex 认证档案库；③ 不同沙盒内 Google / Codex 登录态依然相互独立不串号。
 4. 切到 **「账号」**，点击 **「+ 添加账号」** 确认内联面板的 4 种添加模式（浏览器登录 / 从宿主机导入 / 从本地 JSON 导入 / 从已有沙盒导入）切换流畅，宿主机 Codex 切换与默认折叠的 `Chrome Profiles` / `Chrome 扩展同步` 正常可用。
 5. 回到 **「工作台」**，验证左栏选盒、右栏身份绑定（变更后 `应用` 按钮高亮可用）、`更多 ▾` 次级动作菜单，以及 GUI 防双开/后台唤起与 CLI 隔离 PowerShell 终端启动（且终端内无 `AgentBox` 注入的 `HTTP_PROXY` 等代理变量）。
    - 选中正在运行的沙盒，确认标题右侧的 **「结束沙盒」** 可用。点击会终止该沙盒内的全部进程。沙盒已停止、状态未知、配置忙碌或待重载、在沙盒内运行时，按钮保留原位并禁用，悬停可查看原因。

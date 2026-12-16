@@ -110,6 +110,13 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub protect_install_dirs: bool,
 
+    /// Grant sandboxed agents unobstructed full read/write access to all host drives and UNC/WSL paths
+    /// with native user token (`OpenPipePath=A:\..Z:\`, `OpenPipePath=\Device\Mup\*`,
+    /// `DontOpenForBoxed=n`, `BlockNetworkFiles=n`, `OriginalToken=y`), while keeping account/credential
+    /// `WriteFilePath`, cross-sandbox `ClosedFilePath`, and registry isolation intact.
+    #[serde(default = "default_true")]
+    pub full_host_access: bool,
+
     /// Per-box Chrome profile directory name (e.g., "Default", "Profile 14")
     #[serde(default)]
     pub box_chrome_profiles: HashMap<String, String>,
@@ -263,6 +270,7 @@ impl Default for AppConfig {
             chrome_exe: default_chrome_exe(),
             enable_cdp_theme_daemon: false,
             protect_install_dirs: true,
+            full_host_access: true,
             box_chrome_profiles: HashMap::new(),
             chrome_ext_source_profile: default_chrome_ext_source_profile(),
             chrome_shared_extension_ids: Vec::new(),

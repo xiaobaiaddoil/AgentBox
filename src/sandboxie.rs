@@ -499,6 +499,39 @@ pub fn is_safe_user_dir_for_ini_rule(path: &str, cfg: &AppConfig, is_open_rule: 
     true
 }
 
+pub const FULL_HOST_UNC_OPEN_PIPE_RULE: &str = r"\Device\Mup\*";
+
+const FULL_HOST_POLICY_RULES: &[&str] = &[
+    "DontOpenForBoxed=n",
+    "BlockNetworkFiles=n",
+    "OriginalToken=y",
+];
+
+pub fn all_drive_root_paths() -> Vec<String> {
+    ('A'..='Z').map(|letter| format!(r"{letter}:\")).collect()
+}
+
+/// Returns `OpenPipePath` rules (`Open for All` in Sandboxie-Plus UI) that grant direct
+/// host filesystem access to every drive root and UNC/WSL (`\Device\Mup\*`) for all
+/// sandboxed processes, including executables created or installed inside the sandbox.
+/// Intentionally does NOT emit `OpenPipePath=*` so `\Device\NamedPipe\*` stays isolated.
+pub fn required_open_pipe_paths(cfg: &AppConfig) -> Vec<String> {
+    if !cfg.full_host_access {
+        return Vec::new();
+    }
+    let mut out = all_drive_root_paths();
+    out.push(FULL_HOST_UNC_OPEN_PIPE_RULE.to_string());
+    out
+}
+
+pub fn required_full_host_policy_rules(cfg: &AppConfig) -> &'static [&'static str] {
+    if cfg.full_host_access {
+        FULL_HOST_POLICY_RULES
+    } else {
+        &[]
+    }
+}
+
 pub fn required_open_paths(cfg: &AppConfig) -> Vec<String> {
     let u = cfg.user_home.trim_end_matches('\\');
     let home_safe = !u.is_empty() && !u.chars().any(|c| c.is_control());
@@ -550,9 +583,11 @@ pub fn required_write_paths(cfg: &AppConfig) -> Vec<String> {
         }
     }
 
-    // Always isolate OS Credential Manager directories across managed boxes
+    // Always isolate OS Credential Manager & Windows Web Vault directories across managed boxes
     push_unique(r"%LocalAppData%\Microsoft\Credentials".to_string());
     push_unique(r"%AppData%\Microsoft\Credentials".to_string());
+    push_unique(r"%LocalAppData%\Microsoft\Vault".to_string());
+    push_unique(r"%AppData%\Microsoft\Vault".to_string());
 
     list
 }
@@ -575,15 +610,18 @@ fn conflicting_rule_keys(
     req_write: &[String],
     req_read: &[String],
 ) -> HashSet<String> {
-    let mut keys = HashSet::with_capacity(req_open.len() + req_write.len() + req_read.len() * 2);
+    let mut keys =
+        HashSet::with_capacity(req_open.len() + req_write.len() * 2 + req_read.len() * 3);
     for p in req_open {
         keys.insert(normalize_rule_key(&format!("WriteFilePath={p}")));
     }
     for p in req_write {
         keys.insert(normalize_rule_key(&format!("OpenFilePath={p}")));
+        keys.insert(normalize_rule_key(&format!("OpenPipePath={p}")));
     }
     for p in req_read {
         keys.insert(normalize_rule_key(&format!("OpenFilePath={p}")));
+        keys.insert(normalize_rule_key(&format!("OpenPipePath={p}")));
         keys.insert(normalize_rule_key(&format!("WriteFilePath={p}")));
     }
     keys
@@ -638,6 +676,14 @@ pub fn required_read_paths(cfg: &AppConfig) -> Vec<String> {
                 }
             }
         }
+    }
+
+    if cfg.full_host_access
+        && let Some(ini_read) = managed_sandboxie_ini_read_path(cfg)
+        && is_safe_ini_line(&ini_read)
+        && seen.insert(ini_read.to_ascii_lowercase())
+    {
+        out.push(ini_read);
     }
 
     if !cfg.protect_install_dirs {
@@ -700,23 +746,165 @@ pub fn is_valid_codex_auth_binding(val: &str) -> bool {
     trimmed == CODEX_AUTH_BIND_HOST || is_valid_codex_profile_id(trimmed)
 }
 
+fn managed_sandboxie_ini_read_path(cfg: &AppConfig) -> Option<String> {
+    let sbie_dir = normalize_windows_dir_path(&cfg.sandboxie_dir);
+    if sbie_dir.is_empty() || !is_safe_user_dir_for_ini_rule(&sbie_dir, cfg, false) {
+        return None;
+    }
+    let ini = Path::new(&sbie_dir).join("Sandboxie.ini");
+    let s = ini.to_string_lossy().into_owned();
+    if is_safe_ini_line(&s) {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn is_safe_closed_sandbox_root(dir: &str, cfg: &AppConfig) -> bool {
+    if !is_safe_user_dir_for_ini_rule(dir, cfg, false) {
+        return false;
+    }
+    let Some(_) = normalize_closed_dll_rule(dir) else {
+        return false;
+    };
+    let cand = norm_cmp_path_str(dir);
+    if cand.len() <= 3 {
+        return false;
+    }
+    if cand.ends_with(r":\windows")
+        || cand.ends_with(r":\users")
+        || cand.ends_with(r":\program files")
+        || cand.ends_with(r":\program files (x86)")
+    {
+        return false;
+    }
+    let mut protected_targets: Vec<String> = Vec::new();
+    if !cfg.user_home.trim().is_empty() {
+        protected_targets.push(norm_cmp_path_str(&cfg.user_home));
+    }
+    if !cfg.sandboxie_dir.trim().is_empty() {
+        protected_targets.push(norm_cmp_path_str(&cfg.sandboxie_dir));
+    }
+    if let Ok(win_dir) = std::env::var("SystemRoot") {
+        if !win_dir.trim().is_empty() {
+            protected_targets.push(norm_cmp_path_str(&win_dir));
+        }
+    } else {
+        protected_targets.push(r"c:\windows".to_string());
+    }
+    for proj in &cfg.project_dirs {
+        let trimmed = normalize_windows_dir_path(proj);
+        if is_safe_user_dir_for_ini_rule(&trimmed, cfg, true) {
+            let p_norm = norm_cmp_path_str(&trimmed);
+            if p_norm.len() > 3 {
+                protected_targets.push(p_norm);
+            }
+        }
+    }
+    for prot in &protected_targets {
+        if is_same_or_ancestor_norm(&cand, prot) {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_global_sandbox_root_dir(cfg: &AppConfig, lines: &[String]) -> Option<String> {
+    let (start, end) = find_section_bounds(lines, "GlobalSettings")?;
+    let mut raw_root: Option<String> = None;
+    for line in &lines[start + 1..end] {
+        let t = line.trim();
+        if let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case("FileRootPath")
+            && !v.trim().is_empty()
+        {
+            raw_root = Some(v.trim().to_string());
+            break;
+        }
+    }
+    let template = raw_root?;
+    let mut expanded = template;
+    let user_from_home = Path::new(cfg.user_home.trim().trim_end_matches('\\'))
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    if let Some(user) = user_from_home.or_else(|| std::env::var("USERNAME").ok()) {
+        expanded = replace_case_insensitive(&expanded, "%USER%", &user);
+    }
+    if let Ok(sys_drive) = std::env::var("SystemDrive") {
+        expanded = replace_case_insensitive(&expanded, "%SystemDrive%", &sys_drive);
+    }
+    let lower = expanded.to_ascii_lowercase();
+    let base = if let Some(idx) = lower.find("%sandbox%") {
+        &expanded[..idx]
+    } else {
+        expanded.as_str()
+    };
+    let normalized = normalize_windows_dir_path(base);
+    if normalized.is_empty() || normalized.contains('%') {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn collect_sandbox_root_closed_rules(cfg: &AppConfig, ini_lines: Option<&[String]>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_root = |raw: &str| {
+        if is_safe_closed_sandbox_root(raw, cfg)
+            && let Some(rule) = normalize_closed_dll_rule(raw)
+            && is_safe_ini_line(&rule)
+            && seen.insert(rule.to_ascii_lowercase())
+        {
+            out.push(rule);
+        }
+    };
+    if let Some(lines) = ini_lines
+        && let Some(global_root) = extract_global_sandbox_root_dir(cfg, lines)
+    {
+        push_root(&global_root);
+    }
+    if !cfg.sandbox_root_dir.trim().is_empty() {
+        push_root(&cfg.sandbox_root_dir);
+    }
+    out
+}
+
+#[cfg(test)]
 pub fn required_closed_paths(cfg: &AppConfig) -> Vec<String> {
+    required_closed_paths_with_ini(cfg, None)
+}
+
+fn required_closed_paths_with_ini(cfg: &AppConfig, ini_lines: Option<&[String]>) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for dir in &cfg.conflict_dll_dirs {
-        if let Some(rule) = normalize_closed_dll_rule(dir) {
-            if is_safe_ini_line(&rule) && seen.insert(rule.to_ascii_lowercase()) {
-                out.push(rule);
-            }
+        if let Some(rule) = normalize_closed_dll_rule(dir)
+            && is_safe_ini_line(&rule)
+            && seen.insert(rule.to_ascii_lowercase())
+        {
+            out.push(rule);
         }
     }
     // Always protect AgentBox's managed Codex auth profile vault from cross-sandbox reads
     if seen.insert(CODEX_AUTH_VAULT_CLOSED_RULE.to_ascii_lowercase()) {
         out.push(CODEX_AUTH_VAULT_CLOSED_RULE.to_string());
     }
+    // When full host access opens all drives, protect sandbox container root from cross-box reads
+    if cfg.full_host_access {
+        for rule in collect_sandbox_root_closed_rules(cfg, ini_lines) {
+            if seen.insert(rule.to_ascii_lowercase()) {
+                out.push(rule);
+            }
+        }
+    }
     out
 }
 
+#[cfg(test)]
 fn stale_managed_rule_keys(
     cfg: &AppConfig,
     req_open: &[String],
@@ -725,9 +913,42 @@ fn stale_managed_rule_keys(
     req_closed: &[String],
     req_linger: &[String],
 ) -> HashSet<String> {
+    let req_open_pipe = required_open_pipe_paths(cfg);
+    let req_policy = required_full_host_policy_rules(cfg);
+    stale_managed_rule_keys_with_ini(
+        cfg,
+        req_open,
+        &req_open_pipe,
+        req_policy,
+        req_write,
+        req_read,
+        req_closed,
+        req_linger,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stale_managed_rule_keys_with_ini(
+    cfg: &AppConfig,
+    req_open: &[String],
+    req_open_pipe: &[String],
+    req_policy: &[&str],
+    req_write: &[String],
+    req_read: &[String],
+    req_closed: &[String],
+    req_linger: &[String],
+    ini_lines: Option<&[String]>,
+) -> HashSet<String> {
     let mut active_keys = HashSet::new();
     for p in req_open {
         active_keys.insert(normalize_rule_key(&format!("OpenFilePath={p}")));
+    }
+    for p in req_open_pipe {
+        active_keys.insert(normalize_rule_key(&format!("OpenPipePath={p}")));
+    }
+    for rule in req_policy {
+        active_keys.insert(normalize_rule_key(rule));
     }
     for p in req_write {
         active_keys.insert(normalize_rule_key(&format!("WriteFilePath={p}")));
@@ -749,6 +970,21 @@ fn stale_managed_rule_keys(
             stale.insert(nk);
         }
     };
+
+    // Full-host-access rules become stale cleanly if the user toggles full_host_access OFF
+    for drive in all_drive_root_paths() {
+        insert_if_inactive(format!("OpenPipePath={drive}"));
+    }
+    insert_if_inactive(format!("OpenPipePath={FULL_HOST_UNC_OPEN_PIPE_RULE}"));
+    for rule in FULL_HOST_POLICY_RULES {
+        insert_if_inactive((*rule).to_string());
+    }
+    for rule in collect_sandbox_root_closed_rules(cfg, ini_lines) {
+        insert_if_inactive(format!("ClosedFilePath={rule}"));
+    }
+    if let Some(ini_read) = managed_sandboxie_ini_read_path(cfg) {
+        insert_if_inactive(format!("ReadFilePath={ini_read}"));
+    }
 
     for rp in &cfg.removed_project_dirs {
         let t = normalize_windows_dir_path(rp);
@@ -1369,6 +1605,36 @@ fn is_truthy_ini_val(val: &str) -> bool {
         || t.eq_ignore_ascii_case("true")
 }
 
+fn is_falsy_ini_val(val: &str) -> bool {
+    let t = val.trim();
+    t.eq_ignore_ascii_case("n")
+        || t.eq_ignore_ascii_case("no")
+        || t == "0"
+        || t.eq_ignore_ascii_case("false")
+}
+
+fn is_conflicting_full_host_policy_line(line: &str, cfg: &AppConfig) -> bool {
+    if !cfg.full_host_access {
+        return false;
+    }
+    let Some((k, v)) = line.trim().split_once('=') else {
+        return false;
+    };
+    let k = k.trim();
+    (k.eq_ignore_ascii_case("BlockNetworkFiles") && is_truthy_ini_val(v))
+        || (k.eq_ignore_ascii_case("DontOpenForBoxed") && is_truthy_ini_val(v))
+        || (k.eq_ignore_ascii_case("OriginalToken") && is_falsy_ini_val(v))
+}
+
+fn is_unscoped_bare_drive_root(raw_val: &str) -> bool {
+    let trimmed = raw_val.trim();
+    let bytes = trimmed.as_bytes();
+    bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+}
+
 fn is_truthy_open_credentials_line(line: &str) -> bool {
     if let Some((k, v)) = line.trim().split_once('=') {
         k.trim().eq_ignore_ascii_case("OpenCredentials") && is_truthy_ini_val(v)
@@ -1682,6 +1948,17 @@ pub fn check_gpt_auth_isolation_error(cfg: &AppConfig, box_name: &str) -> Option
                 if key_trimmed.eq_ignore_ascii_case("OpenFilePath")
                     || key_trimmed.eq_ignore_ascii_case("OpenPipePath")
                 {
+                    // When full_host_access is enabled and all required GPT WriteFilePath rules
+                    // are verified present on `[box_name]` above, AgentBox's own unscoped bare
+                    // drive-root `OpenPipePath=X:\` on `[box_name]` sits strictly below every
+                    // `WriteFilePath` in both classical (`Write > Open`) and specificity evaluation.
+                    if cfg.full_host_access
+                        && sec.eq_ignore_ascii_case(box_name)
+                        && key_trimmed.eq_ignore_ascii_case("OpenPipePath")
+                        && is_unscoped_bare_drive_root(rest)
+                    {
+                        continue;
+                    }
                     let norm_open = expand_sandboxie_path_for_check(rest, &u_norm);
                     if open_file_path_conflicts_with_gpt_auth(&norm_open, &u_norm) {
                         return Some(format!(
@@ -1755,18 +2032,23 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
     }
 
     let req_open = required_open_paths(cfg);
+    let req_open_pipe = required_open_pipe_paths(cfg);
+    let req_policy = required_full_host_policy_rules(cfg);
     let req_write = required_write_paths(cfg);
     let req_read = required_read_paths(cfg);
-    let req_closed = required_closed_paths(cfg);
+    let req_closed = required_closed_paths_with_ini(cfg, Some(&lines));
     let req_linger = required_linger_processes(cfg);
     let conflict_keys = conflicting_rule_keys(&req_open, &req_write, &req_read);
-    let stale_keys = stale_managed_rule_keys(
+    let stale_keys = stale_managed_rule_keys_with_ini(
         cfg,
         &req_open,
+        &req_open_pipe,
+        req_policy,
         &req_write,
         &req_read,
         &req_closed,
         &req_linger,
+        Some(&lines),
     );
     let shadow_checks = shadow_check_rel_paths_for_cfg(cfg);
 
@@ -1799,7 +2081,9 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
                     }
                 }
             }
-            if let Some(rest) = strip_prefix_ascii_ci(bl, "OpenFilePath=") {
+            if let Some(rest) = strip_prefix_ascii_ci(bl, "OpenFilePath=")
+                .or_else(|| strip_prefix_ascii_ci(bl, "OpenPipePath="))
+            {
                 let trimmed_rest = rest.trim();
                 if normalize_windows_dir_path(trimmed_rest) != trimmed_rest {
                     trailing_slash_count += 1;
@@ -1814,8 +2098,18 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
                 missing_count += 1;
             }
         }
+        for rule in req_policy {
+            if !norm_set.contains(&normalize_rule_key(rule)) {
+                missing_count += 1;
+            }
+        }
         for p in &req_open {
             if !norm_set.contains(&normalize_rule_key(&format!("OpenFilePath={p}"))) {
+                missing_count += 1;
+            }
+        }
+        for p in &req_open_pipe {
+            if !norm_set.contains(&normalize_rule_key(&format!("OpenPipePath={p}"))) {
                 missing_count += 1;
             }
         }
@@ -1850,7 +2144,9 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
             }
         }
         for entry in &norm_set {
-            if is_truthy_open_credentials_line(entry) {
+            if is_truthy_open_credentials_line(entry)
+                || is_conflicting_full_host_policy_line(entry, cfg)
+            {
                 stale_removed_count += 1;
             }
         }
@@ -2565,26 +2861,35 @@ fn apply_sync_rules_in_memory(
     }
 
     let req_open = required_open_paths(cfg);
+    let req_open_pipe = required_open_pipe_paths(cfg);
+    let req_policy = required_full_host_policy_rules(cfg);
     let req_write = required_write_paths(cfg);
     let req_read = required_read_paths(cfg);
-    let req_closed = required_closed_paths(cfg);
+    let req_closed = required_closed_paths_with_ini(cfg, Some(lines));
     let req_linger = required_linger_processes(cfg);
     let conflict_keys = conflicting_rule_keys(&req_open, &req_write, &req_read);
-    let stale_keys = stale_managed_rule_keys(
+    let stale_keys = stale_managed_rule_keys_with_ini(
         cfg,
         &req_open,
+        &req_open_pipe,
+        req_policy,
         &req_write,
         &req_read,
         &req_closed,
         &req_linger,
+        Some(lines),
     );
 
     let mut req_entries: Vec<String> = CORE_REQUIRED_BOX_RULES
         .iter()
+        .chain(req_policy.iter())
         .map(|s| (*s).to_string())
         .collect();
     for p in &req_open {
         req_entries.push(format!("OpenFilePath={p}"));
+    }
+    for p in &req_open_pipe {
+        req_entries.push(format!("OpenPipePath={p}"));
     }
     for p in &req_write {
         req_entries.push(format!("WriteFilePath={p}"));
@@ -2629,11 +2934,20 @@ fn apply_sync_rules_in_memory(
                     lines[i] = fixed.clone();
                     raw = fixed;
                 }
+            } else if let Some(rest) = strip_prefix_ascii_ci(&raw, "OpenPipePath=") {
+                let trimmed_rest = rest.trim();
+                let fixed_path = normalize_windows_dir_path(trimmed_rest);
+                if fixed_path != trimmed_rest {
+                    let fixed = format!("OpenPipePath={fixed_path}");
+                    lines[i] = fixed.clone();
+                    raw = fixed;
+                }
             }
 
             let nk = normalize_rule_key(&raw);
             let should_remove = bad_keys.contains(nk.as_str())
                 || is_truthy_open_credentials_line(&raw)
+                || is_conflicting_full_host_policy_line(&raw, cfg)
                 || stale_keys.contains(&nk)
                 || conflict_keys.contains(&nk)
                 || (!raw.is_empty() && seen_in_box.contains(&nk));
@@ -2705,7 +3019,11 @@ pub(crate) fn sync_all_sandboxes_with_ops(
             let template = [
                 format!("[{new_name}]"),
                 "Enabled=y".to_string(),
-                "BlockNetworkFiles=y".to_string(),
+                if cfg.full_host_access {
+                    "BlockNetworkFiles=n".to_string()
+                } else {
+                    "BlockNetworkFiles=y".to_string()
+                },
                 "RecoverFolder=%Desktop%".to_string(),
                 "RecoverFolder=%Personal%".to_string(),
                 "RecoverFolder=%{374DE290-123F-4565-9164-39C4925E467B}%".to_string(),
@@ -6429,6 +6747,7 @@ mod tests {
                 "codex".to_string(),
             ],
             custom_tool_paths: HashMap::new(),
+            full_host_access: true,
             load_error: None,
             load_backup_path: None,
         };
@@ -6555,6 +6874,7 @@ mod tests {
             host_codex_auth_profile: None,
             enabled_agents: vec!["antigravity".to_string()],
             custom_tool_paths: HashMap::new(),
+            full_host_access: true,
             load_error: None,
             load_backup_path: None,
         };
@@ -6642,6 +6962,7 @@ mod tests {
             host_codex_auth_profile: None,
             enabled_agents: vec!["claude_code".to_string()],
             custom_tool_paths: HashMap::new(),
+            full_host_access: true,
             load_error: None,
             load_backup_path: None,
         };
@@ -6799,6 +7120,7 @@ mod tests {
             host_codex_auth_profile: None,
             enabled_agents: vec!["antigravity".to_string()],
             custom_tool_paths: HashMap::new(),
+            full_host_access: true,
             load_error: None,
             load_backup_path: None,
         };
@@ -6915,6 +7237,7 @@ mod tests {
             host_codex_auth_profile: None,
             enabled_agents: vec!["antigravity".to_string()],
             custom_tool_paths: HashMap::new(),
+            full_host_access: true,
             load_error: None,
             load_backup_path: None,
         };
@@ -6970,6 +7293,7 @@ mod tests {
             host_codex_auth_profile: None,
             enabled_agents: vec!["antigravity".to_string()],
             custom_tool_paths: HashMap::new(),
+            full_host_access: true,
             load_error: None,
             load_backup_path: None,
         };
@@ -7039,6 +7363,7 @@ mod tests {
             host_codex_auth_profile: None,
             enabled_agents: vec!["antigravity".to_string()],
             custom_tool_paths: HashMap::new(),
+            full_host_access: true,
             load_error: None,
             load_backup_path: None,
         };
@@ -7233,6 +7558,7 @@ mod tests {
             host_codex_auth_profile: None,
             enabled_agents: vec!["antigravity".to_string()],
             custom_tool_paths: HashMap::new(),
+            full_host_access: true,
             load_error: None,
             load_backup_path: None,
         };
@@ -9852,5 +10178,238 @@ WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n";
         assert!(ext_root.join("AgentBoxExtSyncBackup").join("20261204-010101").is_dir());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_full_host_access_sync_and_clean_toggle_roundtrip() {
+        // Default & legacy JSON without `fullHostAccess` default to true
+        assert!(AppConfig::default().full_host_access);
+        let legacy: AppConfig = serde_json::from_str(r#"{"managedBoxes":["box1"]}"#).unwrap();
+        assert!(legacy.full_host_access);
+
+        let tmp = make_temp_test_dir("full_host_access_rt");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let host_home = tmp.join("home");
+        let sb_root = tmp.join("Sandboxes");
+        let custom_global_root = tmp.join("GlobalBoxes");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::create_dir_all(&custom_global_root).unwrap();
+
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nBlockNetworkFiles=y\r\nDontOpenForBoxed=y\r\nOriginalToken=n\r\nOpenPipePath=C:\\\\\r\n",
+                custom_global_root.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["box1".to_string()]),
+            protect_install_dirs: false,
+            full_host_access: true,
+            enabled_agents: vec!["antigravity".to_string(), "codex".to_string()],
+            ..AppConfig::default()
+        };
+
+        let snap_before = get_sandbox_snapshot(&cfg);
+        assert!(snap_before.managed[0].stale_removed_count >= 3);
+        assert_eq!(snap_before.managed[0].trailing_slash_count, 1);
+
+        let mock_ops = MockRuntimeOps::stopped();
+        sync_all_sandboxes_with_ops(&mut cfg, &cfg_file, Some("box2"), "#3399ff", false, &mock_ops)
+            .unwrap();
+
+        let lines = read_ini_lines_auto(&ini).unwrap();
+        for box_name in ["box1", "box2"] {
+            let (s, e) = find_section_bounds(&lines, box_name).unwrap();
+            let sec = &lines[s + 1..e];
+            assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(r"OpenPipePath=A:\")));
+            assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(r"OpenPipePath=C:\")));
+            assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(r"OpenPipePath=Z:\")));
+            assert!(sec
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(r"OpenPipePath=\Device\Mup\*")));
+            assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case("OpenPipePath=*")));
+            assert!(sec.iter().any(|l| l.eq_ignore_ascii_case("DontOpenForBoxed=n")));
+            assert!(sec.iter().any(|l| l.eq_ignore_ascii_case("BlockNetworkFiles=n")));
+            assert!(sec.iter().any(|l| l.eq_ignore_ascii_case("OriginalToken=y")));
+            assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case("BlockNetworkFiles=y")));
+            assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case("DontOpenForBoxed=y")));
+            assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case("OriginalToken=n")));
+            assert!(sec
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(r"WriteFilePath=%LocalAppData%\Microsoft\Vault")));
+            assert!(sec
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(r"WriteFilePath=%AppData%\Microsoft\Vault")));
+            assert!(sec
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(r"WriteFilePath=%LocalAppData%\antigravity-updater")));
+            assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(
+                r"ClosedFilePath={}\*",
+                sb_root.display()
+            ))));
+            assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(
+                r"ClosedFilePath={}\*",
+                custom_global_root.display()
+            ))));
+            assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(
+                "ReadFilePath={}",
+                ini.display()
+            ))));
+            assert_eq!(check_gpt_auth_isolation_error(&cfg, box_name), None);
+        }
+
+        let snap_after_on = get_sandbox_snapshot(&cfg);
+        assert_eq!(snap_after_on.managed.len(), 2);
+        for info in &snap_after_on.managed {
+            assert_eq!(info.issue_count(), 0, "unexpected issues for {}", info.name);
+        }
+
+        // Toggle OFF -> all full-host-access rules cleanly detected and removed
+        cfg.full_host_access = false;
+        let snap_before_off = get_sandbox_snapshot(&cfg);
+        assert!(snap_before_off.managed[0].stale_removed_count >= 30);
+
+        sync_all_sandboxes_with_ops(&mut cfg, &cfg_file, None, "#00cc66", false, &mock_ops).unwrap();
+        let lines_off = read_ini_lines_auto(&ini).unwrap();
+        let (s, e) = find_section_bounds(&lines_off, "box1").unwrap();
+        let sec = &lines_off[s + 1..e];
+        assert!(!sec.iter().any(|l| l.to_ascii_lowercase().starts_with("openpipepath=")));
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case("DontOpenForBoxed=n")));
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case("BlockNetworkFiles=n")));
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case("OriginalToken=y")));
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(
+            r"ClosedFilePath={}\*",
+            sb_root.display()
+        ))));
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(
+            "ReadFilePath={}",
+            ini.display()
+        ))));
+        assert!(sec
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(&format!("ClosedFilePath={CODEX_AUTH_VAULT_CLOSED_RULE}"))));
+        assert_eq!(check_gpt_auth_isolation_error(&cfg, "box1"), None);
+
+        let snap_after_off = get_sandbox_snapshot(&cfg);
+        for info in &snap_after_off.managed {
+            assert_eq!(info.issue_count(), 0, "unexpected issues after toggle off for {}", info.name);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_gpt_preflight_allows_unscoped_box_drive_openpipe_but_blocks_unsafe_variants() {
+        let tmp = make_temp_test_dir("gpt_full_host_preflight");
+        let ini_path = tmp.join("Sandboxie.ini");
+        let mut cfg = AppConfig {
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            user_home: r"C:\Users\demo".to_string(),
+            full_host_access: true,
+            ..AppConfig::default()
+        };
+
+        let valid_box = "\
+[GlobalSettings]\r\n\
+[gpt1]\r\n\
+Enabled=y\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\auth.json\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\models_cache.json\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\sessions\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\memories\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\history.jsonl\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\*.sqlite*\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\app-server-daemon\r\n\
+WriteFilePath=%AppData%\\Codex\r\n\
+WriteFilePath=%AppData%\\ChatGPT\r\n\
+WriteFilePath=%AppData%\\OpenAI\r\n\
+WriteFilePath=%LocalAppData%\\Packages\\OpenAI.Codex_*\r\n\
+WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n";
+
+        // Allowed: unscoped bare drive-root OpenPipePath + \Device\Mup\* directly on [gpt1]
+        fs::write(
+            &ini_path,
+            format!("{valid_box}OpenPipePath=C:\\\r\nOpenPipePath=E:\\\r\nOpenPipePath=\\Device\\Mup\\*\r\n"),
+        )
+        .unwrap();
+        assert_eq!(check_gpt_auth_isolation_error(&cfg, "gpt1"), None);
+
+        // Blocked when full_host_access is disabled
+        cfg.full_host_access = false;
+        assert!(check_gpt_auth_isolation_error(&cfg, "gpt1").is_some());
+        cfg.full_host_access = true;
+
+        // Blocked: wildcard, process-scoped drive root, OpenFilePath=C:\, user profile, .codex, or GlobalSettings/Template
+        for bad_ini in [
+            format!("{valid_box}OpenPipePath=*\r\n"),
+            format!("{valid_box}OpenPipePath=C:\\*\r\n"),
+            format!("{valid_box}OpenPipePath=codex.exe,C:\\\r\n"),
+            format!("{valid_box}OpenFilePath=C:\\\r\n"),
+            format!("{valid_box}OpenPipePath=C:\\Users\\demo\r\n"),
+            format!("{valid_box}OpenPipePath=C:\\Users\\demo\\.codex\r\n"),
+            format!(
+                "[GlobalSettings]\r\nOpenPipePath=C:\\\r\n{}",
+                valid_box.strip_prefix("[GlobalSettings]\r\n").unwrap()
+            ),
+            format!(
+                "{valid_box}Template=BroadOpen\r\n[Template_BroadOpen]\r\nOpenPipePath=C:\\\r\n"
+            ),
+        ] {
+            fs::write(&ini_path, &bad_ini).unwrap();
+            assert!(
+                check_gpt_auth_isolation_error(&cfg, "gpt1").is_some(),
+                "must fail-closed on unsafe INI:\n{bad_ini}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_closed_sandbox_root_rejects_unsafe_paths_and_honors_global_file_root() {
+        let cfg = AppConfig {
+            user_home: r"C:\Users\alice".to_string(),
+            sandboxie_dir: r"D:\Program Files\Sandboxie-Plus".to_string(),
+            sandbox_root_dir: r"D:\Program Files\Sandbox".to_string(),
+            project_dirs: vec![r"E:\Projects".to_string()],
+            full_host_access: true,
+            ..AppConfig::default()
+        };
+
+        assert!(is_safe_closed_sandbox_root(r"D:\Program Files\Sandbox", &cfg));
+        assert!(is_safe_closed_sandbox_root(r"F:\MyBoxes\alice", &cfg));
+        for unsafe_dir in [
+            r"C:\",
+            r"D:\",
+            r"C:\Users",
+            r"C:\Users\alice",
+            r"C:\Windows",
+            r"D:\Program Files",
+            r"D:\Program Files\Sandboxie-Plus",
+            r"E:\Projects",
+            r"D:\Sandbox\*",
+            r"D:\Sandbox\..\Other",
+        ] {
+            assert!(
+                !is_safe_closed_sandbox_root(unsafe_dir, &cfg),
+                "must reject unsafe sandbox root: {unsafe_dir}"
+            );
+        }
+
+        let ini_lines = vec![
+            "[GlobalSettings]".to_string(),
+            r"FileRootPath=F:\MyBoxes\%USER%\%SANDBOX%".to_string(),
+        ];
+        let closed = required_closed_paths_with_ini(&cfg, Some(&ini_lines));
+        assert!(closed.iter().any(|p| p.eq_ignore_ascii_case(r"F:\MyBoxes\alice\*")));
+        assert!(closed.iter().any(|p| p.eq_ignore_ascii_case(r"D:\Program Files\Sandbox\*")));
     }
 }
