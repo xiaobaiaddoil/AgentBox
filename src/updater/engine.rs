@@ -1,0 +1,943 @@
+use super::*;
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, Write},
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::{AsRawHandle, FromRawHandle},
+        process::CommandExt,
+    },
+    process::Command,
+};
+use windows_sys::Win32::{
+    Foundation::{ERROR_CANCELLED, GetLastError},
+    Storage::FileSystem::*,
+    System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+    UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
+};
+
+pub fn component(s: &str) -> bool {
+    let stem = s
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    !s.is_empty()
+        && !s.ends_with([' ', '.'])
+        && !s
+            .chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*%".contains(c))
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !["COM", "LPT"].iter().any(|p| {
+            stem.strip_prefix(p)
+                .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
+        })
+}
+pub fn safe_path(p: &Path) -> Result<()> {
+    let s = p.to_str().ok_or("非法路径编码")?;
+    if !s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        || !s[1..].starts_with(":\\")
+        || s[3..]
+            .split('\\')
+            .any(|c| !component(c) || c.eq_ignore_ascii_case("WindowsApps"))
+    {
+        return Err("拒绝不安全路径或 WindowsApps 别名".into());
+    }
+    Ok(())
+}
+pub fn shared_host(p: &Path) -> bool {
+    matches!(
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .as_str(),
+        "node.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "cmd.exe"
+            | "conhost.exe"
+            | "explorer.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+            | "msiexec.exe"
+    )
+}
+fn io(e: std::io::Error) -> String {
+    e.to_string()
+}
+fn ordinary_dir(attrs: u32) -> bool {
+    attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == FILE_ATTRIBUTE_DIRECTORY
+}
+
+// Pin each ancestor without FILE_SHARE_DELETE. Inspect the opened object itself,
+// never follow a junction while creating the next component.
+pub(super) fn directories(dir: &Path, create: bool) -> Result<Vec<File>> {
+    safe_path(dir)?;
+    let mut locks = vec![];
+    let mut parts: Vec<_> = dir.ancestors().collect();
+    parts.reverse();
+    for part in parts {
+        if create && part.parent().is_some() {
+            match fs::create_dir(part) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(io(e)),
+            }
+        }
+        let f = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(part)
+            .map_err(io)?;
+        let meta = f.metadata().map_err(io)?;
+        if !ordinary_dir(meta.file_attributes()) {
+            return Err("拒绝重解析目录".into());
+        }
+        locks.push(f);
+    }
+    Ok(locks)
+}
+pub(super) fn lock_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(io)?;
+    let meta = file.metadata().map_err(io)?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err("非法文件".into());
+    }
+    Ok(file)
+}
+fn identity(f: &File) -> Result<(u32, u32, u32)> {
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(f.as_raw_handle(), &mut info) == 0 {
+            return Err(io(std::io::Error::last_os_error()));
+        }
+        if info.nNumberOfLinks != 1 {
+            return Err("拒绝硬链接".into());
+        }
+        Ok((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
+}
+fn hash_file(f: &mut File, large: bool, cancel: &AtomicBool) -> Result<Vec<u8>> {
+    f.rewind().map_err(io)?;
+    let mut hash = trust::Hash::new(large)?;
+    let mut buf = vec![0; BUFFER];
+    loop {
+        transport::check(cancel)?;
+        let n = f.read(&mut buf).map_err(io)?;
+        if n == 0 {
+            break;
+        }
+        hash.add(&buf[..n])?;
+    }
+    hash.finish()
+}
+pub fn cache_root() -> Result<PathBuf> {
+    let root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("缺少 LOCALAPPDATA")?)
+        .join(r"AgentBox\updates");
+    safe_path(&root)?;
+    Ok(root)
+}
+fn cache(t: &Target, r: &Release) -> Result<PathBuf> {
+    cache_path(&cache_root()?, t, r)
+}
+fn cache_path(root: &Path, t: &Target, r: &Release) -> Result<PathBuf> {
+    let version = r.version.as_deref().unwrap_or("latest");
+    if !component(t.id()) || !component(version) {
+        return Err("非法缓存标识".into());
+    }
+    let name = match r.method {
+        Method::Npm => "package.tgz",
+        Method::Msix => "package.msix",
+        Method::Archive => "package.zip",
+        _ => "setup.exe",
+    };
+    let path = root.join(t.id()).join(version).join(name);
+    safe_path(&path)?;
+    Ok(path)
+}
+
+// Mark the exact checked object for deletion while its ancestors remain locked.
+fn remove_cached_file(path: &Path) -> Result<bool> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(io)?;
+    let meta = file.metadata().map_err(io)?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(false);
+    }
+    identity(&file)?;
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of_val(&info) as u32,
+        )
+    } == 0
+    {
+        return Err(io(std::io::Error::last_os_error()));
+    }
+    Ok(true)
+}
+
+fn clear_under(dir: &Path, depth: usize) -> Result<usize> {
+    let _locks = directories(dir, false)?;
+    let mut removed = 0;
+    for item in fs::read_dir(dir).map_err(io)? {
+        let item = item.map_err(io)?;
+        let meta = item.metadata().map_err(io)?;
+        let name = item.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if depth < 2 {
+            let valid = if depth == 0 {
+                atom(name) && !name.contains('.') && name.len() <= 48
+            } else {
+                name == "latest" || Version::parse(name).is_ok()
+            };
+            if valid && ordinary_dir(meta.file_attributes()) {
+                removed += clear_under(&item.path(), depth + 1)?;
+            }
+        } else if matches!(
+            name,
+            "setup.exe" | "package.tgz" | "package.msix" | "package.zip"
+        ) && meta.is_file()
+            && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && remove_cached_file(&item.path())?
+        {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+#[allow(dead_code, reason = "Stage 2 cache controls")]
+pub fn clear_cache() -> Result<usize> {
+    let root = cache_root()?;
+    match fs::symlink_metadata(&root) {
+        Ok(_) => clear_under(&root, 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(io(e)),
+    }
+}
+
+pub struct Artifact {
+    pub path: PathBuf,
+    pub verification: Verification,
+    pub subject: Option<String>,
+    pub final_url: String,
+    pub digest: Vec<u8>,
+    pub identity: (u32, u32, u32),
+}
+impl Artifact {
+    fn unchanged(&self, id: (u32, u32, u32), digest: &[u8]) -> bool {
+        self.identity == id && self.digest == digest
+    }
+}
+fn winget() -> Result<PathBuf> {
+    detect::package_roots(detect::WINGET)?
+        .into_iter()
+        .map(|(_, root)| root.join("winget.exe"))
+        .find(|p| p.is_file())
+        .ok_or("找不到已注册的 WinGet".into())
+}
+fn manager(r: &Release) -> bool {
+    matches!(r.method, Method::Store | Method::Winget(_))
+}
+fn verify(
+    r: &Release,
+    path: &Path,
+    f: &File,
+    actual: &[u8],
+    same: bool,
+) -> (Verification, Option<String>) {
+    let expected = if manager(r) {
+        Some("Microsoft Corporation")
+    } else {
+        r.publisher.as_deref()
+    };
+    let subject = if r.method == Method::Npm {
+        None
+    } else {
+        trust::publisher(path, f)
+    };
+    (
+        trust::verdict(
+            r.digest.as_deref(),
+            actual,
+            expected,
+            subject.as_deref(),
+            same,
+            r.method == Method::Npm,
+        ),
+        subject,
+    )
+}
+fn cached(
+    path: &Path,
+    t: &Target,
+    l: Option<&LocalInstall>,
+    r: &Release,
+    cancel: &AtomicBool,
+) -> Result<Option<Artifact>> {
+    let mut file = lock_file(path)?;
+    let id = identity(&file)?;
+    if r.digest.is_none() && (t.custom.is_some() || r.publisher.is_none()) {
+        return Ok(None);
+    }
+    let large = r.digest.as_ref().is_some_and(|h| h.len() == 64);
+    let digest = hash_file(&mut file, large, cancel)?;
+    let (verification, subject) = verify(r, path, &file, &digest, r.identity(t, l, &r.url));
+    if verification != Verification::Verified {
+        return Ok(None);
+    }
+    Ok(Some(Artifact {
+        path: path.into(),
+        identity: id,
+        digest,
+        verification,
+        subject,
+        final_url: r.url.clone(),
+    }))
+}
+pub fn prepare(
+    t: &Target,
+    l: Option<&LocalInstall>,
+    r: &Release,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Artifact> {
+    if manager(r) {
+        let path = winget()?;
+        let mut f = lock_file(&path)?;
+        let digest = hash_file(&mut f, false, cancel)?;
+        let (verification, subject) = verify(r, &path, &f, &digest, true);
+        return Ok(Artifact {
+            identity: identity(&f)?,
+            path,
+            digest,
+            verification,
+            subject,
+            final_url: String::new(),
+        });
+    }
+    let path = cache(t, r)?;
+    let _dirs = directories(path.parent().unwrap(), true)?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            if let Some(artifact) = cached(&path, t, l, r, cancel)? {
+                return Ok(artifact);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e)),
+    }
+    let (tmp, mut f) = winapi::create_unique_temp_file(&path)?;
+    let large = r.digest.as_ref().is_some_and(|d| d.len() == 64);
+    let result = (|| {
+        let id = identity(&f)?;
+        let mut h = trust::Hash::new(large)?;
+        let final_url = transport::get(
+            &r.url,
+            &r.hosts(t)?,
+            transport::pin_public_dns(t),
+            u64::MAX,
+            cancel,
+            |bytes, p| {
+                f.write_all(bytes).map_err(io)?;
+                h.add(bytes)?;
+                progress(p);
+                Ok(())
+            },
+        )?;
+        f.sync_all().map_err(io)?;
+        drop(f);
+        let digest = h.finish()?;
+        transport::check(cancel)?;
+        // A rejected redirect must never become a candidate for the next cache hit.
+        let rejected = if r.digest.as_ref().is_some_and(|h| h != &digest) {
+            Some(Verification::HashMismatch)
+        } else if !r.identity(t, l, &final_url) {
+            Some(Verification::ProductIdentityMismatch)
+        } else {
+            None
+        };
+        if let Some(verification) = rejected {
+            fs::remove_file(&tmp).map_err(io)?;
+            return Ok(Artifact {
+                path,
+                identity: id,
+                digest,
+                verification,
+                subject: None,
+                final_url,
+            });
+        }
+        winapi::atomic_replace_file(&tmp, &path)?;
+        let mut file = lock_file(&path)?;
+        if identity(&file)? != id || hash_file(&mut file, large, cancel)? != digest {
+            return Err("下载文件被替换".into());
+        }
+        let (verification, subject) = verify(r, &path, &file, &digest, true);
+        Ok(Artifact {
+            path,
+            identity: id,
+            digest,
+            verification,
+            subject,
+            final_url,
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+pub fn setup_args(kind: Installer, dir: &Path) -> Result<(Vec<String>, String)> {
+    safe_path(dir)?;
+    let s = dir.to_str().unwrap();
+    if s[3..].split('\\').count() < 2
+        || s.contains(['&', '^', '!', ';', '=', ','])
+        || s.to_ascii_lowercase()
+            .starts_with(&format!(r"{}windows\", s[..3].to_ascii_lowercase()))
+    {
+        return Err("拒绝危险安装目录".into());
+    }
+    match kind {
+        Installer::Nsis => Ok((vec!["/S".into()], format!("/D={s}"))),
+        Installer::Inno => Ok((
+            [
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/NOCLOSEAPPLICATIONS",
+                "/MERGETASKS=!runcode",
+            ]
+            .map(String::from)
+            .into(),
+            format!("/DIR=\"{s}\""),
+        )),
+        _ => Err("无效安装器".into()),
+    }
+}
+fn wait(handle: std::os::windows::io::RawHandle) -> Status {
+    unsafe {
+        let mut exit = 0;
+        if WaitForSingleObject(handle, 600_000) != 0 || GetExitCodeProcess(handle, &mut exit) == 0 {
+            return Status::DeploymentUnknown;
+        }
+        if exit == 0 {
+            Status::Updated
+        } else {
+            Status::Failed(format!("安装返回 {exit}"))
+        }
+    }
+}
+fn run(cmd: &mut Command) -> Result<Status> {
+    let child = cmd.spawn().map_err(io)?;
+    Ok(wait(child.as_raw_handle()))
+}
+fn launch_failure(code: u32) -> Status {
+    if code == ERROR_CANCELLED {
+        Status::Cancelled
+    } else {
+        Status::Failed(format!("启动失败 {code}"))
+    }
+}
+// Only called after revalidation, with fixed flags and an official installer.
+fn machine(path: &Path, args: &[String], last: &str) -> Status {
+    let file: Vec<_> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+    let params: Vec<_> = format!("{} {last}", args.join(" "))
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = windows_sys::core::w!("runas");
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = SW_SHOWNORMAL;
+        if ShellExecuteExW(&mut info) == 0 {
+            return launch_failure(GetLastError());
+        }
+        if info.hProcess.is_null() {
+            return Status::DeploymentUnknown;
+        }
+        let process = std::os::windows::io::OwnedHandle::from_raw_handle(info.hProcess);
+        wait(process.as_raw_handle())
+    }
+}
+
+pub fn permitted(t: &Target, l: &LocalInstall, r: &Release) -> bool {
+    let Ok(current) = Version::parse(&l.version) else {
+        return false;
+    };
+    if !t.trusted {
+        return false;
+    }
+    if !r
+        .version
+        .as_ref()
+        .is_some_and(|v| Version::parse(v).is_ok_and(|n| n > current))
+    {
+        return false;
+    }
+    if l.scope == InstallScope::Machine
+        && (t.custom.is_some()
+            || r.publisher.is_none()
+            || !matches!(t.id(), "ag_agent" | "ag_ide" | "cursor" | "windsurf"))
+    {
+        return false;
+    }
+    match (&r.method, &l.kind) {
+        (Method::Store, InstallKind::Msix { package_family }) => package_family == detect::DESKTOP,
+        (Method::Winget(id), InstallKind::Winget { package_id }) => id == package_id,
+        (Method::Npm, InstallKind::NpmGlobal { package, .. }) => t.package() == Some(package),
+        (Method::Setup(Installer::Portable), InstallKind::Portable) => {
+            r.digest.is_some() && !shared_host(&l.exe_path)
+        }
+        (Method::Setup(k @ (Installer::Inno | Installer::Nsis)), InstallKind::Native) => {
+            setup_args(*k, &l.install_dir).is_ok()
+        }
+        _ => false,
+    }
+}
+fn npm_tools(prefix: &Path) -> Result<(PathBuf, PathBuf)> {
+    let mut roots = vec![prefix.to_owned()];
+    if let Some(programs) = env::var_os("ProgramFiles") {
+        roots.push(PathBuf::from(programs).join("nodejs"))
+    }
+    if let Some(path) = env::var_os("PATH") {
+        roots.extend(env::split_paths(&path).filter(|p| safe_path(p).is_ok()));
+    }
+    let mut found = None;
+    for root in roots {
+        let node = root.join("node.exe");
+        let cli = root.join(r"node_modules\npm\bin\npm-cli.js");
+        if node.is_file() && cli.is_file() {
+            if root == prefix {
+                return Ok((node, cli));
+            }
+            if let Some((previous, _)) = &found
+                && !node.as_os_str().eq_ignore_ascii_case(previous)
+            {
+                return Err("存在多个 Node 安装，无法确定 npm 所属运行时".into());
+            }
+            found = Some((node.into_os_string(), cli));
+        }
+    }
+    found
+        .map(|(node, cli)| (node.into(), cli))
+        .ok_or("无法绑定 Node 与 npm-cli.js".into())
+}
+fn portable(
+    source: &mut File,
+    dest: &Path,
+    expected: &[u8],
+    cancel: &AtomicBool,
+) -> Result<Status> {
+    let (tmp, mut file) = winapi::create_unique_temp_file(dest)?;
+    let result = (|| {
+        source.rewind().map_err(io)?;
+        std::io::copy(source, &mut file).map_err(io)?;
+        file.sync_all().map_err(io)?;
+        drop(file);
+        let mut check = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&tmp)
+            .map_err(io)?;
+        let id = identity(&check)?;
+        if check.metadata().map_err(io)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("临时文件已改变".into());
+        }
+        if hash_file(&mut check, expected.len() == 64, cancel)? != expected {
+            return Err("副本摘要不符".into());
+        }
+        winapi::atomic_replace_file(&tmp, dest)?;
+        if identity(&lock_file(dest)?)? != id {
+            return Err("部署文件身份已改变".into());
+        }
+        Ok(Status::Updated)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+pub fn winget_args(method: &Method) -> Result<Vec<&str>> {
+    let (id, source) = match method {
+        Method::Store => ("9PLM9XGG6VKS", "msstore"),
+        Method::Winget(id) => (id.as_str(), "winget"),
+        _ => return Err("非 WinGet 通道".into()),
+    };
+    Ok(vec![
+        "upgrade",
+        "--id",
+        id,
+        "--exact",
+        "--source",
+        source,
+        "--disable-interactivity",
+    ])
+}
+
+// Match the exact identifier and two numeric version columns, independent of
+// localized headings. Unknown or truncated output never authorizes an upgrade.
+fn upgrade_version(text: &str, id: &str, installed: &str) -> Result<Option<String>> {
+    let mut selected = None;
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        if !fields.any(|s| s.eq_ignore_ascii_case(id)) {
+            continue;
+        }
+        let (Some(local), Some(remote)) = (fields.next(), fields.next()) else {
+            return Ok(None);
+        };
+        if selected.is_some() || Version::parse(local)? != Version::parse(installed)? {
+            return Err("WinGet 安装证据冲突".into());
+        }
+        Version::parse(remote)?;
+        selected = Some(remote.to_owned());
+    }
+    Ok(selected)
+}
+
+pub fn available_upgrade(
+    method: &Method,
+    installed: &str,
+    cancel: &AtomicBool,
+) -> Result<Option<String>> {
+    let path = winget()?;
+    let file = lock_file(&path)?;
+    if trust::publisher(&path, &file).as_deref() != Some("Microsoft Corporation") {
+        return Err("WinGet 签名不可信".into());
+    }
+    transport::check(cancel)?;
+    let args = winget_args(method)?;
+    let mut cmd = Command::new(path);
+    cmd.args(["list", "--upgrade-available"])
+        .args(&args[1..])
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let out = sandboxie::run_command_output_with_timeout(&mut cmd, 30_000, "WinGet")?;
+    transport::check(cancel)?;
+    if !out.status.success() {
+        return Err(format!("WinGet 查询未成功 {:?}", out.status.code()));
+    }
+    upgrade_version(&String::from_utf8_lossy(&out.stdout), args[2], installed)
+}
+fn publisher_mismatch(existing: Option<String>, installer: Option<&str>) -> bool {
+    existing.as_deref().is_some_and(|p| Some(p) != installer)
+}
+pub fn deploy(
+    t: &Target,
+    l: &LocalInstall,
+    r: &Release,
+    a: &Artifact,
+    cancel: &AtomicBool,
+) -> Result<Status> {
+    if winapi::is_in_sandbox()
+        || winapi::is_admin()
+        || !permitted(t, l, r)
+        || a.verification != Verification::Verified
+    {
+        return Err("拒绝部署".into());
+    }
+    let _cache = if manager(r) {
+        if winget()? != a.path {
+            return Err("WinGet 注册路径已变更".into());
+        }
+        vec![]
+    } else {
+        if cache(t, r)? != a.path {
+            return Err("缓存位置变更".into());
+        }
+        directories(a.path.parent().unwrap(), false)?
+    };
+    let mut file = lock_file(&a.path)?;
+    let digest = hash_file(&mut file, a.digest.len() == 64, cancel)?;
+    if !a.unchanged(identity(&file)?, &digest) {
+        return Ok(Status::Blocked(Verification::HashMismatch));
+    }
+    let (v, subject) = verify(
+        r,
+        &a.path,
+        &file,
+        &digest,
+        r.identity(t, Some(l), &a.final_url),
+    );
+    if v != Verification::Verified {
+        return Ok(Status::Blocked(v));
+    }
+    if subject != a.subject {
+        return Ok(Status::Blocked(Verification::PublisherMismatch));
+    }
+    transport::check(cancel)?;
+    if manager(r) {
+        let mut cmd = Command::new(&a.path);
+        cmd.args(winget_args(&r.method)?);
+        if matches!(r.method, Method::Winget(_)) {
+            cmd.args([
+                "--version",
+                r.version.as_deref().ok_or("缺少部署版本")?,
+                "--scope",
+                "user",
+            ]);
+        }
+        return run(&mut cmd);
+    }
+    let mut install = directories(&l.install_dir, false)?;
+    safe_path(&l.exe_path)?;
+    let local = lock_file(&l.exe_path)?;
+    identity(&local)?;
+    if l.scope == InstallScope::Machine
+        && publisher_mismatch(trust::publisher(&l.exe_path, &local), subject.as_deref())
+    {
+        return Ok(Status::Blocked(Verification::PublisherMismatch));
+    }
+    drop(local);
+    transport::check(cancel)?;
+    match r.method {
+        Method::Npm => {
+            let InstallKind::NpmGlobal { prefix, .. } = &l.kind else {
+                return Err("npm prefix 不匹配".into());
+            };
+            let (node, cli) = npm_tools(prefix)?;
+            let _dirs = directories(cli.parent().unwrap(), false)?;
+            let node_file = lock_file(&node)?;
+            if !matches!(
+                trust::publisher(&node, &node_file).as_deref(),
+                Some("OpenJS Foundation" | "Node.js Foundation")
+            ) {
+                return Ok(Status::Blocked(Verification::PublisherMismatch));
+            }
+            let _cli = lock_file(&cli)?;
+            // npm retires the old package by renaming the leaf directory.
+            install.pop();
+            run(Command::new(node)
+                .arg(cli)
+                .args(["install", "--global", "--prefix"])
+                .arg(prefix)
+                .args(["--no-audit", "--no-fund"])
+                .arg(&a.path))
+        }
+        Method::Setup(Installer::Portable) => portable(&mut file, &l.exe_path, &digest, cancel),
+        Method::Setup(k) => {
+            let (args, last) = setup_args(k, &l.install_dir)?;
+            if l.scope == InstallScope::Machine {
+                Ok(machine(&a.path, &args, &last))
+            } else {
+                run(Command::new(&a.path).args(args).raw_arg(last))
+            }
+        }
+        _ => Err("仅下载".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_and_every_ancestor_must_be_plain_directories() {
+        let mut path = [FILE_ATTRIBUTE_DIRECTORY; 5];
+        assert!(path.into_iter().all(ordinary_dir));
+        for i in 0..path.len() {
+            path[i] |= FILE_ATTRIBUTE_REPARSE_POINT;
+            assert!(!path.into_iter().all(ordinary_dir));
+            path[i] = FILE_ATTRIBUTE_DIRECTORY;
+        }
+        assert!(!ordinary_dir(FILE_ATTRIBUTE_NORMAL));
+    }
+
+    #[test]
+    fn same_bytes_do_not_authorize_replaced_file() {
+        let a = Artifact {
+            path: "test".into(),
+            verification: Verification::Verified,
+            subject: None,
+            final_url: String::new(),
+            digest: vec![1; 32],
+            identity: (5, 6, 7),
+        };
+        assert!(a.unchanged((5, 6, 7), &[1; 32]));
+        assert!(!a.unchanged((5, 6, 8), &[1; 32]));
+        assert!(!a.unchanged((5, 6, 7), &[2; 32]));
+    }
+
+    #[test]
+    fn cache_ignores_remote_filenames() {
+        let t = Target {
+            id: "cursor".into(),
+            custom: None,
+            trusted: true,
+        };
+        let root = Path::new(r"C:\Users\me\AppData\Local\AgentBox\updates");
+        let mut r = Release {
+            version: Some("2.10.0".into()),
+            url: "https://downloads.cursor.com/../evil.bat".into(),
+            method: Method::Setup(Installer::Inno),
+            publisher: None,
+            digest: None,
+            notes: String::new(),
+        };
+        assert_eq!(
+            cache_path(root, &t, &r).unwrap(),
+            root.join(r"cursor\2.10.0\setup.exe")
+        );
+        for invalid in ["..", "evil:stream", r"..\other", "NUL", "foo."] {
+            r.version = Some(invalid.into());
+            assert!(cache_path(root, &t, &r).is_err());
+        }
+    }
+
+    #[test]
+    fn unsigned_local_executable_does_not_conflict_with_verified_installer() {
+        let installer = Some("Google LLC");
+        assert!(!publisher_mismatch(None, installer));
+        assert!(!publisher_mismatch(Some("Google LLC".into()), installer));
+        assert!(publisher_mismatch(Some("Other".into()), installer));
+    }
+
+    #[test]
+    fn cache_cleanup_only_deletes_known_artifacts_at_exact_depth() {
+        let root = winapi::unique_temp_path(&env::temp_dir().join("agentbox-cache"));
+        let dir = root.join(r"cursor\2.0.0");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let keep = [
+            root.join("setup.exe"),
+            dir.join("other.exe"),
+            dir.join("setup.exe.tmp"),
+        ];
+        for p in &keep {
+            fs::write(p, b"keep").unwrap();
+        }
+        let setup = dir.join("setup.exe");
+        fs::write(&setup, b"cache").unwrap();
+        assert_eq!(clear_under(&root, 0).unwrap(), 1);
+        assert!(!setup.exists());
+        assert_eq!(clear_under(&root, 0).unwrap(), 0);
+        fs::hard_link(&keep[0], &setup).unwrap();
+        assert!(clear_under(&root, 0).is_err());
+        assert!(setup.exists());
+        fs::remove_file(setup).unwrap();
+        for p in keep {
+            assert_eq!(fs::read(&p).unwrap(), b"keep");
+            fs::remove_file(p).unwrap();
+        }
+        fs::remove_dir(&dir).unwrap();
+        fs::remove_dir(dir.parent().unwrap()).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn cache_cleanup_never_crosses_a_directory_junction() {
+        let root = winapi::unique_temp_path(&env::temp_dir().join("agentbox-junction"));
+        let external = winapi::unique_temp_path(&env::temp_dir().join("agentbox-external"));
+        let link = root.join("cursor");
+        let version = external.join("2.0.0");
+        let keep = version.join("setup.exe");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&external).unwrap();
+        fs::create_dir(&version).unwrap();
+        fs::write(&keep, b"outside").unwrap();
+        let result = Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&external)
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert_eq!(clear_under(&root, 0).unwrap(), 0);
+        assert!(clear_under(&link, 0).is_err());
+        assert_eq!(fs::read(&keep).unwrap(), b"outside");
+        fs::remove_dir(link).unwrap();
+        fs::remove_dir(root).unwrap();
+        fs::remove_file(keep).unwrap();
+        fs::remove_dir(version).unwrap();
+        fs::remove_dir(external).unwrap();
+    }
+
+    #[test]
+    fn cached_artifact_requires_current_digest_and_single_link() {
+        let t = Target {
+            id: "gemini_cli".into(),
+            custom: None,
+            trusted: true,
+        };
+        let path = winapi::unique_temp_path(&env::temp_dir().join("agentbox-package"));
+        fs::write(&path, b"package").unwrap();
+        let mut hash = trust::Hash::new(true).unwrap();
+        hash.add(b"package").unwrap();
+        let mut r = Release {
+            version: Some("1.0.0".into()),
+            url: "https://registry.npmjs.org/package.tgz".into(),
+            method: Method::Npm,
+            digest: Some(hash.finish().unwrap()),
+            publisher: None,
+            notes: String::new(),
+        };
+        let check = |r: &Release| cached(&path, &t, None, r, &AtomicBool::new(false));
+        let a = check(&r).unwrap().unwrap();
+        assert_eq!(a.verification, Verification::Verified);
+        assert_eq!(a.digest, *r.digest.as_ref().unwrap());
+        fs::write(&path, b"changed").unwrap();
+        assert!(check(&r).unwrap().is_none());
+        r.digest = None;
+        assert!(check(&r).unwrap().is_none());
+        let link = winapi::unique_temp_path(&path);
+        fs::hard_link(&path, &link).unwrap();
+        assert!(check(&r).is_err());
+        fs::remove_file(link).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn uac_cancel_is_not_install_timeout() {
+        assert_eq!(launch_failure(1223), Status::Cancelled);
+        assert!(matches!(launch_failure(5), Status::Failed(_)));
+    }
+
+    #[test]
+    fn winget_requires_numeric_exact_identity() {
+        let query = |text| upgrade_version(text, "9PLM9XGG6VKS", "2.9.0.0");
+        assert_eq!(
+            query("ChatGPT 9PLM9XGG6VKS 2.9.0 2.10.0.7 msstore")
+                .unwrap()
+                .as_deref(),
+            Some("2.10.0.7")
+        );
+        assert_eq!(query("ChatGPT X9PLM9XGG6VKS 2.9.0 2.10.0.7").unwrap(), None);
+        assert!(query("ChatGPT 9PLM9XGG6VKS 2.8.0 2.10.0.7").is_err());
+        assert!(query("ChatGPT 9PLM9XGG6VKS 2.9.0 Unknown").is_err());
+        assert!(
+            query("ChatGPT 9PLM9XGG6VKS 2.9.0 2.10.0.7\nChatGPT 9PLM9XGG6VKS 2.9.0 2.10.0.7")
+                .is_err()
+        );
+    }
+}

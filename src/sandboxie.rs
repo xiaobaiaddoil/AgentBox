@@ -82,7 +82,7 @@ fn path_has_any_reparse_point_from_root(path: &Path) -> bool {
     false
 }
 
-fn run_command_output_with_timeout(
+pub(crate) fn run_command_output_with_timeout(
     cmd: &mut Command,
     timeout_ms: u64,
     label: &str,
@@ -986,6 +986,11 @@ fn stale_managed_rule_keys_with_ini(
         insert_if_inactive(format!("ReadFilePath={ini_read}"));
     }
 
+    for dir in &cfg.managed_install_dir_history {
+        if crate::updater::safe_path(Path::new(dir)).is_ok() && is_safe_ini_line(dir) {
+            insert_if_inactive(format!("ReadFilePath={dir}"));
+        }
+    }
     for rp in &cfg.removed_project_dirs {
         let t = normalize_windows_dir_path(rp);
         if !t.is_empty() {
@@ -1360,14 +1365,74 @@ pub fn parse_listpids_output_strict(text: &str) -> Result<(usize, Vec<u32>), Str
         .trim()
         .parse::<usize>()
         .map_err(|_| format!("无法解析 Start.exe /listpids 输出首行: {:?}", first.trim()))?;
-    if count == 0 {
-        return Ok((0, Vec::new()));
+    let mut pids = Vec::new();
+    let mut seen = HashSet::new();
+    for line in lines.filter(|l| !l.trim().is_empty()) {
+        let pid = line.trim().parse::<u32>().map_err(|_| "非法 PID")?;
+        if pid == 0 || !seen.insert(pid) {
+            return Err("无效或重复 PID".into());
+        }
+        pids.push(pid);
     }
-    let pids: Vec<u32> = lines
-        .filter_map(|l| l.trim().parse::<u32>().ok())
-        .filter(|&pid| pid != 0)
-        .collect();
+    if pids.len() != count {
+        return Err("沙盒 PID 数量与声明不符".into());
+    }
     Ok((count, pids))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProcessOwner {
+    Host,
+    ManagedBox(String),
+    UnmanagedBox(String),
+    Unknown,
+}
+
+fn classify_pid(pid: u32, boxes: &[(String, BoxPidProbe)], managed: &[String]) -> ProcessOwner {
+    let mut owner = ProcessOwner::Host;
+    for (name, probe) in boxes {
+        match probe {
+            BoxPidProbe::Unknown(_) => return ProcessOwner::Unknown,
+            BoxPidProbe::Running { total_pids, pids } => {
+                if *total_pids != pids.len() {
+                    return ProcessOwner::Unknown;
+                }
+                if pids.contains(&pid) {
+                    if owner != ProcessOwner::Host {
+                        return ProcessOwner::Unknown;
+                    }
+                    owner = if managed.iter().any(|m| m.eq_ignore_ascii_case(name)) {
+                        ProcessOwner::ManagedBox(name.clone())
+                    } else {
+                        ProcessOwner::UnmanagedBox(name.clone())
+                    };
+                }
+            }
+            BoxPidProbe::Stopped => {}
+        }
+    }
+    owner
+}
+
+pub fn process_owners(cfg: &AppConfig, pids: &[u32]) -> Result<Vec<ProcessOwner>, String> {
+    if !winapi::is_trusted_elevated_sandboxie_dir(Path::new(&cfg.sandboxie_dir)) {
+        return Err("无法验证 Sandboxie 目录".into());
+    }
+    let lines = read_ini_lines_auto(&cfg.ini_path())?;
+    if !lines.iter().any(|s| s.trim().starts_with('[') && s.trim().ends_with(']')) {
+        return Err("无法确认沙盒列表完整性".into());
+    }
+    let mut names = collect_all_non_system_sections(&lines);
+    // DefaultBox is excluded from management but may still own a process.
+    if lines.iter().any(|s| s.trim().eq_ignore_ascii_case("[DefaultBox]")) {
+        names.push("DefaultBox".into());
+    }
+    let boxes: Vec<_> = names.into_iter().map(|name| {
+        let probe = probe_box_pids(cfg, &name);
+        (name, probe)
+    }).collect();
+    let managed = cfg.managed_boxes.as_deref().unwrap_or_default();
+    Ok(pids.iter().map(|&pid| classify_pid(pid, &boxes, managed)).collect())
 }
 
 pub fn probe_box_pids(cfg: &AppConfig, box_name: &str) -> BoxPidProbe {
@@ -6546,6 +6611,35 @@ pub fn sync_chrome_extensions_and_data(
 mod tests {
     use super::*;
 
+    #[test]
+    fn updater_rejects_partial_pid_snapshots() {
+        for raw in ["0\n1", "2\n5", "2\n5\n5", "1\n0", "1\nbad", "1\n5\nbad"] {
+            assert!(parse_listpids_output_strict(raw).is_err(), "{raw}");
+        }
+        assert_eq!(parse_listpids_output_strict("0\r\n").unwrap(), (0, vec![]));
+    }
+
+    #[test]
+    fn updater_ownership_requires_complete_unambiguous_evidence() {
+        let mut boxes = vec![("box1".into(), BoxPidProbe::Running { total_pids: 1, pids: vec![5] })];
+        assert_eq!(classify_pid(6, &boxes, &[]), ProcessOwner::Host);
+        assert_eq!(classify_pid(5, &boxes, &[]), ProcessOwner::UnmanagedBox("box1".into()));
+        assert_eq!(classify_pid(5, &boxes, &["BOX1".into()]), ProcessOwner::ManagedBox("box1".into()));
+        boxes.push(("box2".into(), BoxPidProbe::Running { total_pids: 1, pids: vec![5] }));
+        assert_eq!(classify_pid(5, &boxes, &[]), ProcessOwner::Unknown);
+        boxes.push(("box3".into(), BoxPidProbe::Unknown("timeout".into())));
+        assert_eq!(classify_pid(6, &boxes, &[]), ProcessOwner::Unknown);
+    }
+
+    #[test]
+    fn updater_stale_history_preserves_still_active_read_rules() {
+        let mut cfg = AppConfig::default();
+        cfg.managed_install_dir_history = vec![r"D:\Apps\Old".into(), r"D:\Apps\Shared".into()];
+        let stale = stale_managed_rule_keys(&cfg, &[], &[], &[r"D:\Apps\Shared".into()], &[], &[]);
+        assert!(stale.contains(&normalize_rule_key(r"ReadFilePath=D:\Apps\Old")));
+        assert!(!stale.contains(&normalize_rule_key(r"ReadFilePath=D:\Apps\Shared")));
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MockRuntimeOps {
@@ -6748,6 +6842,8 @@ mod tests {
             ],
             custom_tool_paths: HashMap::new(),
             full_host_access: true,
+            custom_updater_items: Vec::new(),
+            managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
         };
@@ -6875,6 +6971,8 @@ mod tests {
             enabled_agents: vec!["antigravity".to_string()],
             custom_tool_paths: HashMap::new(),
             full_host_access: true,
+            custom_updater_items: Vec::new(),
+            managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
         };
@@ -6963,6 +7061,8 @@ mod tests {
             enabled_agents: vec!["claude_code".to_string()],
             custom_tool_paths: HashMap::new(),
             full_host_access: true,
+            custom_updater_items: Vec::new(),
+            managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
         };
@@ -7121,6 +7221,8 @@ mod tests {
             enabled_agents: vec!["antigravity".to_string()],
             custom_tool_paths: HashMap::new(),
             full_host_access: true,
+            custom_updater_items: Vec::new(),
+            managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
         };
@@ -7238,6 +7340,8 @@ mod tests {
             enabled_agents: vec!["antigravity".to_string()],
             custom_tool_paths: HashMap::new(),
             full_host_access: true,
+            custom_updater_items: Vec::new(),
+            managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
         };
@@ -7294,6 +7398,8 @@ mod tests {
             enabled_agents: vec!["antigravity".to_string()],
             custom_tool_paths: HashMap::new(),
             full_host_access: true,
+            custom_updater_items: Vec::new(),
+            managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
         };
@@ -7364,6 +7470,8 @@ mod tests {
             enabled_agents: vec!["antigravity".to_string()],
             custom_tool_paths: HashMap::new(),
             full_host_access: true,
+            custom_updater_items: Vec::new(),
+            managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
         };
@@ -7559,6 +7667,8 @@ mod tests {
             enabled_agents: vec!["antigravity".to_string()],
             custom_tool_paths: HashMap::new(),
             full_host_access: true,
+            custom_updater_items: Vec::new(),
+            managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
         };

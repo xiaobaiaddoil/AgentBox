@@ -4,6 +4,7 @@ mod agents;
 mod config;
 mod sandboxie;
 mod ui;
+mod updater;
 mod winapi;
 
 use std::path::PathBuf;

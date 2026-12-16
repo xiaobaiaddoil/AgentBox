@@ -1028,3 +1028,38 @@
   - `.agents/memory/notes/2026-12-17-sandbox-full-host-access.md` & `.agents/memory/INDEX.md`：沉淀全盘直通与多账号隔离共存的长期架构决策。
   - `progress.md`：追加本轮实施与验证记录。
 - 回滚方式：所有改动均在本地独立分支 `feature/sandbox-full-host-access`（未推送远端、未合并 `main`），可随时通过 `git worktree remove E:\Projects\AgentBox-full-host-access` + `git branch -D feature/sandbox-full-host-access` 丢弃，或在 UI 关闭「沙盒全盘直通宿主机目录」开关后点击「同步配置」无损回退 `Sandboxie.ini`。
+
+## 2026-12-17 - Task: 新增本机 AI Agent 程序更新中心（检查更新、下载校验、冲突进程确认与静默部署，分支 `feature/agent-updater`）
+
+### What was done
+- **与 Codex（`gpt-6.3-astra`，`high` 思考度）完成只读架构评审并分阶段落地**：
+  - **Stage 1 + Stage 1.5（后端更新引擎、WinAPI、Config 与本机实测接口修正，提交 `1993e86`）**：
+    - 零新增第三方 crate，仅在现有 `windows-sys 0.59` 补充 7 个本地缓存 Win32 特性（`WinHttp`、`Cryptography`、`WinTrust`、`Catalog`、`Sip`、`ToolHelp`、`Appx`），保持零代理配置边界；
+    - 新增 `src/updater.rs` 及 `src/updater/{detect,source,transport,trust,engine,tests}.rs`，独立维护 9 个内置程序（Antigravity Agent / IDE / `agy` CLI、OpenAI Codex CLI & 桌面端、Claude Code CLI、Gemini CLI、Cursor IDE、Windsurf IDE）与 4 类结构化自定义来源（`npm` / `WinGet` / `GitHub Release` / `HTTPS 直链`）；
+    - 按本机实测官方接口与签名修正 `ag_agent` YAML `files[0].url` 解析、`ag_ide` 仅 `win32-{arch}-user` + 空格 `%20` 编码 + `/stable/<ver>-` 真实版本提取、`product.json` `ideVersion`/`windsurfVersion` 优先读取、`agy.exe` `%LocalAppData%\agy\bin\agy.exe` 探测与 `Google LLC` 验签后 `--version` 查询、无签名本地主 exe 与无上游哈希 Cursor 机器级安装器放行、已校验缓存复用、内置域名兼容系统代理/TUN Fake-IP 与自定义直链公网 IP 反 SSRF 校验；
+    - 实现 ToolHelp32 `(PID, 创建时间, 完整路径)` + 严格 Sandboxie `/listpids` 精确归属冲突关闭（先 `WM_CLOSE`、超时后二次确认强杀，绝不误杀共享 `node.exe` 或整箱终止）、缓存目录逐层重解析点与硬链接防护、NSIS 尾参 `/D=` / Inno `/NOCLOSEAPPLICATIONS /DIR=` / 串行 npm / WinGet Store / Portable 部署引擎，以及 `customUpdaterItems` 逐条容错持久化与内容指纹信任机制。
+  - **Stage 2 + 代码审查收口（第四标签页「更新」UI 与双尺寸无头回归，提交 `a8cb118`）**：
+    - 在 `src/ui.rs` 扩展顶栏为 **「工作台 / 账号 / 更新 / 管理」** 4 标签页，沿用现代暗色 Slate 组件体系（0 处裸 `ui.button`/`ui.small_button`）；
+    - 接入独立更新状态机（独立事件通道、单调 `job_id`、取消令牌、`UpdateWorkerPanicGuard` 异常守卫），确保检查/下载期间不阻塞 1.5s 后台轮询与 Codex 登录轮询，冲突关闭/部署/`DeploymentUnknown` 期间与登录/配置写操作双向互锁；
+    - 实现检查全部、一键更新全部（仅选已安装已信任 `Available` 项）、仅下载预缓存、内联自定义条目编辑器、禁用/损坏自定义条目隔离展示与移除、两阶段精确冲突确认弹窗、缓存打开/安全清理，以及部署后自动重探路径并提示「同步配置」；
+    - 审查阶段修复 `RowCommand::Reveal` 调用 `explorer.exe /select,"<path>"` 参数拆分问题（改用 `safe_path` 校验 + `raw_arg` 单参数并补 `has_cache()` 守卫，避免意外拉起已下载 `.exe`）。
+- **编译部署与文档同步**：编译 Release 产物部署至根目录 `AgentBox.exe`（旧占用文件已安全备份为 `AgentBox.old.20261217-023651.exe`），同步更新 `README.md`、`docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/notes/2026-12-17-agent-updater.md` 与 `.agents/memory/INDEX.md`。
+
+### Testing
+- `cargo test --offline`：**164 passed; 0 failed**（1.96s；涵盖原有 90 项 + Stage 1/1.5 新增 59 项离线单测 + Stage 2 新增 15 项双尺寸 `960×650`/`1140×760` 四标签页无头布局、真实指针点击、互锁与 panic 守卫测试）。
+- `cargo clippy --offline --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**0 errors; 0 warnings**。
+- 静态检查：`src/ui.rs` 0 处裸 `ui.button`/`ui.small_button`，`git diff --check` 0 异常（全仓仅 `src/updater/transport.rs` 为 WinHTTP 复用系统网络栈使用 `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`，无任何代理配置或中继逻辑）。
+- `cargo build --release --offline --target-dir target\release_stage`：**0 errors; 0 warnings**（45.84s）；已部署根目录 `AgentBox.exe`（`5,631,488` bytes），SHA-256 = `B3748761601F206E1CD8F41C1D58A05D715548249A277D5E2F7A4A028604CDCE`（与构建源逐字节校验一致）。
+- **验证缺口说明**：当前会话位于 Sandboxie 沙盒内，自动化测试均为离线与无头验证；真实宿主机联网下载大文件、真实进程关闭、UAC 机器级静默覆盖安装、Store/WinGet 升级与 GUI 桌面渲染需关闭旧窗口后在宿主机双击根目录新 `AgentBox.exe` 按 `docs/ARCHITECTURE_AND_GUIDE.md` 第 3 节清单实机复核。
+
+### Notes
+- 改动文件清单：
+  - `Cargo.toml`：在现有 `windows-sys 0.59` 补充 7 个本地缓存 Win32 特性，零新增第三方 crate。
+  - `src/main.rs`：注册 `mod updater;`（未新增通用提权 CLI 入口）。
+  - `src/config.rs`：新增逐条容错的 `customUpdaterItems`（含内容指纹信任与 `from_spec`）与 `managedInstallDirHistory` 字段，旧配置无损兼容。
+  - `src/winapi.rs`：新增 ToolHelp32 全机进程快照、`(PID, 创建时间, 完整路径)` 复核与精准关闭、`GetFileVersionInfoW` PE 版本读取与 WinGet 注册表身份读取。
+  - `src/sandboxie.rs`：新增严格 `/listpids` 完整性解析、`process_owners` 沙盒归属分类、`required_read_paths` 与旧托管安装目录规则清理。
+  - `src/updater.rs` & `src/updater/{detect,source,transport,trust,engine,tests}.rs`：新增完整本机 AI Agent 更新后端引擎与 59 项离线单测。
+  - `src/ui.rs`：新增第 4 标签页「更新」、独立状态机、双向互锁、内联自定义编辑器、两阶段冲突确认弹窗、`explorer.exe /select` 安全参数构造及 15 项双尺寸无头回归测试。
+  - `README.md`、`docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/notes/2026-12-17-agent-updater.md`、`.agents/memory/INDEX.md`、`progress.md`：同步功能文档、宿主机验收清单、长期记忆与进度日志。
+- 回滚方式：当前改动全部位于本地功能分支 `feature/agent-updater`（未合并 `main`、未推送远端），可执行 `git checkout main` 切回原主线，或按提交 `git revert`；根目录可执行文件可将 `AgentBox.old.20261217-023651.exe` 恢复为 `AgentBox.exe`。

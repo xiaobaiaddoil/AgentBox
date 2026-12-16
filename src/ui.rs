@@ -1,6 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,14 +10,21 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke, vec2};
 
 use crate::agents::{BUILTIN_PRESETS, TargetKind};
-use crate::config::{AppConfig, ChromeExtensionInfo, ChromeProfileInfo, CodexAuthProfileInfo};
+use crate::config::{
+    AppConfig, ChromeExtensionInfo, ChromeProfileInfo, CodexAuthProfileInfo, CustomUpdaterItem,
+};
 use crate::sandboxie::{self, SandboxInfo, SandboxSnapshot};
+use crate::updater::{
+    self, Action, Batch, Confirmation, CustomSpec, Detection, Installer, Progress, Release, Status,
+    Target, UpdateCatalog, Verification,
+};
 use crate::winapi;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Launch,
     AuthCenter,
+    Updates,
     ManageBoxes,
 }
 
@@ -28,6 +37,7 @@ enum AddAccountMode {
 }
 
 struct SnapshotPayload {
+    catalog: LocalCatalog,
     cfg: AppConfig,
     snapshot: SandboxSnapshot,
     login_ready_boxes: Vec<String>,
@@ -106,6 +116,7 @@ enum BtnVariant {
 #[derive(Debug, Clone)]
 enum ModalState {
     None,
+    ConfirmUpdateConflicts(Confirmation),
     ConfirmCloseRunningSync { running_names: Vec<String> },
     ConfirmDeleteBox { target: String },
     ConfirmResetBoxAuth { target: String },
@@ -275,7 +286,7 @@ const ISOLATION_ALERT: &str = "凭据或登录态隔断写入失败，账号隔�
 
 enum WorkerEvent {
     LoginStartFailed(String),
-    ReloadFinished(Option<String>),
+    ReloadFinished(Option<String>, bool),
     LoginFinished {
         message: String,
         restore_error: Option<String>,
@@ -432,6 +443,11 @@ pub struct BoxManagerApp {
     path_chrome_exe: String,
     antigravity_protocol_blocked: bool,
 
+    updates: Updates,
+    update_tx: Sender<(u64, UpdateEvent)>,
+    update_rx: Receiver<(u64, UpdateEvent)>,
+    update_job_id: u64,
+
     // Async worker & polling state
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
@@ -489,7 +505,12 @@ impl BoxManagerApp {
 
     fn initial(cfg: AppConfig, cfg_path: PathBuf, in_sandbox: bool, is_admin: bool) -> Self {
         let (tx, rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
         Self {
+            updates: Updates::default(),
+            update_tx,
+            update_rx,
+            update_job_id: 0,
             path_sbie_dir: cfg.sandboxie_dir.clone(),
             path_root_dir: cfg.sandbox_root_dir.clone(),
             path_chrome_exe: cfg.chrome_exe.clone(),
@@ -556,7 +577,7 @@ impl BoxManagerApp {
     }
 
     fn is_config_locked(&self) -> bool {
-        self.is_busy || self.pending_config_reload
+        self.is_busy || self.pending_config_reload || self.updates.phase.locks_writes()
     }
 
     fn spawn_refresh(&mut self, ctx: &egui::Context, sync_path_fields: bool) {
@@ -600,6 +621,7 @@ impl BoxManagerApp {
             guard.send(WorkerEvent::SnapshotReady {
                 epoch,
                 payload: Box::new(SnapshotPayload {
+                    catalog: updater::probe_catalog(&cfg),
                     cfg,
                     snapshot,
                     login_ready_boxes,
@@ -615,8 +637,16 @@ impl BoxManagerApp {
         });
     }
 
+    fn poll_due(&self) -> bool {
+        !self.is_busy
+            && !self.refresh_in_flight
+            && matches!(self.modal, ModalState::None)
+            && (!self.sandboxes.is_empty() || self.pending_vault_codex_login.is_some())
+            && self.last_poll_at.elapsed() >= Duration::from_millis(1500)
+    }
+
     fn spawn_running_poll(&mut self, ctx: &egui::Context) {
-        if self.refresh_in_flight || self.sandboxes.is_empty() {
+        if self.refresh_in_flight {
             return;
         }
         self.refresh_in_flight = true;
@@ -688,7 +718,13 @@ impl BoxManagerApp {
                 payload.cfg.load_error = self.cfg.load_error.clone();
             }
         }
+        if self.updates.phase != UpdatePhase::Idle
+            && serde_json::to_value(&self.cfg).ok() != serde_json::to_value(&payload.cfg).ok()
+        {
+            self.bump_config_epoch();
+        }
         self.cfg = payload.cfg;
+        self.updates.merge_catalog(payload.catalog, &self.cfg);
         self.ini_read_error = payload.snapshot.ini_read_error;
         self.host_accounts = payload.snapshot.host_accounts;
         self.sandboxes = payload.snapshot.managed;
@@ -901,7 +937,12 @@ impl BoxManagerApp {
                         Ok(None) => {}
                     }
                 }
-                WorkerEvent::ReloadFinished(error) => self.last_reload_error = error,
+                WorkerEvent::ReloadFinished(error, full_sync) => {
+                    if full_sync && error.is_none() {
+                        self.updates.sync_required = false;
+                    }
+                    self.last_reload_error = error;
+                }
                 WorkerEvent::VaultCodexLoginStarted { session } => {
                     if session.isolation_failed {
                         self.modal = ModalState::Alert {
@@ -1063,8 +1104,9 @@ impl BoxManagerApp {
 
         thread::spawn(move || {
             let guard = WorkerPanicGuard::new(tx.clone(), ctx_clone, false, "沙盒管理操作");
+            let full_sync = action_owned == "sync-all";
             let report_reload = |error| {
-                let _ = tx.send(WorkerEvent::ReloadFinished(error));
+                let _ = tx.send(WorkerEvent::ReloadFinished(error, full_sync));
             };
             let feedback = |r: &sandboxie::SyncResult, action: &str| {
                 report_reload(r.reload_error.clone());
@@ -1358,7 +1400,7 @@ impl BoxManagerApp {
     }
 
     fn trigger_launch_target(&mut self, ctx: &egui::Context, target_id: String) {
-        if self.is_busy || self.reject_if_in_sandbox("启动沙盒程序") {
+        if self.is_config_locked() || self.reject_if_in_sandbox("启动沙盒程序") {
             return;
         }
         if !winapi::is_sbie_service_running() {
@@ -2262,20 +2304,22 @@ fn format_sync_feedback(
 impl eframe::App for BoxManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events(ctx);
+        self.drain_update_events(ctx);
 
-        if !self.is_busy
-            && !self.refresh_in_flight
-            && matches!(self.modal, ModalState::None)
-            && !self.sandboxes.is_empty()
-            && self.last_poll_at.elapsed() >= Duration::from_millis(1500)
-        {
+        if self.poll_due() {
             self.spawn_running_poll(ctx);
         }
 
         if self.is_busy || self.refresh_in_flight {
             ctx.request_repaint_after(Duration::from_millis(200));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(1500));
+            let interval = Duration::from_millis(1500);
+            let elapsed = self.last_poll_at.elapsed();
+            ctx.request_repaint_after(if elapsed < interval {
+                interval - elapsed
+            } else {
+                interval
+            });
         }
 
         self.render(ctx);
@@ -2336,6 +2380,7 @@ impl BoxManagerApp {
                         &[
                             (ActiveTab::Launch, "工作台"),
                             (ActiveTab::AuthCenter, "账号"),
+                            (ActiveTab::Updates, "更新"),
                             (ActiveTab::ManageBoxes, "管理"),
                         ],
                     );
@@ -2408,6 +2453,7 @@ impl BoxManagerApp {
             .show(ctx, |ui| match self.active_tab {
                 ActiveTab::Launch => self.ui_tab_launch(ctx, ui),
                 ActiveTab::AuthCenter => self.ui_tab_auth_center(ctx, ui),
+                ActiveTab::Updates => self.ui_tab_updates(ctx, ui),
                 ActiveTab::ManageBoxes => self.ui_tab_manage(ctx, ui),
             });
         self.ui_modals(ctx);
@@ -2606,9 +2652,7 @@ impl BoxManagerApp {
             // Allocate fixed controls first; only the name is allowed to shrink.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !occupied {
-                    ui.menu_button("更多 ▾", |ui| self.box_menu(ctx, ui, info))
-                        .response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    dropdown(ui, "更多 ▾", |ui| self.box_menu(ctx, ui, info));
                     if self.stop_button(ui, info).clicked() {
                         self.trigger_stop_box(ctx, name.clone());
                     }
@@ -2816,11 +2860,9 @@ impl BoxManagerApp {
         let name = &info.name;
         let enabled = !self.is_config_locked() && !self.in_sandbox;
         if ui_btn_enabled(ui, "测试打开链接", BtnVariant::Ghost, enabled).clicked() {
-            ui.close_menu();
             self.trigger_test_chrome_breakout(ctx, name.clone());
         }
         if ui_btn(ui, "打开沙盒目录", BtnVariant::Ghost).clicked() {
-            ui.close_menu();
             let dir = sandboxie::resolve_box_data_dir_best_effort(&self.cfg, name);
             if dir.exists() {
                 let _ = Command::new("explorer.exe").arg(dir).spawn();
@@ -2837,12 +2879,10 @@ impl BoxManagerApp {
         .clicked()
             && let Some(dir) = &info.quarantine_dir
         {
-            ui.close_menu();
             let _ = Command::new("explorer.exe").arg(dir).spawn();
         }
         if ui_btn_enabled(ui, "编辑沙盒", BtnVariant::Ghost, self.can_manage_boxes()).clicked()
         {
-            ui.close_menu();
             self.load_box_into_editor(name);
             self.active_tab = ActiveTab::ManageBoxes;
         }
@@ -2850,7 +2890,6 @@ impl BoxManagerApp {
         if self.cfg.is_agent_enabled("codex")
             && ui_btn_enabled(ui, "重置 GPT 登录态…", BtnVariant::Ghost, enabled).clicked()
         {
-            ui.close_menu();
             self.modal = ModalState::ConfirmResetBoxGptAuth {
                 target: name.clone(),
             };
@@ -2858,7 +2897,6 @@ impl BoxManagerApp {
         if (self.cfg.is_agent_enabled("antigravity") || self.cfg.is_agent_enabled("gemini_cli"))
             && ui_btn_enabled(ui, "重置 AG 登录态…", BtnVariant::Ghost, enabled).clicked()
         {
-            ui.close_menu();
             self.modal = ModalState::ConfirmResetBoxAuth {
                 target: name.clone(),
             };
@@ -4147,6 +4185,7 @@ impl BoxManagerApp {
         let modal = self.modal.clone();
         match modal {
             ModalState::None => {}
+            ModalState::ConfirmUpdateConflicts(step) => self.update_conflicts(ctx, step),
             ModalState::ConfirmCloseRunningSync { running_names } => {
                 egui::Window::new("检测到正在运行的托管沙盒存在旧影子目录")
                     .collapsible(false)
@@ -4880,6 +4919,1472 @@ fn setup_dark_style(ctx: &egui::Context) {
     });
 }
 
+type LocalCatalog = Vec<(Target, Result<Detection, String>)>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum UpdatePhase {
+    #[default]
+    Idle,
+    Preparing(Action),
+    Confirming,
+    Closing(Confirmation),
+    Deploying,
+    DeploymentUnknown,
+    Verifying,
+}
+
+impl UpdatePhase {
+    fn locks_writes(self) -> bool {
+        matches!(
+            self,
+            Self::Confirming
+                | Self::Closing(_)
+                | Self::Deploying
+                | Self::DeploymentUnknown
+                | Self::Verifying
+        )
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum UpdateFilter {
+    #[default]
+    All,
+    Available,
+    Installed,
+    Missing,
+}
+
+#[derive(Default)]
+struct Updates {
+    phase: UpdatePhase,
+    epoch: u64,
+    cancel: Arc<AtomicBool>,
+    current: String,
+    progress: Option<Progress>,
+    pending: Vec<Batch>,
+    conflicts: Vec<updater::Conflict>,
+    rows: Vec<UpdateRow>,
+    disabled: Vec<(usize, String)>,
+    filter: UpdateFilter,
+    expanded: Option<String>,
+    editor: Option<UpdateEditor>,
+    last_check: Option<String>,
+    sync_required: bool,
+    result: String,
+    scroll_to_top: bool,
+}
+
+struct UpdateRow {
+    target: Target,
+    local: Result<Detection, String>,
+    status: Status,
+    release: Option<Release>,
+    artifact: Option<updater::Artifact>,
+}
+
+fn same_target(a: &Target, b: &Target) -> bool {
+    a.id() == b.id()
+        && a.needs_trust() == b.needs_trust()
+        && serde_json::to_value(a.custom_spec()).ok() == serde_json::to_value(b.custom_spec()).ok()
+}
+
+impl UpdateRow {
+    fn installed(&self) -> bool {
+        matches!(self.local, Ok(Detection::Single(_)))
+    }
+
+    fn available(&self) -> bool {
+        self.installed() && !self.target.needs_trust() && self.status == Status::Available
+    }
+
+    fn matches(&self, filter: UpdateFilter) -> bool {
+        match filter {
+            UpdateFilter::All => true,
+            UpdateFilter::Available => self.available(),
+            UpdateFilter::Installed => matches!(
+                self.local,
+                Ok(Detection::Single(_) | Detection::Conflict(_))
+            ),
+            UpdateFilter::Missing => matches!(self.local, Ok(Detection::Missing)),
+        }
+    }
+
+    fn local_status(&self) -> Status {
+        if self.target.needs_trust() {
+            return Status::NeedsTrust;
+        }
+        match &self.local {
+            Ok(Detection::Missing) => Status::Missing,
+            Ok(Detection::Conflict(_)) => Status::InstallConflict,
+            Ok(Detection::Single(_)) => Status::Pending,
+            Err(e) => Status::Failed(e.clone()),
+        }
+    }
+
+    fn merge_entry(&mut self, entry: &updater::Entry) {
+        if !matches!(
+            entry.status(),
+            Status::Cancelled | Status::Failed(_) | Status::Pending
+        ) || entry.after().is_some()
+        {
+            self.local = Ok(entry.after().unwrap_or(entry.local()).clone());
+        }
+        if let Some(release) = entry.release() {
+            self.release = Some(release.clone());
+        }
+        if let Some(a) = entry.artifact() {
+            self.artifact = Some(updater::Artifact {
+                path: a.path.clone(),
+                verification: a.verification,
+                subject: a.subject.clone(),
+                final_url: a.final_url.clone(),
+                digest: a.digest.clone(),
+                identity: a.identity,
+            });
+        }
+        self.status = match entry.status() {
+            Status::Ready | Status::AwaitingConfirmation | Status::AwaitingForce => {
+                if self.has_cache() {
+                    Status::Downloaded
+                } else {
+                    Status::Cancelled
+                }
+            }
+            other => other.clone(),
+        };
+    }
+
+    fn has_cache(&self) -> bool {
+        // A package manager verifies its own executable, not a cache file.
+        self.artifact
+            .as_ref()
+            .is_some_and(|a| !a.final_url.is_empty())
+    }
+}
+
+impl Updates {
+    fn merge_catalog(&mut self, catalog: LocalCatalog, cfg: &AppConfig) {
+        let mut old: HashMap<_, _> = self
+            .rows
+            .drain(..)
+            .map(|row| (row.target.id().to_owned(), row))
+            .collect();
+        self.rows = catalog
+            .into_iter()
+            .map(|(target, mut local)| {
+                if let Some(mut row) = old
+                    .remove(target.id())
+                    .filter(|row| same_target(&row.target, &target))
+                {
+                    if let (Ok(Detection::Single(prev)), Ok(Detection::Single(now))) =
+                        (&row.local, &mut local)
+                        && now.exe_path == prev.exe_path
+                        && now.version.is_empty()
+                    {
+                        now.version.clone_from(&prev.version);
+                    }
+                    if row.local != local {
+                        row.local = local;
+                        row.status = row.local_status();
+                    }
+                    row
+                } else {
+                    let mut row = UpdateRow {
+                        target,
+                        local,
+                        status: Status::Pending,
+                        release: None,
+                        artifact: None,
+                    };
+                    row.status = row.local_status();
+                    row
+                }
+            })
+            .collect();
+        self.disabled = UpdateCatalog::new(cfg).disabled;
+    }
+
+    fn selection(&self, action: Action) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|row| match action {
+                Action::Check => !row.target.needs_trust(),
+                Action::Deploy => row.available(),
+                Action::Download => false,
+            })
+            .map(|row| row.target.id().to_owned())
+            .collect()
+    }
+
+    fn current_name(&self) -> String {
+        self.rows
+            .iter()
+            .find(|row| row.target.id() == self.current)
+            .map_or_else(|| self.current.clone(), |row| row.target.display_name())
+    }
+}
+
+enum UpdateEvent {
+    Progress(String, Option<Progress>),
+    Completed(Vec<Batch>),
+    ConfirmationFailed(Vec<Batch>, String),
+    Verified(LocalCatalog, HashMap<String, Option<PathBuf>>),
+    Failed(String),
+}
+
+struct UpdateWorkerPanicGuard {
+    tx: Sender<(u64, UpdateEvent)>,
+    id: u64,
+    ctx: egui::Context,
+}
+
+impl UpdateWorkerPanicGuard {
+    fn send(&self, event: UpdateEvent) {
+        let _ = self.tx.send((self.id, event));
+        self.ctx.request_repaint();
+    }
+}
+
+impl Drop for UpdateWorkerPanicGuard {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.send(UpdateEvent::Failed(
+                "更新线程异常退出，请重新检查本地状态。".into(),
+            ));
+        }
+    }
+}
+
+fn confirmation_for(status: &Status) -> Option<Confirmation> {
+    match status {
+        Status::AwaitingConfirmation => Some(Confirmation::Graceful),
+        Status::AwaitingForce => Some(Confirmation::ForceAfterTimeout),
+        _ => None,
+    }
+}
+
+impl BoxManagerApp {
+    fn update_blocker(&self) -> Option<&'static str> {
+        if self.in_sandbox {
+            Some("沙盒内仅可查看本地状态，请从宿主机运行。")
+        } else if self.is_admin {
+            Some("管理员权限下仅可查看本地状态，请以普通权限运行。")
+        } else if self.cfg.load_error.is_some() {
+            Some("配置损坏，修复配置后才能检查、下载或更新。")
+        } else {
+            None
+        }
+    }
+
+    fn deployment_blocker(&self) -> Option<&'static str> {
+        self.update_blocker().or_else(|| {
+            if self.pending_vault_codex_login.is_some()
+                || !matches!(self.login_state, LoginState::Waiting)
+            {
+                Some("请先完成或恢复 Codex 登录，再部署更新。")
+            } else if self.is_busy || self.pending_config_reload {
+                Some("请等待当前操作和配置刷新完成后再部署。")
+            } else if self.ini_read_error.is_some() || self.last_reload_error.is_some() {
+                Some("请先解决 Sandboxie.ini 读取或重载错误，再部署更新。")
+            } else {
+                None
+            }
+        })
+    }
+
+    fn frozen_blocker(&self) -> Option<&'static str> {
+        self.deployment_blocker().or_else(|| {
+            (self.config_epoch != self.updates.epoch).then_some("配置已变化，请重新检查更新。")
+        })
+    }
+
+    fn start_update(&mut self, ctx: &egui::Context, action: Action, ids: Vec<String>) {
+        if ids.is_empty()
+            || self.updates.phase != UpdatePhase::Idle
+            || self.update_blocker().is_some()
+            || (action == Action::Deploy && self.deployment_blocker().is_some())
+        {
+            return;
+        }
+        // Freeze all targets before starting any work. One batch per target gives
+        // precise progress even for channels that never report download bytes.
+        let batches: Result<Vec<_>, _> = ids
+            .iter()
+            .map(|id| Batch::freeze(&self.cfg, &[(id, action)]))
+            .collect();
+        let batches = match batches {
+            Ok(batches) => batches,
+            Err(e) => {
+                self.status_text = e;
+                return;
+            }
+        };
+        self.update_job_id += 1;
+        self.updates.epoch = self.config_epoch;
+        self.updates.current = ids[0].clone();
+        self.updates.cancel = Arc::new(AtomicBool::new(false));
+        self.updates.result.clear();
+        self.updates.scroll_to_top = true;
+        self.run_update_step(ctx, UpdatePhase::Preparing(action), batches);
+    }
+
+    fn spawn_update_worker(
+        &mut self,
+        ctx: &egui::Context,
+        phase: UpdatePhase,
+        work: impl FnOnce(&UpdateWorkerPanicGuard) -> Result<UpdateEvent, String> + Send + 'static,
+    ) {
+        self.updates.phase = phase;
+        self.updates.progress = None;
+        let guard = UpdateWorkerPanicGuard {
+            tx: self.update_tx.clone(),
+            id: self.update_job_id,
+            ctx: ctx.clone(),
+        };
+        thread::spawn(move || {
+            let event = work(&guard).unwrap_or_else(UpdateEvent::Failed);
+            guard.send(event);
+        });
+    }
+
+    fn run_update_step(
+        &mut self,
+        ctx: &egui::Context,
+        phase: UpdatePhase,
+        mut batches: Vec<Batch>,
+    ) {
+        let cancel = self.updates.cancel.clone();
+        self.spawn_update_worker(ctx, phase, move |guard| {
+            for batch in &mut batches {
+                let entry = &batch.entries()[0];
+                let id = entry.id().to_owned();
+                let starting = || guard.send(UpdateEvent::Progress(id.clone(), None));
+                match phase {
+                    UpdatePhase::Preparing(_) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        starting();
+                        batch.prepare(&cancel, &mut |id, p| {
+                            guard.send(UpdateEvent::Progress(id.into(), Some(p)))
+                        })?;
+                    }
+                    UpdatePhase::Closing(step)
+                        if confirmation_for(entry.status()) == Some(step) =>
+                    {
+                        starting();
+                        if let Err(e) = batch.confirm(&id, step) {
+                            return Ok(UpdateEvent::ConfirmationFailed(
+                                batches,
+                                format!("{id} 关闭失败 · {e}"),
+                            ));
+                        }
+                    }
+                    UpdatePhase::Deploying if entry.status() == &Status::Ready => {
+                        starting();
+                        batch.deploy(&cancel);
+                        if batch.entries()[0].status() == &Status::DeploymentUnknown {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(UpdateEvent::Completed(batches))
+        });
+    }
+
+    fn drain_update_events(&mut self, ctx: &egui::Context) {
+        while let Ok((id, event)) = self.update_rx.try_recv() {
+            if id != self.update_job_id {
+                continue;
+            }
+            match event {
+                UpdateEvent::Progress(id, progress) => {
+                    self.updates.current = id;
+                    self.updates.progress = progress;
+                }
+                UpdateEvent::Failed(error) => {
+                    self.updates.phase = if self.updates.phase == UpdatePhase::Verifying {
+                        UpdatePhase::DeploymentUnknown
+                    } else {
+                        UpdatePhase::Idle
+                    };
+                    self.updates.result = error.clone();
+                    self.status_text = error;
+                }
+                UpdateEvent::Verified(catalog, resolved) => {
+                    let verified = self.config_epoch == self.updates.epoch
+                        && catalog.iter().any(|(target, local)| {
+                            target.id() == self.updates.current
+                                && matches!(local, Ok(Detection::Single(_)))
+                        });
+                    if verified {
+                        self.resolved_target_exes = resolved;
+                        self.updates.merge_catalog(catalog, &self.cfg);
+                        for row in &mut self.updates.rows {
+                            if row.status == Status::DeploymentUnknown {
+                                row.status = row.local_status();
+                            }
+                        }
+                        self.updates.phase = UpdatePhase::Idle;
+                        self.status_text = format!(
+                            "已重新核验 {} 的本地安装，请检查版本。",
+                            self.updates.current_name()
+                        );
+                    } else {
+                        self.updates.phase = UpdatePhase::DeploymentUnknown;
+                        self.status_text =
+                            "无法唯一确认本地安装，请检查安装器状态后再次核验。".into();
+                    }
+                    self.updates.result.clone_from(&self.status_text);
+                }
+                UpdateEvent::ConfirmationFailed(batches, error) => {
+                    self.finish_update(ctx, batches, Some(&error));
+                }
+                UpdateEvent::Completed(batches) => self.advance_update(ctx, batches),
+            }
+        }
+    }
+
+    fn advance_update(&mut self, ctx: &egui::Context, batches: Vec<Batch>) {
+        let phase = self.updates.phase;
+        if phase == UpdatePhase::Preparing(Action::Check)
+            && !self.updates.cancel.load(Ordering::Relaxed)
+        {
+            let time = winapi::local_timestamp_compact();
+            self.updates.last_check = Some(format!("{}:{}", &time[9..11], &time[11..13]));
+        }
+        let entries = || batches.iter().flat_map(Batch::entries);
+        if phase != UpdatePhase::Deploying
+            && entries().any(|e| {
+                e.action() == Action::Deploy
+                    && (e.status() == &Status::Ready || confirmation_for(e.status()).is_some())
+            })
+        {
+            let blocker = self
+                .frozen_blocker()
+                .or_else(|| {
+                    self.updates
+                        .cancel
+                        .load(Ordering::Relaxed)
+                        .then_some("已取消")
+                })
+                .or_else(|| {
+                    (!matches!(self.modal, ModalState::None)).then_some("请先处理当前提示")
+                });
+            if let Some(reason) = blocker {
+                self.finish_update(ctx, batches, Some(reason));
+            } else if let Some(step) = entries().find_map(|e| confirmation_for(e.status())) {
+                self.updates.conflicts = entries()
+                    .filter(|e| confirmation_for(e.status()) == Some(step))
+                    .flat_map(|e| e.conflicts().iter().cloned())
+                    .collect();
+                self.updates.pending = batches;
+                self.updates.phase = UpdatePhase::Confirming;
+                self.modal = ModalState::ConfirmUpdateConflicts(step);
+            } else {
+                self.run_update_step(ctx, UpdatePhase::Deploying, batches);
+            }
+        } else {
+            self.finish_update(ctx, batches, None);
+        }
+    }
+
+    fn finish_update(&mut self, ctx: &egui::Context, batches: Vec<Batch>, stopped: Option<&str>) {
+        let deployed = self.updates.phase == UpdatePhase::Deploying;
+        self.updates.phase = UpdatePhase::Idle;
+        self.updates.progress = None;
+        let (mut success, mut skipped, mut blocked, mut failed) = (0, 0, 0, 0);
+        let mut unknown = None;
+        for entry in batches.iter().flat_map(Batch::entries) {
+            match entry.status() {
+                Status::DeploymentUnknown => {
+                    unknown = Some(entry.id().to_owned());
+                    failed += 1;
+                }
+                Status::Failed(_) => failed += 1,
+                Status::Blocked(_)
+                | Status::Occupied
+                | Status::InstallConflict
+                | Status::NeedsTrust => blocked += 1,
+                Status::Updated | Status::Downloaded => success += 1,
+                Status::Available | Status::Current | Status::ChannelManaged | Status::Missing
+                    if entry.action() == Action::Check =>
+                {
+                    success += 1
+                }
+                _ => skipped += 1,
+            }
+            if entry.status() != &Status::Pending
+                && let Some(row) = self
+                    .updates
+                    .rows
+                    .iter_mut()
+                    .find(|r| same_target(&r.target, entry.target()))
+            {
+                row.merge_entry(entry);
+            }
+        }
+        let summary = format!("成功 {success} · 跳过 {skipped} · 拦截 {blocked} · 失败 {failed}");
+        self.updates.result = match stopped {
+            Some(reason) => format!("{reason} · 已保留校验缓存 · {summary}"),
+            None => summary,
+        };
+        self.status_text.clone_from(&self.updates.result);
+        if deployed {
+            self.updates.sync_required |= batches.iter().any(|b| b.sync_required);
+            let mut cfg = self.cfg.clone();
+            for batch in &batches {
+                batch.apply_history(&mut cfg);
+            }
+            if cfg.managed_install_dir_history != self.cfg.managed_install_dir_history {
+                if self.updates.epoch == self.config_epoch {
+                    self.mutate_and_save_cfg(
+                        ctx,
+                        |current| {
+                            current.managed_install_dir_history = cfg.managed_install_dir_history
+                        },
+                        self.status_text.clone(),
+                        None,
+                    );
+                } else {
+                    self.status_text
+                        .push_str(" · 配置已变化，未写入历史路径，请核对同步规则。");
+                }
+            }
+            if let Some(id) = unknown {
+                self.updates.current = id;
+                self.updates.scroll_to_top = true;
+                self.updates.phase = UpdatePhase::DeploymentUnknown;
+                self.status_text
+                    .push_str(" · 部署结果未知，请到「更新」页核验。");
+            }
+            self.spawn_refresh(ctx, false);
+        }
+    }
+
+    fn verify_deployment(&mut self, ctx: &egui::Context) {
+        let cfg = self.cfg.clone();
+        self.updates.epoch = self.config_epoch;
+        self.update_job_id += 1;
+        self.spawn_update_worker(ctx, UpdatePhase::Verifying, move |_| {
+            Ok(UpdateEvent::Verified(
+                updater::probe_catalog(&cfg),
+                collect_resolved_target_exes(&cfg),
+            ))
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum UpdateSource {
+    Npm,
+    Winget,
+    Github,
+    Direct,
+}
+
+struct UpdateEditor {
+    original: Option<(usize, serde_json::Value)>,
+    source: UpdateSource,
+    spec: CustomSpec,
+    error: String,
+}
+
+impl UpdateEditor {
+    fn new(item: Option<(usize, &CustomUpdaterItem)>) -> Self {
+        let spec = item
+            .and_then(|(_, item)| item.parsed.as_ref().ok())
+            .cloned()
+            .unwrap_or_else(|| CustomSpec {
+                id: String::new(),
+                package: None,
+                package_id: None,
+                repo: None,
+                asset_pattern: None,
+                url: None,
+                exe_path: None,
+                installer: None,
+                sha256: None,
+                publisher: None,
+                version: None,
+                trusted_fingerprint: None,
+            });
+        let source = if spec.package_id.is_some() {
+            UpdateSource::Winget
+        } else if spec.repo.is_some() {
+            UpdateSource::Github
+        } else if spec.url.is_some() {
+            UpdateSource::Direct
+        } else {
+            UpdateSource::Npm
+        };
+        Self {
+            original: item.map(|(i, x)| (i, x.raw().clone())),
+            source,
+            spec,
+            error: String::new(),
+        }
+    }
+
+    fn validate(&self, cfg: &AppConfig) -> Result<CustomUpdaterItem, String> {
+        use UpdateSource::*;
+        if let Some((index, raw)) = &self.original
+            && cfg
+                .custom_updater_items
+                .get(*index)
+                .map(CustomUpdaterItem::raw)
+                != Some(raw)
+        {
+            return Err("条目已变化，请重新打开编辑器。".into());
+        }
+        let mut spec = self.spec.clone();
+        spec.trusted_fingerprint = None;
+        spec.id = spec.id.trim().into();
+        if self.source != Npm {
+            spec.package = None;
+        }
+        if self.source != Winget {
+            spec.package_id = None;
+        }
+        if self.source != Github {
+            spec.repo = None;
+            spec.asset_pattern = None;
+        }
+        if self.source != Direct {
+            spec.url = None;
+            spec.version = None;
+        }
+        if matches!(self.source, Npm | Winget) {
+            spec.installer = None;
+            spec.publisher = None;
+            spec.sha256 = None;
+        }
+        for field in [
+            &mut spec.exe_path,
+            &mut spec.version,
+            &mut spec.publisher,
+            &mut spec.sha256,
+        ] {
+            *field = field.as_deref().and_then(nonempty);
+        }
+        if cfg.custom_updater_items.iter().enumerate().any(|(i, x)| {
+            Some(i) != self.original.as_ref().map(|o| o.0)
+                && x.parsed.as_ref().is_ok_and(|s| s.id == spec.id)
+        }) {
+            return Err("重复 ID，请使用其他标识。".into());
+        }
+        CustomUpdaterItem::from_spec(spec)
+    }
+
+    fn fields(&mut self, ui: &mut egui::Ui) {
+        use UpdateSource::*;
+        let title = if self.original.is_some() {
+            "编辑自定义程序"
+        } else {
+            "添加自定义程序"
+        };
+        section_title(ui, title, "保存后请核对来源并确认信任。");
+        segments(
+            ui,
+            &mut self.source,
+            &[
+                (Npm, "npm"),
+                (Winget, "WinGet"),
+                (Github, "GitHub Release"),
+                (Direct, "HTTPS 直链"),
+            ],
+        );
+        let s = &mut self.spec;
+        let (label, value) = match self.source {
+            Npm => ("包名", &mut s.package),
+            Winget => ("包 ID", &mut s.package_id),
+            Github => ("仓库", &mut s.repo),
+            Direct => ("URL", &mut s.url),
+        };
+        ui.horizontal(|ui| {
+            ui.label("ID");
+            ui.add(text_input(&mut s.id).desired_width(170.0));
+            ui.label(label);
+            ui.add(text_input(value.get_or_insert_default()).desired_width(f32::INFINITY));
+        });
+        if self.source == Github {
+            ui.horizontal(|ui| {
+                ui.label("资产通配符");
+                ui.add(text_input(s.asset_pattern.get_or_insert_default()).hint_text("Tool-*.exe"));
+            });
+        }
+        if self.source == Direct {
+            ui.horizontal(|ui| {
+                ui.label("版本（可选）");
+                ui.add(text_input(s.version.get_or_insert_default()));
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label("应用路径");
+            ui.add(
+                text_input(s.exe_path.get_or_insert_default())
+                    .desired_width(ui.available_width() - 110.0)
+                    .hint_text(if self.source == Npm {
+                        "可选"
+                    } else {
+                        "本地 .exe 路径"
+                    }),
+            );
+            if ui_btn(ui, "浏览…", BtnVariant::Secondary).clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("程序", &["exe"])
+                    .pick_file()
+            {
+                s.exe_path = Some(path.to_string_lossy().into_owned());
+            }
+        });
+        if matches!(self.source, Github | Direct) {
+            ui.horizontal(|ui| {
+                ui.label("安装方式");
+                segments(
+                    ui,
+                    s.installer.get_or_insert(Installer::Inno),
+                    &[
+                        (Installer::Inno, "Inno"),
+                        (Installer::Nsis, "NSIS"),
+                        (Installer::Portable, "Portable"),
+                    ],
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("发布者");
+                ui.add(
+                    text_input(s.publisher.get_or_insert_default())
+                        .hint_text("可选")
+                        .desired_width(200.0),
+                );
+                ui.label("SHA-256");
+                ui.add(
+                    text_input(s.sha256.get_or_insert_default())
+                        .hint_text("可选")
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        }
+        if !self.error.is_empty() {
+            warning_banner(ui, ERROR, &self.error);
+        }
+    }
+}
+
+impl BoxManagerApp {
+    fn save_update_item(
+        &mut self,
+        ctx: &egui::Context,
+        index: Option<usize>,
+        item: Option<CustomUpdaterItem>,
+    ) -> bool {
+        if self.mutate_and_save_cfg(
+            ctx,
+            |cfg| match (index, item) {
+                (Some(i), Some(item)) => cfg.custom_updater_items[i] = item,
+                (None, Some(item)) => cfg.custom_updater_items.push(item),
+                (Some(i), None) => {
+                    cfg.custom_updater_items.remove(i);
+                }
+                _ => unreachable!(),
+            },
+            "已保存自定义程序配置。".into(),
+            Some(false),
+        ) {
+            // Invalidate changed rows immediately, before the asynchronous probe returns.
+            let catalog = UpdateCatalog::new(&self.cfg)
+                .targets
+                .into_iter()
+                .map(|target| {
+                    let local = self
+                        .updates
+                        .rows
+                        .iter()
+                        .find(|r| same_target(&r.target, &target))
+                        .map_or(Ok(Detection::Missing), |row| row.local.clone());
+                    (target, local)
+                })
+                .collect();
+            self.updates.merge_catalog(catalog, &self.cfg);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn update_editor(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, editable: bool) {
+        let Some(mut editor) = self.updates.editor.take() else {
+            return;
+        };
+        let mut close = false;
+        tray(ui, |ui| {
+            editor.fields(ui);
+            ui.horizontal(|ui| {
+                if ui_btn_enabled(ui, "保存", BtnVariant::Primary, editable).clicked() {
+                    match editor.validate(&self.cfg) {
+                        Ok(item) => {
+                            close = self.save_update_item(
+                                ctx,
+                                editor.original.as_ref().map(|o| o.0),
+                                Some(item),
+                            )
+                        }
+                        Err(error) => editor.error = error,
+                    }
+                }
+                close |= ui_btn(ui, "取消", BtnVariant::Ghost).clicked();
+            });
+        });
+        if !close {
+            self.updates.editor = Some(editor);
+        }
+    }
+}
+
+enum RowCommand {
+    Run(Action),
+    Edit,
+    Delete,
+    Trust,
+    Reveal(PathBuf),
+    Details,
+}
+
+fn short_label(ui: &mut egui::Ui, text: &str, color: Color32) {
+    ui.add(egui::Label::new(egui::RichText::new(text).color(color)).truncate())
+        .on_hover_text(text);
+}
+
+fn newer_version(local: &Result<Detection, String>, release: &Release) -> bool {
+    let Ok(Detection::Single(l)) = local else {
+        return false;
+    };
+    let Some(version) = &release.version else {
+        return false;
+    };
+    matches!((updater::Version::parse(&l.version),updater::Version::parse(version)),(Ok(old),Ok(new)) if new > old)
+}
+
+impl UpdateRow {
+    fn version_line(&self) -> String {
+        let remote = self.release.as_ref().and_then(|r| r.version.as_deref());
+        match &self.local {
+            Ok(Detection::Single(l)) => {
+                let version = if l.version.is_empty() {
+                    "版本未知"
+                } else {
+                    &l.version
+                };
+                match remote {
+                    Some(v) if v != version => format!("{version} → {v}"),
+                    _ => version.into(),
+                }
+            }
+            Ok(Detection::Conflict(_)) => "多副本冲突".into(),
+            Ok(Detection::Missing) => {
+                remote.map_or_else(|| "未安装".into(), |v| format!("未安装 · 最新 {v}"))
+            }
+            Err(_) => "探测失败".into(),
+        }
+    }
+
+    fn badge(&self) -> (&'static str, Tint) {
+        match self.status {
+            Status::NeedsTrust => ("待信任", WARNING),
+            Status::Missing => ("未安装", NEUTRAL),
+            Status::Current => ("已是最新", RUNNING),
+            Status::InstallConflict => ("副本冲突", WARNING),
+            Status::ChannelManaged => ("渠道管理", NEUTRAL),
+            Status::Available => ("可更新", RUNNING),
+            Status::Downloaded => ("已下载", RUNNING),
+            Status::Updated => ("已更新", RUNNING),
+            Status::DeploymentUnknown => ("部署未知", WARNING),
+            Status::Blocked(_) => ("已拦截", ERROR),
+            Status::Failed(_) => ("失败", ERROR),
+            Status::Occupied => ("进程占用", WARNING),
+            Status::Cancelled => ("已取消", NEUTRAL),
+            _ => ("待检查", NEUTRAL),
+        }
+    }
+
+    fn details(&self, ui: &mut egui::Ui) {
+        use updater::InstallKind::*;
+        if let Some(s) = self.target.custom_spec() {
+            let source = s
+                .package
+                .as_ref()
+                .or(s.package_id.as_ref())
+                .or(s.repo.as_ref())
+                .or(s.url.as_ref());
+            if let Some(value) = source {
+                ui.label(format!("来源  {value}"));
+            }
+            for (label, value) in [
+                ("资产", &s.asset_pattern),
+                ("应用路径", &s.exe_path),
+                ("指定版本", &s.version),
+                ("指定发布者", &s.publisher),
+                ("SHA-256", &s.sha256),
+            ] {
+                if let Some(v) = value {
+                    ui.label(format!("{label}  {v}"));
+                }
+            }
+            if let Some(installer) = s.installer {
+                ui.label(format!("安装方式  {installer:?}"));
+            }
+        }
+        let install = |ui: &mut egui::Ui, l: &updater::LocalInstall| {
+            let kind = match l.kind {
+                Native => "原生安装",
+                NpmGlobal { .. } => "npm",
+                Winget { .. } => "WinGet",
+                Msix { .. } => "MSIX",
+                Portable => "Portable",
+            };
+            ui.label(format!("{kind} · {:?} · {}", l.scope, l.version));
+            ui.label(format!("本地路径  {}", l.exe_path.display()));
+        };
+        match &self.local {
+            Ok(Detection::Single(l)) => install(ui, l),
+            Ok(Detection::Conflict(copies)) => {
+                for l in copies {
+                    install(ui, l);
+                }
+            }
+            Ok(Detection::Missing) => {
+                ui.label("未检测到本地安装");
+            }
+            Err(e) => {
+                ui.colored_label(ERROR_TEXT, e);
+            }
+        }
+        if let Status::Failed(e) = &self.status {
+            ui.colored_label(ERROR_TEXT, e);
+        }
+        if let Status::Blocked(reason) = self.status {
+            ui.colored_label(ERROR_TEXT, format!("校验拦截 · {reason:?}"));
+        }
+        if let Some(updater::Artifact {
+            path,
+            verification,
+            subject,
+            ..
+        }) = &self.artifact
+        {
+            ui.label(format!(
+                "校验  {verification:?} · 签名发布者  {}",
+                subject.as_deref().unwrap_or("未知")
+            ));
+            let label = if self.has_cache() {
+                "缓存文件"
+            } else {
+                "渠道工具"
+            };
+            ui.label(format!("{label}  {}", path.display()));
+        } else {
+            ui.weak("尚无安装包校验记录");
+        }
+        if let Some(r) = &self.release
+            && !r.notes.is_empty()
+        {
+            ui.label(format!("发布摘要  {}", r.notes));
+        }
+    }
+
+    fn show(
+        &self,
+        ui: &mut egui::Ui,
+        expanded: bool,
+        enabled: bool,
+        editable: bool,
+        deploy: bool,
+    ) -> Option<RowCommand> {
+        let mut command = None;
+        let name = self.target.display_name();
+        let version = self.version_line();
+        row_frame(ui, |ui| {
+            ui.allocate_ui(vec2(185.0, 26.0), |ui| short_label(ui, &name, TEXT_PRIMARY));
+            ui.allocate_ui(vec2(100.0, 26.0), |ui| {
+                short_label(ui, self.target.source_label(), TEXT_MUTED)
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui_btn_compact(
+                    ui,
+                    if expanded { "收起 ▴" } else { "详情 ▾" },
+                    BtnVariant::Ghost,
+                    true,
+                )
+                .clicked()
+                {
+                    command = Some(RowCommand::Details);
+                }
+                let installed = self.installed();
+                let can_update = installed
+                    && match self.status {
+                        Status::Available | Status::ChannelManaged => true,
+                        Status::Downloaded => {
+                            self.target.id() == "gpt_desktop"
+                                || self
+                                    .artifact
+                                    .as_ref()
+                                    .is_some_and(|a| a.verification == Verification::Verified)
+                                    && self.release.as_ref().is_some_and(|r| {
+                                        !matches!(r.method, updater::Method::Archive)
+                                            && newer_version(&self.local, r)
+                                    })
+                        }
+                        _ => false,
+                    };
+                let download = match self.status {
+                    Status::Missing => self.target.is_builtin(),
+                    Status::Available => self
+                        .target
+                        .custom_spec()
+                        .is_none_or(|s| s.package_id.is_none()),
+                    Status::ChannelManaged => self.target.id() == "gpt_desktop",
+                    _ => false,
+                };
+                if self.status == Status::NeedsTrust {
+                    if ui_btn_compact(ui, "确认信任", BtnVariant::Warning, editable)
+                        .on_hover_text("请先展开详情，核对来源、安装方式和发布者。")
+                        .clicked()
+                    {
+                        command = Some(RowCommand::Trust);
+                    }
+                } else if !self.target.needs_trust() {
+                    if can_update
+                        && ui_btn_compact(ui, "更新", BtnVariant::Primary, deploy).clicked()
+                    {
+                        command = Some(RowCommand::Run(Action::Deploy));
+                    }
+                    if download
+                        && ui_btn_compact(ui, "下载", BtnVariant::Secondary, enabled).clicked()
+                    {
+                        command = Some(RowCommand::Run(Action::Download));
+                    }
+                    if self.status == Status::Downloaded
+                        && self.has_cache()
+                        && let Some(a) = &self.artifact
+                        && ui_btn_compact(ui, "打开位置", BtnVariant::Secondary, true).clicked()
+                    {
+                        command = Some(RowCommand::Reveal(a.path.clone()));
+                    }
+                }
+                let (label, tint) = self.badge();
+                pill_badge(ui, label, tint);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    short_label(ui, &version, TEXT_SECONDARY)
+                });
+            });
+        });
+        if expanded {
+            tray(ui, |ui| {
+                self.details(ui);
+                ui.horizontal(|ui| {
+                    if ui_btn_compact(
+                        ui,
+                        "检查",
+                        BtnVariant::Secondary,
+                        enabled && !self.target.needs_trust(),
+                    )
+                    .clicked()
+                    {
+                        command = Some(RowCommand::Run(Action::Check));
+                    }
+                    if !self.target.is_builtin() {
+                        if ui_btn_compact(ui, "编辑", BtnVariant::Secondary, editable).clicked() {
+                            command = Some(RowCommand::Edit);
+                        }
+                        if ui_btn_compact(ui, "删除", BtnVariant::DangerSubtle, editable).clicked()
+                        {
+                            command = Some(RowCommand::Delete);
+                        }
+                    }
+                });
+            });
+        }
+        command
+    }
+}
+
+fn dropdown(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui)) {
+    let button = ui_btn(ui, label, BtnVariant::Ghost);
+    let id = button.id.with("dropdown");
+    if button.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+    }
+    egui::popup_below_widget(
+        ui,
+        id,
+        &button,
+        egui::PopupCloseBehavior::CloseOnClick,
+        body,
+    );
+}
+
+impl BoxManagerApp {
+    fn update_command(&mut self, ctx: &egui::Context, id: String, command: RowCommand) {
+        match command {
+            RowCommand::Details => {
+                self.updates.expanded = (self.updates.expanded.as_ref() != Some(&id)).then_some(id);
+            }
+            RowCommand::Run(action) => self.start_update(ctx, action, vec![id]),
+            RowCommand::Reveal(path) => {
+                use std::os::windows::process::CommandExt;
+                if let Err(e) = updater::safe_path(&path).and_then(|()| {
+                    Command::new("explorer.exe")
+                        .raw_arg(format!("/select,\"{}\"", path.display()))
+                        .spawn()
+                        .map(|_| ())
+                        .map_err(|err| err.to_string())
+                }) {
+                    self.status_text = e;
+                }
+            }
+            _ => {
+                let Some((i, item)) = self
+                    .cfg
+                    .custom_updater_items
+                    .iter()
+                    .enumerate()
+                    .find(|(_, item)| item.parsed.as_ref().is_ok_and(|s| s.id == id))
+                else {
+                    return;
+                };
+                match command {
+                    RowCommand::Edit => {
+                        self.updates.editor = Some(UpdateEditor::new(Some((i, item))));
+                        self.updates.scroll_to_top = true;
+                    }
+                    RowCommand::Delete => {
+                        self.save_update_item(ctx, Some(i), None);
+                    }
+                    RowCommand::Trust => {
+                        let mut item = item.clone();
+                        match item.confirm_trust() {
+                            Ok(()) => {
+                                self.save_update_item(ctx, Some(i), Some(item));
+                            }
+                            Err(e) => self.status_text = e,
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn cache_menu(&mut self, ui: &mut egui::Ui, enabled: bool) {
+        dropdown(ui, "缓存 ▾", |ui| {
+            ui.set_min_width(154.0);
+            if ui_btn(ui, "打开缓存目录", BtnVariant::Ghost).clicked() {
+                if let Err(e) = updater::cache_root().and_then(|path| {
+                    if !path.is_dir() {
+                        return Err("暂无下载缓存。".into());
+                    }
+                    Command::new("explorer.exe")
+                        .arg(path)
+                        .spawn()
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }) {
+                    self.status_text = e;
+                }
+            }
+            if ui_btn_enabled(ui, "清理已下载缓存", BtnVariant::DangerSubtle, enabled).clicked()
+            {
+                match updater::clear_cache() {
+                    Ok(count) => {
+                        for row in &mut self.updates.rows {
+                            if row.has_cache() {
+                                row.artifact = None;
+                            }
+                            if row.status == Status::Downloaded {
+                                row.status = row.local_status();
+                            }
+                        }
+                        self.status_text = format!("已清理 {count} 个缓存文件。");
+                    }
+                    Err(e) => self.status_text = e,
+                }
+            }
+        });
+    }
+
+    fn update_progress(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let phase = self.updates.phase;
+        let stage = match phase {
+            UpdatePhase::Idle | UpdatePhase::Confirming => return,
+            UpdatePhase::Preparing(Action::Check) => "正在检查",
+            UpdatePhase::Preparing(_) if self.updates.progress.is_some() => "正在下载",
+            UpdatePhase::Preparing(_) => "正在准备",
+            UpdatePhase::Closing(_) => "正在关闭冲突进程",
+            UpdatePhase::Deploying => "正在部署",
+            UpdatePhase::DeploymentUnknown => "部署结果未知",
+            UpdatePhase::Verifying => "正在核验本地状态",
+        };
+        card_frame(ui, |ui| {
+            let name = self.updates.current_name();
+            if phase == UpdatePhase::DeploymentUnknown {
+                warning_banner(
+                    ui,
+                    WARNING,
+                    &format!(
+                        "{name} · 部署结果未知。请等待安装器结束，再核验本地状态以解除写入锁。"
+                    ),
+                );
+                if ui_btn(ui, "重新核验本地状态", BtnVariant::Warning).clicked() {
+                    self.verify_deployment(ctx);
+                }
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(stage);
+                if matches!(phase, UpdatePhase::Preparing(_)) {
+                    let cancelling = self.updates.cancel.load(Ordering::Relaxed);
+                    if ui_btn_compact(
+                        ui,
+                        if cancelling { "取消中" } else { "取消" },
+                        BtnVariant::Secondary,
+                        !cancelling,
+                    )
+                    .clicked()
+                    {
+                        self.updates.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                short_label(ui, &name, TEXT_PRIMARY);
+            });
+            if let Some(p) = &self.updates.progress {
+                let mb = |bytes: u64| bytes as f64 / 1_048_576.0;
+                let speed = mb(p.bytes_per_second);
+                if let Some(total) = p.total.filter(|t| *t > 0) {
+                    ui.add(
+                        egui::ProgressBar::new(p.downloaded as f32 / total as f32).text(format!(
+                            "{:.2} MB / {:.2} MB · {speed:.2} MB/s",
+                            mb(p.downloaded),
+                            mb(total)
+                        )),
+                    );
+                } else {
+                    ui.label(format!("已下载 {} 字节 · {speed:.2} MB/s", p.downloaded));
+                }
+            }
+        });
+    }
+
+    fn ui_tab_updates(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let enabled = self.updates.phase == UpdatePhase::Idle && self.update_blocker().is_none();
+        let editable = enabled && !self.is_config_locked();
+        let deploy = enabled && self.deployment_blocker().is_none();
+        let available = self.updates.selection(Action::Deploy);
+        let builtins = self
+            .updates
+            .rows
+            .iter()
+            .filter(|r| r.target.is_builtin())
+            .count();
+        let summary = format!(
+            "{builtins} 个内置程序 · {} 个可更新 · 自定义 {} 项 · 上次检查 {}",
+            available.len(),
+            self.cfg.custom_updater_items.len(),
+            self.updates.last_check.as_deref().unwrap_or("—")
+        );
+        let mut command = None;
+        let mut remove = None;
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt("program-updates")
+            .auto_shrink([false, false]);
+        if std::mem::take(&mut self.updates.scroll_to_top) {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.show(ui, |ui| {
+            if let Some(reason) = self.deployment_blocker() {
+                warning_banner(ui, WARNING, reason);
+            }
+            if self.updates.sync_required {
+                warning_banner(
+                    ui,
+                    WARNING,
+                    "安装路径已更新，请点击右上角「同步配置」以更新沙盒只读保护规则",
+                );
+            }
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(385.0);
+                    section_title(ui, "程序更新", &summary);
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.cache_menu(ui, enabled);
+                    if ui_btn_enabled(ui, "+ 添加", BtnVariant::Secondary, editable).clicked() {
+                        self.updates.editor = self
+                            .updates
+                            .editor
+                            .is_none()
+                            .then(|| UpdateEditor::new(None));
+                    }
+                    if ui_btn_enabled(
+                        ui,
+                        "更新全部",
+                        BtnVariant::Primary,
+                        deploy && !available.is_empty(),
+                    )
+                    .clicked()
+                    {
+                        self.start_update(ctx, Action::Deploy, available);
+                    }
+                    if ui_btn_enabled(
+                        ui,
+                        "检查更新",
+                        BtnVariant::Secondary,
+                        enabled && !self.updates.rows.is_empty(),
+                    )
+                    .clicked()
+                    {
+                        self.start_update(
+                            ctx,
+                            Action::Check,
+                            self.updates.selection(Action::Check),
+                        );
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                segments(
+                    ui,
+                    &mut self.updates.filter,
+                    &[
+                        (UpdateFilter::All, "全部"),
+                        (UpdateFilter::Available, "可更新"),
+                        (UpdateFilter::Installed, "已安装"),
+                        (UpdateFilter::Missing, "未安装"),
+                    ],
+                );
+                short_label(ui, &self.updates.result, TEXT_MUTED);
+            });
+            self.update_progress(ctx, ui);
+            self.update_editor(ctx, ui, editable);
+            for row in &self.updates.rows {
+                if !row.matches(self.updates.filter) {
+                    continue;
+                }
+                let id = row.target.id();
+                let open = self.updates.expanded.as_deref() == Some(id);
+                if let Some(cmd) = ui
+                    .push_id(id, |ui| row.show(ui, open, enabled, editable, deploy))
+                    .inner
+                {
+                    command = Some((id.to_owned(), cmd));
+                }
+            }
+            for (index, error) in &self.updates.disabled {
+                card_frame(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        pill_badge(ui, &format!("已禁用 · 索引 {index}"), ERROR);
+                        if ui_btn_compact(ui, "移除", BtnVariant::DangerSubtle, editable).clicked()
+                        {
+                            remove = Some(*index);
+                        }
+                    });
+                    ui.label(error);
+                });
+            }
+        });
+        if let Some((id, cmd)) = command {
+            self.update_command(ctx, id, cmd);
+        }
+        if let Some(i) = remove {
+            self.save_update_item(ctx, Some(i), None);
+        }
+    }
+
+    fn update_conflicts(&mut self, ctx: &egui::Context, step: Confirmation) {
+        let force = step == Confirmation::ForceAfterTimeout;
+        let mut confirmed = false;
+        let mut cancel = false;
+        let blocker = self.frozen_blocker();
+        if blocker.is_none() {
+            let modal =
+                egui::Modal::new(egui::Id::new(("update-conflicts", force))).show(ctx, |ui| {
+                    ui.set_width(490.0);
+                    section_title(
+                        ui,
+                        if force {
+                            "优雅关闭超时，以下进程仍在运行"
+                        } else {
+                            "确认关闭冲突进程"
+                        },
+                        "请先保存工作，未保存的内容可能丢失。",
+                    );
+                    let mut groups = BTreeMap::new();
+                    for c in &self.updates.conflicts {
+                        let owner = match &c.owner {
+                            sandboxie::ProcessOwner::Host => "宿主机".into(),
+                            sandboxie::ProcessOwner::ManagedBox(name) => format!("沙盒 {name}"),
+                            _ => {
+                                cancel = true;
+                                return;
+                            }
+                        };
+                        groups
+                            .entry(owner)
+                            .or_insert_with(Vec::new)
+                            .push(&c.process);
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            for (owner, processes) in groups {
+                                tray(ui, |ui| {
+                                    ui.strong(owner);
+                                    for p in processes {
+                                        let path = p.image_path.to_string_lossy();
+                                        let name = p
+                                            .image_path
+                                            .file_name()
+                                            .unwrap_or_default()
+                                            .to_string_lossy();
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!("PID {}", p.pid));
+                                            ui.add(egui::Label::new(name).truncate())
+                                                .on_hover_text(path);
+                                        });
+                                    }
+                                });
+                            }
+                        });
+                    warning_banner(ui, WARNING, "将仅关闭上述已确认的程序，不会关闭整个沙盒");
+                    ui.horizontal(|ui| {
+                        cancel = ui_btn(ui, "取消", BtnVariant::Secondary).clicked();
+                        let (label, variant) = if force {
+                            ("强制终止并继续更新", BtnVariant::Danger)
+                        } else {
+                            ("关闭并继续更新", BtnVariant::Warning)
+                        };
+                        confirmed = ui_btn(ui, label, variant).clicked();
+                    });
+                });
+            cancel |= modal.should_close();
+        }
+        if confirmed || cancel || blocker.is_some() {
+            self.modal = ModalState::None;
+            self.updates.conflicts.clear();
+            let batches = std::mem::take(&mut self.updates.pending);
+            if confirmed && !cancel && blocker.is_none() {
+                self.run_update_step(ctx, UpdatePhase::Closing(step), batches);
+            } else {
+                self.finish_update(ctx, batches, Some(blocker.unwrap_or("已取消")));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod ui_tests {
     use super::*;
@@ -5002,8 +6507,11 @@ mod ui_tests {
                 app.render(ctx);
             });
         }
-        ctx.run(input, |ctx| app.render(ctx))
-            .shapes
+        painted(ctx.run(input, |ctx| app.render(ctx)))
+    }
+
+    fn painted(output: egui::FullOutput) -> Vec<Painted> {
+        output.shapes
             .into_iter()
             .filter_map(|s| {
                 if let egui::Shape::Text(t) = s.shape {
@@ -5373,5 +6881,652 @@ mod ui_tests {
             !rows_off.iter().any(|(s, _, _)| s.contains("全盘直通已开启")),
             "indicator must disappear when full_host_access is disabled"
         );
+    }
+
+    const WINDOW_SIZES: [egui::Vec2; 2] = [vec2(960.0, 650.0), vec2(1140.0, 760.0)];
+    type Painted = (String, egui::Rect, egui::Rect);
+
+    fn catalog(cfg: &AppConfig) -> LocalCatalog {
+        UpdateCatalog::new(cfg)
+            .targets
+            .into_iter()
+            .map(|t| (t, Ok(Detection::Missing)))
+            .collect()
+    }
+
+    fn updates_app() -> BoxManagerApp {
+        let mut app = app();
+        app.active_tab = ActiveTab::Updates;
+        app.updates.merge_catalog(catalog(&app.cfg), &app.cfg);
+        app
+    }
+
+    fn installed_local() -> Detection {
+        Detection::Single(updater::LocalInstall {
+            exe_path: r"C:\Apps\Tool.exe".into(),
+            install_dir: r"C:\Apps".into(),
+            version: "2.9.0".into(),
+            kind: updater::InstallKind::Native,
+            scope: updater::InstallScope::User,
+        })
+    }
+
+    fn visible(rows: &[Painted], label: &str, size: egui::Vec2) -> egui::Rect {
+        let (_, rect, clip) = rows.iter().find(|(t, _, _)| t == label).unwrap_or_else(|| {
+            panic!(
+                "missing {label} at {size:?}: {:?}",
+                rows.iter().map(|r| &r.0).collect::<Vec<_>>()
+            )
+        });
+        assert!(
+            clip.expand(1.0).contains_rect(*rect)
+                && egui::Rect::from_min_size(egui::Pos2::ZERO, size)
+                    .expand(1.0)
+                    .contains_rect(*rect),
+            "clipped {label}: {rect:?} {clip:?} {size:?}"
+        );
+        *rect
+    }
+
+    fn separate(rows: &[Painted], labels: &[&str], size: egui::Vec2) {
+        let mut seen = vec![];
+        for label in labels {
+            let rect = visible(rows, label, size);
+            assert!(
+                seen.iter().all(|r: &egui::Rect| !r.intersects(rect)),
+                "overlap {label} {rect:?} {seen:?}"
+            );
+            seen.push(rect);
+        }
+    }
+
+    #[test]
+    fn four_tabs_keep_order_and_header_clear_at_both_sizes() {
+        let mut app = updates_app();
+        for size in WINDOW_SIZES {
+            for tab in [
+                ActiveTab::Launch,
+                ActiveTab::AuthCenter,
+                ActiveTab::Updates,
+                ActiveTab::ManageBoxes,
+            ] {
+                app.active_tab = tab;
+                let rows = labels(&mut app, size);
+                let mut right = 0.0;
+                for text in [
+                    "AgentBox",
+                    "工作台",
+                    "账号",
+                    "更新",
+                    "管理",
+                    "刷新",
+                    "同步配置",
+                ] {
+                    let rect = visible(&rows, text, size);
+                    assert!(
+                        rect.left() > right && rect.bottom() < 62.0,
+                        "{text} {rect:?}"
+                    );
+                    right = rect.right();
+                }
+                if tab == ActiveTab::Updates {
+                    separate(
+                        &rows,
+                        &[
+                            "程序更新",
+                            "检查更新",
+                            "更新全部",
+                            "+ 添加",
+                            "缓存 ▾",
+                            "全部",
+                            "可更新",
+                            "已安装",
+                            "未安装",
+                            "详情 ▾",
+                            "下载",
+                        ],
+                        size,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_nine_builtin_rows_are_reachable_at_both_sizes() {
+        let mut app = updates_app();
+        assert_eq!(app.updates.rows.len(), 9);
+        for size in WINDOW_SIZES {
+            let top = labels(&mut app, size);
+            let bottom = labels_after_scroll(&mut app, size, 10000.0);
+            for row in &app.updates.rows {
+                let name = row.target.display_name();
+                let (_, rect, _) = top
+                    .iter()
+                    .chain(&bottom)
+                    .find(|(t, r, c)| t == &name && c.expand(1.0).contains_rect(*r))
+                    .unwrap_or_else(|| panic!("unreachable {name} {size:?}"));
+                assert!(rect.right() < size.x);
+            }
+        }
+    }
+
+    #[test]
+    fn update_long_values_fit_and_details_keep_full_path() {
+        for size in WINDOW_SIZES {
+            let mut app = updates_app();
+            let name = "long".repeat(12);
+            app.cfg.custom_updater_items.push(
+                serde_json::from_value(serde_json::json!({"id":name,"package":"tool"})).unwrap(),
+            );
+            let mut local = catalog(&app.cfg);
+            let (target, _) = local.pop().unwrap();
+            let Detection::Single(mut install) = installed_local() else {
+                unreachable!()
+            };
+            let path = format!(r"C:\Apps\{}\tool.exe", "long".repeat(55));
+            install.exe_path = path.clone().into();
+            install.version = "123456789.".repeat(9);
+            let version = install.version.clone();
+            app.updates
+                .merge_catalog(vec![(target, Ok(Detection::Single(install)))], &app.cfg);
+            app.updates.expanded = Some(name.clone());
+            let rows = labels(&mut app, size);
+            separate(
+                &rows,
+                &[
+                    &name,
+                    "npm",
+                    &version,
+                    "确认信任",
+                    "收起 ▴",
+                    "待信任",
+                    "编辑",
+                    "删除",
+                    "检查",
+                    &format!("本地路径  {path}"),
+                ],
+                size,
+            );
+        }
+    }
+
+    #[test]
+    fn inline_editor_keeps_invalid_input_and_disabled_rows_render() {
+        let mut app = updates_app();
+        app.cfg.custom_updater_items =
+            serde_json::from_value(serde_json::json!([{"id":"broken"}])).unwrap();
+        app.updates.merge_catalog(catalog(&app.cfg), &app.cfg);
+        let error = app.updates.disabled[0].1.clone();
+        let mut editor = UpdateEditor::new(None);
+        editor.spec.id = "bad/id".into();
+        editor.error = editor.validate(&app.cfg).unwrap_err();
+        let invalid = editor.error.clone();
+        app.updates.editor = Some(editor);
+        for size in WINDOW_SIZES {
+            let rows = labels(&mut app, size);
+            separate(
+                &rows,
+                &[
+                    "添加自定义程序",
+                    "npm",
+                    "WinGet",
+                    "GitHub Release",
+                    "HTTPS 直链",
+                    "ID",
+                    "包名",
+                    "bad/id",
+                    "应用路径",
+                    "浏览…",
+                    &invalid,
+                    "保存",
+                    "取消",
+                ],
+                size,
+            );
+            assert!(matches!(app.modal, ModalState::None));
+            assert_eq!(app.updates.editor.as_ref().unwrap().spec.id, "bad/id");
+            let rows = labels_after_scroll(&mut app, size, 10000.0);
+            separate(&rows, &["已禁用 · 索引 0", &error, "移除"], size);
+        }
+    }
+
+    #[test]
+    fn editor_switching_sources_drops_inactive_fields_and_trust() {
+        let mut editor = UpdateEditor::new(None);
+        editor.spec.id = "good".into();
+        editor.spec.package = Some("tool".into());
+        editor.spec.trusted_fingerprint = Some("ff".repeat(32));
+        editor.spec.url = Some("bad".into());
+        let mut cfg = AppConfig::default();
+        let item = editor.validate(&cfg).unwrap();
+        let spec = item.parsed.as_ref().unwrap();
+        assert!(spec.trusted_fingerprint.is_none() && spec.url.is_none());
+        cfg.custom_updater_items.push(item);
+        assert!(editor.validate(&cfg).is_err());
+        let edit = UpdateEditor::new(Some((0, &cfg.custom_updater_items[0])));
+        assert!(edit.validate(&cfg).is_ok());
+        cfg.custom_updater_items.clear();
+        assert!(edit.validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn update_progress_survives_navigation_and_unknown_requires_verification() {
+        for size in WINDOW_SIZES {
+            let mut app = updates_app();
+            app.updates.current = "cursor".into();
+            app.updates.phase = UpdatePhase::Preparing(Action::Download);
+            app.updates.progress = Some(Progress {
+                downloaded: 1048576,
+                total: Some(2097152),
+                bytes_per_second: 524288,
+            });
+            app.active_tab = ActiveTab::ManageBoxes;
+            let _ = labels(&mut app, size);
+            app.active_tab = ActiveTab::Updates;
+            let rows = labels(&mut app, size);
+            separate(
+                &rows,
+                &["正在下载", "取消", "1.00 MB / 2.00 MB · 0.50 MB/s"],
+                size,
+            );
+            app.updates.progress.as_mut().unwrap().total = None;
+            visible(
+                &labels(&mut app, size),
+                "已下载 1048576 字节 · 0.50 MB/s",
+                size,
+            );
+            app.updates.progress = None;
+            app.updates.phase = UpdatePhase::Deploying;
+            let rows = labels(&mut app, size);
+            visible(&rows, "正在部署", size);
+            assert!(!rows.iter().any(|r| r.0 == "取消"));
+            app.updates.phase = UpdatePhase::DeploymentUnknown;
+            app.updates.sync_required = true;
+            let rows = labels(&mut app, size);
+            separate(
+                &rows,
+                &[
+                    "重新核验本地状态",
+                    "安装路径已更新，请点击右上角「同步配置」以更新沙盒只读保护规则",
+                ],
+                size,
+            );
+            assert!(rows.iter().any(|r| r.0.contains("部署结果未知")));
+            app.updates.merge_catalog(catalog(&app.cfg), &app.cfg);
+            assert!(app.is_config_locked());
+            app.updates.phase = UpdatePhase::Verifying;
+            let mut detected = catalog(&app.cfg);
+            detected
+                .iter_mut()
+                .find(|(t, _)| t.id() == "cursor")
+                .unwrap()
+                .1 = Ok(installed_local());
+            app.update_tx
+                .send((0, UpdateEvent::Verified(detected, HashMap::new())))
+                .unwrap();
+            app.drain_update_events(&egui::Context::default());
+            assert!(!app.is_config_locked());
+        }
+    }
+
+    #[test]
+    fn conflict_modal_groups_processes_and_requires_separate_force_action() {
+        for size in WINDOW_SIZES {
+            let mut app = updates_app();
+            app.updates.phase = UpdatePhase::Confirming;
+            let conflict = |pid, owner| updater::Conflict {
+                process: winapi::ProcessIdentity {
+                    pid,
+                    creation_time: 42,
+                    image_path: format!(r"C:\Apps\tool{pid}.exe").into(),
+                },
+                owner,
+            };
+            app.updates.conflicts = vec![
+                conflict(123, sandboxie::ProcessOwner::Host),
+                conflict(456, sandboxie::ProcessOwner::ManagedBox("Work".into())),
+            ];
+            app.modal = ModalState::ConfirmUpdateConflicts(Confirmation::Graceful);
+            let rows = labels(&mut app, size);
+            separate(
+                &rows,
+                &[
+                    "确认关闭冲突进程",
+                    "宿主机",
+                    "沙盒 Work",
+                    "PID 123",
+                    "tool123.exe",
+                    "PID 456",
+                    "tool456.exe",
+                    "将仅关闭上述已确认的程序，不会关闭整个沙盒",
+                    "取消",
+                    "关闭并继续更新",
+                ],
+                size,
+            );
+            assert!(!rows.iter().any(|r| r.0 == "强制终止并继续更新"));
+            app.updates.conflicts.remove(0);
+            app.modal = ModalState::ConfirmUpdateConflicts(Confirmation::ForceAfterTimeout);
+            let rows = labels(&mut app, size);
+            separate(
+                &rows,
+                &[
+                    "优雅关闭超时，以下进程仍在运行",
+                    "沙盒 Work",
+                    "PID 456",
+                    "取消",
+                    "强制终止并继续更新",
+                ],
+                size,
+            );
+            assert!(!rows.iter().any(|r| r.0 == "PID 123"));
+            app.pending_vault_codex_login = Some(session());
+            let _ = labels(&mut app, size);
+            assert!(matches!(app.modal, ModalState::None));
+            assert!(!app.is_config_locked());
+        }
+    }
+
+    #[test]
+    fn checking_and_downloading_preserve_login_polling_and_recovery_banner() {
+        let mut app = updates_app();
+        app.pending_vault_codex_login = Some(session());
+        for action in [Action::Check, Action::Download] {
+            app.updates.phase = UpdatePhase::Preparing(action);
+            app.last_poll_at = Instant::now() - Duration::from_millis(1501);
+            assert!(app.poll_due() && !app.is_config_locked());
+            assert!(app.update_blocker().is_none() && app.deployment_blocker().is_some());
+            app.last_poll_at = Instant::now();
+            assert!(!app.poll_due());
+        }
+        app.login_state = LoginState::Interrupted;
+        for size in WINDOW_SIZES {
+            let rows = labels(&mut app, size);
+            separate(
+                &rows,
+                &[
+                    "重新接管检测",
+                    "尝试恢复并清理",
+                    "程序更新",
+                    "检查更新",
+                    "请先完成或恢复 Codex 登录，再部署更新。",
+                    "取消",
+                ],
+                size,
+            );
+        }
+    }
+
+    #[test]
+    fn deployment_checks_every_blocker_and_config_epoch() {
+        let mut app = updates_app();
+        assert_eq!(app.frozen_blocker(), None);
+        for state in [
+            LoginState::Invalid("bad".into()),
+            LoginState::RestoreFailed("bad".into()),
+            LoginState::Interrupted,
+        ] {
+            app.login_state = state;
+            assert!(app.deployment_blocker().is_some());
+        }
+        app.login_state = LoginState::Waiting;
+        app.is_busy = true;
+        assert!(app.deployment_blocker().is_some());
+        app.is_busy = false;
+        app.pending_config_reload = true;
+        assert!(app.deployment_blocker().is_some());
+        app.pending_config_reload = false;
+        app.ini_read_error = Some("bad".into());
+        assert!(app.deployment_blocker().is_some());
+        app.ini_read_error = None;
+        app.last_reload_error = Some("bad".into());
+        assert!(app.deployment_blocker().is_some());
+        app.last_reload_error = None;
+        app.bump_config_epoch();
+        assert!(app.frozen_blocker().is_some());
+        for i in 0..3 {
+            app.in_sandbox = i == 0;
+            app.is_admin = i == 1;
+            app.cfg.load_error = (i == 2).then(|| "bad".into());
+            let reason = app.update_blocker().unwrap();
+            assert_eq!(app.deployment_blocker(), Some(reason));
+            let rows = labels(&mut app, WINDOW_SIZES[0]);
+            visible(&rows, reason, WINDOW_SIZES[0]);
+            visible(
+                &rows,
+                &app.updates.rows[0].target.display_name(),
+                WINDOW_SIZES[0],
+            );
+        }
+    }
+
+    #[test]
+    fn close_deploy_and_unknown_lock_writes_and_launch() {
+        let mut app = updates_app();
+        for phase in [
+            UpdatePhase::Closing(Confirmation::Graceful),
+            UpdatePhase::Closing(Confirmation::ForceAfterTimeout),
+            UpdatePhase::Deploying,
+            UpdatePhase::DeploymentUnknown,
+            UpdatePhase::Verifying,
+        ] {
+            app.updates.phase = phase;
+            assert!(app.is_config_locked() && !app.can_manage_boxes());
+            assert!(app.add_account_blocker(AddAccountMode::Login).is_some());
+            assert!(!app.can_apply_binding("Work", None, "@host"));
+            let ctx = egui::Context::default();
+            app.trigger_launch_target(&ctx, "codex_cli".into());
+            app.trigger_sync_all(&ctx);
+            app.trigger_start_vault_codex_login(&ctx);
+            app.set_tool_path(&ctx, "codex_cli", Some("none".into()));
+            assert!(
+                !app.is_busy
+                    && matches!(app.modal, ModalState::None)
+                    && app.cfg.custom_tool_paths.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn stale_events_are_ignored_and_worker_panic_unlocks() {
+        let mut app = updates_app();
+        app.update_job_id = 8;
+        app.updates.phase = UpdatePhase::Closing(Confirmation::Graceful);
+        let ctx = egui::Context::default();
+        app.update_tx
+            .send((7, UpdateEvent::Failed("stale".into())))
+            .unwrap();
+        app.update_tx
+            .send((7, UpdateEvent::Progress("stale".into(), None)))
+            .unwrap();
+        app.drain_update_events(&ctx);
+        assert!(app.is_config_locked() && app.updates.current.is_empty());
+        let guard = UpdateWorkerPanicGuard {
+            tx: app.update_tx.clone(),
+            ctx: ctx.clone(),
+            id: 8,
+        };
+        assert!(
+            thread::spawn(move || {
+                let _guard = guard;
+                panic!("simulated update failure")
+            })
+            .join()
+            .is_err()
+        );
+        app.drain_update_events(&ctx);
+        assert!(!app.is_config_locked() && app.status_text.contains("异常退出"));
+    }
+
+    #[test]
+    fn only_trusted_installed_available_targets_are_frozen() {
+        let mut app = updates_app();
+        app.cfg.custom_updater_items =
+            serde_json::from_value(serde_json::json!([{"id":"untrusted","package":"tool"}]))
+                .unwrap();
+        app.updates.merge_catalog(catalog(&app.cfg), &app.cfg);
+        for (i, row) in app.updates.rows.iter_mut().enumerate() {
+            if i != 1 {
+                row.local = Ok(installed_local());
+            }
+            row.status = match i {
+                0 | 1 | 9 => Status::Available,
+                2 => Status::InstallConflict,
+                3 => Status::Missing,
+                4 => Status::NeedsTrust,
+                5 => Status::ChannelManaged,
+                _ => Status::Current,
+            };
+        }
+        assert_eq!(app.updates.selection(Action::Deploy), ["ag_agent"]);
+        assert_eq!(app.updates.selection(Action::Check).len(), 9);
+    }
+
+    #[test]
+    fn snapshot_merges_by_id_and_invalidates_changed_custom_source() {
+        let mut app = updates_app();
+        app.cfg.custom_updater_items =
+            serde_json::from_value(serde_json::json!([{"id":"extra","package":"tool"}])).unwrap();
+        app.updates.merge_catalog(catalog(&app.cfg), &app.cfg);
+        for row in &mut app.updates.rows {
+            row.status = Status::Downloaded;
+            row.release = Some(Release {
+                version: Some("3.0".into()),
+                url: String::new(),
+                digest: None,
+                publisher: None,
+                method: updater::Method::Npm,
+                notes: row.target.id().into(),
+            });
+            row.artifact = Some(updater::Artifact {
+                path: "cache".into(),
+                verification: Verification::Verified,
+                subject: Some("Signer".into()),
+                final_url: "https://example.org/tool".into(),
+                digest: vec![0; 32],
+                identity: (1, 2, 3),
+            });
+        }
+        app.cfg.custom_updater_items =
+            serde_json::from_value(serde_json::json!([{"id":"extra","package":"changed"}]))
+                .unwrap();
+        let mut local = catalog(&app.cfg);
+        local.reverse();
+        app.updates.merge_catalog(local, &app.cfg);
+        let custom = &app.updates.rows[0];
+        assert_eq!(custom.status, Status::NeedsTrust);
+        assert!(custom.artifact.is_none() && custom.release.is_none());
+        for row in &app.updates.rows[1..] {
+            assert_eq!(row.release.as_ref().unwrap().notes, row.target.id());
+            assert_eq!(row.status, Status::Downloaded);
+            assert!(row.has_cache());
+        }
+    }
+
+    #[test]
+    fn saved_trust_survives_reload_and_edit_invalidates_it_without_losing_disabled_rows() {
+        let mut app = updates_app();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("agentbox_update_ui_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        app.cfg_path = dir.join("config.json");
+        // Queue refresh without probing the host in this offline test.
+        app.refresh_in_flight = true;
+        let broken = serde_json::json!({"id":"broken","unsupported":true});
+        app.cfg.custom_updater_items.push(serde_json::from_value(broken.clone()).unwrap());
+        let mut draft = UpdateEditor::new(None);
+        draft.spec.id = "tool".into();
+        draft.spec.package = Some("tool".into());
+        let item = draft.validate(&app.cfg).unwrap();
+        assert!(app.save_update_item(&ctx, None, Some(item)));
+        app.update_command(&ctx, "tool".into(), RowCommand::Trust);
+        let saved = AppConfig::load(&app.cfg_path, None);
+        assert!(!UpdateCatalog::new(&saved).targets.last().unwrap().needs_trust());
+        let mut edit = UpdateEditor::new(Some((1, &saved.custom_updater_items[1])));
+        edit.spec.package = Some("changed".into());
+        let changed = edit.validate(&saved).unwrap();
+        assert!(app.save_update_item(&ctx, Some(1), Some(changed)));
+        let saved = AppConfig::load(&app.cfg_path, None);
+        assert_eq!(saved.custom_updater_items[0].raw(), &broken);
+        assert!(UpdateCatalog::new(&saved).targets.last().unwrap().needs_trust());
+        assert_eq!(app.config_epoch, 3);
+        assert!(app.save_update_item(&ctx, Some(0), None));
+        assert!(app.updates.disabled.is_empty());
+        app.update_command(&ctx, "tool".into(), RowCommand::Delete);
+        assert!(AppConfig::load(&app.cfg_path, None).custom_updater_items.is_empty());
+        std::fs::remove_file(&app.cfg_path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    fn click(app: &mut BoxManagerApp, size: egui::Vec2, label: &str) -> Vec<Painted> {
+        let pos = visible(&labels(app, size), label, size).center();
+        let ctx = egui::Context::default();
+        setup_chinese_fonts(&ctx);
+        setup_dark_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let _ = ctx.run(input.clone(), |ctx| app.render(ctx));
+        for pressed in [true, false] {
+            let mut frame = input.clone();
+            frame.events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ];
+            let _ = ctx.run(frame, |ctx| app.render(ctx));
+        }
+        let _ = ctx.run(input.clone(), |ctx| app.render(ctx));
+        painted(ctx.run(input, |ctx| app.render(ctx)))
+    }
+
+    #[test]
+    fn inline_actions_and_menus_respond_to_pointer_at_both_sizes() {
+        for size in WINDOW_SIZES {
+            let mut app = updates_app();
+            app.active_tab = ActiveTab::Launch;
+            let rows = click(&mut app, size, "更多 ▾");
+            separate(&rows, &["测试打开链接", "编辑沙盒", "打开沙盒目录"], size);
+            click(&mut app, size, "更新");
+            assert_eq!(app.active_tab, ActiveTab::Updates);
+            let rows = click(&mut app, size, "缓存 ▾");
+            separate(&rows, &["打开缓存目录", "清理已下载缓存"], size);
+            click(&mut app, size, "+ 添加");
+            let rows = click(&mut app, size, "GitHub Release");
+            separate(
+                &rows,
+                &[
+                    "仓库",
+                    "资产通配符",
+                    "安装方式",
+                    "Inno",
+                    "NSIS",
+                    "Portable",
+                    "发布者",
+                    "SHA-256",
+                    "保存",
+                ],
+                size,
+            );
+            let rows = click(&mut app, size, "HTTPS 直链");
+            separate(&rows, &["URL", "版本（可选）", "浏览…", "保存"], size);
+            app.updates.editor.as_mut().unwrap().spec.id = "invalid/id".into();
+            click(&mut app, size, "保存");
+            let editor = app.updates.editor.as_ref().unwrap();
+            assert!(!editor.error.is_empty());
+            assert_eq!(editor.spec.id, "invalid/id");
+            click(&mut app, size, "取消");
+            assert!(app.updates.editor.is_none());
+            app.updates.phase = UpdatePhase::Preparing(Action::Download);
+            click(&mut app, size, "取消");
+            assert!(app.updates.cancel.load(Ordering::Relaxed));
+            assert!(app.poll_due());
+        }
     }
 }
