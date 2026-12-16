@@ -11,3 +11,5 @@
 - [2026-12-06 - 架构审计与安全加固 (v1.1.0)](./notes/2026-12-06-audit-hardening.md)：托管白名单、daemon/presence 防串号隔离、无损隔离区迁移、无副作用同步与沙盒开发约束。
 - [2026-12-07 - 修正多开对话串跑：摘要运行态隔离与 presence 跨窗锁共享](./notes/2026-12-07-summary-isolation-presence-lock.md)：更正 `presence` 与 `conversation_summaries.db*`/`*_summaries_proto.pb` 的共享/隔离边界，阻止多开启动时跨账号自动续跑同一对话，并支持冲突旧规则自动清理。
 - [2026-12-07 - AgentBox v2.0.0 重命名与多 Agent 泛化架构](./notes/2026-12-07-agentbox-v2.md)：更名为 AgentBox，专注 Sandboxie-Plus，采用声明式 `AgentPreset` 适配 6 款主流 AI Agent 并保持 v1 无损兼容。
+- [2026-12-14 - OpenAI GPT / Codex 桌面端与 CLI 多账号沙箱隔离原则](./notes/2026-12-14-gpt-desktop-cli-isolation.md)：桌面端与 CLI 同沙盒共用独立账号、跨沙盒严格隔离；采用沙盒内原生删除墓碑阻断宿主机 `auth.json` Copy-on-Write 串号与 Fail-Closed INI 预检。
+- [2026-12-15 - Google × Codex 独立账号集合自由组合与可切换 Codex 认证档案库](./notes/2026-12-15-codex-auth-vault-composition.md)：建立受 `ClosedFilePath` 保护的 Codex 认证档案库，支持沙盒热切换/启动自愈、宿主机一键切换（含首次自动备份与 Token 回写）以及 Google × Codex 正交组合。
