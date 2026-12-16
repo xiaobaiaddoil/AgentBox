@@ -11,9 +11,12 @@ use std::{
     process::Command,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_CANCELLED, GetLastError},
+    Foundation::{
+        ERROR_CANCELLED, ERROR_HANDLE_EOF, ERROR_MORE_DATA, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE,
+    },
     Storage::FileSystem::*,
-    System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+    System::Threading::{CREATE_NO_WINDOW, GetExitCodeProcess, WaitForSingleObject},
     UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
 };
 
@@ -117,21 +120,137 @@ pub(super) fn lock_file(path: &Path) -> Result<File> {
     }
     Ok(file)
 }
-fn identity(f: &File) -> Result<(u32, u32, u32)> {
+fn file_info(f: &File) -> Result<((u32, u32, u32), u32)> {
     unsafe {
         let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
         if GetFileInformationByHandle(f.as_raw_handle(), &mut info) == 0 {
             return Err(io(std::io::Error::last_os_error()));
         }
-        if info.nNumberOfLinks != 1 {
-            return Err("拒绝硬链接".into());
-        }
         Ok((
-            info.dwVolumeSerialNumber,
-            info.nFileIndexHigh,
-            info.nFileIndexLow,
+            (
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            ),
+            info.nNumberOfLinks,
         ))
     }
+}
+fn identity(f: &File) -> Result<(u32, u32, u32)> {
+    let (id, links) = file_info(f)?;
+    if links != 1 {
+        return Err("拒绝硬链接".into());
+    }
+    Ok(id)
+}
+fn hardlink_paths(path: &Path) -> Result<Vec<PathBuf>> {
+    use std::os::windows::ffi::OsStrExt;
+    struct FindGuard(HANDLE);
+    impl Drop for FindGuard {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    FindClose(self.0);
+                }
+            }
+        }
+    }
+
+    safe_path(path)?;
+    let raw = path.to_str().ok_or("非法路径编码")?;
+    let drive = &raw[..2];
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+
+    let decode = |buf: &[u16], len: u32| -> Result<PathBuf> {
+        let limit = (len as usize).min(buf.len());
+        let end = buf[..limit].iter().position(|&c| c == 0).unwrap_or(limit);
+        let rel = String::from_utf16(&buf[..end]).map_err(|e| e.to_string())?;
+        if !rel.starts_with('\\') {
+            return Err("无法解析硬链接路径".into());
+        }
+        let full = PathBuf::from(format!("{drive}{rel}"));
+        safe_path(&full)?;
+        Ok(full)
+    };
+
+    let mut buf = vec![0u16; 512];
+    let (guard, first_len) = loop {
+        let mut len = buf.len() as u32;
+        let h = unsafe { FindFirstFileNameW(wide.as_ptr(), 0, &mut len, buf.as_mut_ptr()) };
+        if h != INVALID_HANDLE_VALUE {
+            break (FindGuard(h), len);
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_MORE_DATA && (len as usize) > buf.len() && (len as usize) <= 32768 {
+            buf.resize(len as usize, 0);
+            continue;
+        }
+        return Err(io(std::io::Error::from_raw_os_error(err as i32)));
+    };
+    let mut out = vec![decode(&buf, first_len)?];
+    loop {
+        if out.len() > 64 {
+            return Err("硬链接数量过多".into());
+        }
+        let mut len = buf.len() as u32;
+        let ok = unsafe { FindNextFileNameW(guard.0, &mut len, buf.as_mut_ptr()) };
+        if ok != 0 {
+            out.push(decode(&buf, len)?);
+            continue;
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_HANDLE_EOF {
+            break;
+        }
+        if err == ERROR_MORE_DATA && (len as usize) > buf.len() && (len as usize) <= 32768 {
+            buf.resize(len as usize, 0);
+            continue;
+        }
+        return Err(io(std::io::Error::from_raw_os_error(err as i32)));
+    }
+    Ok(out)
+}
+fn path_under_dir(path: &Path, dir: &Path) -> bool {
+    let p = path.to_string_lossy().replace('/', r"\");
+    let d = dir
+        .to_string_lossy()
+        .replace('/', r"\")
+        .trim_end_matches('\\')
+        .to_owned();
+    p.len() > d.len()
+        && p.get(..d.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&d))
+        && p.as_bytes().get(d.len()) == Some(&b'\\')
+}
+// Native-binary npm wrapper packages (e.g. `@anthropic-ai/claude-code`) hardlink
+// `bin/<name>.exe` to their platform `optionalDependencies` binary inside `node_modules`.
+// Allow such hardlinks strictly for npm global packages when every link stays inside `<prefix>\node_modules\`.
+fn verify_local_install_file(l: &LocalInstall, local: &File) -> Result<()> {
+    let (id_before, links_before) = file_info(local)?;
+    if links_before == 1 {
+        return Ok(());
+    }
+    let InstallKind::NpmGlobal { prefix, .. } = &l.kind else {
+        return Err("拒绝硬链接".into());
+    };
+    let allowed_root = prefix.join("node_modules");
+    safe_path(&allowed_root)?;
+    let links = hardlink_paths(&l.exe_path)?;
+    let (id_after, links_after) = file_info(local)?;
+    if id_after != id_before
+        || links_after != links_before
+        || links.len() != links_before as usize
+        || !links.iter().any(|p| {
+            p.to_string_lossy()
+                .eq_ignore_ascii_case(&l.exe_path.to_string_lossy())
+        })
+    {
+        return Err("本地文件硬链接状态已变化".into());
+    }
+    if !links.iter().all(|p| path_under_dir(p, &allowed_root)) {
+        return Err("拒绝指向包目录之外的硬链接".into());
+    }
+    Ok(())
 }
 fn hash_file(f: &mut File, large: bool, cancel: &AtomicBool) -> Result<Vec<u8>> {
     f.rewind().map_err(io)?;
@@ -711,14 +830,24 @@ pub fn deploy(
     }
     let mut install = directories(&l.install_dir, false)?;
     safe_path(&l.exe_path)?;
+    let exe_dirs = if let Some(parent) = l.exe_path.parent()
+        && !parent
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&l.install_dir.to_string_lossy())
+    {
+        directories(parent, false)?
+    } else {
+        vec![]
+    };
     let local = lock_file(&l.exe_path)?;
-    identity(&local)?;
+    verify_local_install_file(l, &local)?;
     if l.scope == InstallScope::Machine
         && publisher_mismatch(trust::publisher(&l.exe_path, &local), subject.as_deref())
     {
         return Ok(Status::Blocked(Verification::PublisherMismatch));
     }
     drop(local);
+    drop(exe_dirs);
     transport::check(cancel)?;
     match r.method {
         Method::Npm => {
@@ -742,7 +871,8 @@ pub fn deploy(
                 .args(["install", "--global", "--prefix"])
                 .arg(prefix)
                 .args(["--no-audit", "--no-fund"])
-                .arg(&a.path))
+                .arg(&a.path)
+                .creation_flags(CREATE_NO_WINDOW))
         }
         Method::Setup(Installer::Portable) => portable(&mut file, &l.exe_path, &digest, cancel),
         Method::Setup(k) => {
@@ -1145,5 +1275,67 @@ mod tests {
         fs::remove_dir(&bin).unwrap();
         fs::remove_dir(bin.parent().unwrap()).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn npm_intra_node_modules_hardlink_is_allowed_while_external_and_portable_hardlinks_are_blocked()
+    {
+        let root = winapi::unique_temp_path(&env::temp_dir().join("agentbox-npm-hardlink"));
+        let prefix = root.join("nodejs");
+        let pkg_dir = prefix.join(r"node_modules\@anthropic-ai\claude-code");
+        let bin_dir = pkg_dir.join("bin");
+        let opt_nested = pkg_dir.join(r"node_modules\@anthropic-ai\claude-code-win32-x64");
+        let opt_hoisted = prefix.join(r"node_modules\@anthropic-ai\claude-code-win32-x64");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&opt_nested).unwrap();
+        fs::create_dir_all(&opt_hoisted).unwrap();
+
+        let nested_src = opt_nested.join("claude.exe");
+        let bin_exe = bin_dir.join("claude.exe");
+        fs::write(&nested_src, b"native-claude-binary").unwrap();
+        fs::hard_link(&nested_src, &bin_exe).unwrap();
+
+        let npm_local = LocalInstall {
+            exe_path: bin_exe.clone(),
+            install_dir: pkg_dir.clone(),
+            version: "2.1.302".into(),
+            kind: InstallKind::NpmGlobal {
+                prefix: prefix.clone(),
+                package: "@anthropic-ai/claude-code".into(),
+            },
+            scope: InstallScope::User,
+        };
+
+        // 1. Nested optionalDependency hardlink inside `<prefix>\node_modules\` passes.
+        let file = lock_file(&bin_exe).unwrap();
+        verify_local_install_file(&npm_local, &file).unwrap();
+
+        // 2. Non-npm (Portable) install with the exact same hardlink is still rejected.
+        let portable_local = LocalInstall {
+            kind: InstallKind::Portable,
+            ..npm_local.clone()
+        };
+        assert_eq!(
+            verify_local_install_file(&portable_local, &file).unwrap_err(),
+            "拒绝硬链接"
+        );
+        drop(file);
+
+        // 3. Hoisted optionalDependency hardlink inside `<prefix>\node_modules\` also passes.
+        let hoisted_link = opt_hoisted.join("claude.exe");
+        fs::hard_link(&nested_src, &hoisted_link).unwrap();
+        let file = lock_file(&bin_exe).unwrap();
+        verify_local_install_file(&npm_local, &file).unwrap();
+        drop(file);
+
+        // 4. Any hardlink escaping `<prefix>\node_modules\` is rejected.
+        let external = root.join("outside_victim.exe");
+        fs::hard_link(&nested_src, &external).unwrap();
+        let file = lock_file(&bin_exe).unwrap();
+        let err = verify_local_install_file(&npm_local, &file).unwrap_err();
+        assert!(err.contains("包目录之外"), "{err}");
+        drop(file);
+
+        fs::remove_dir_all(root).unwrap();
     }
 }
