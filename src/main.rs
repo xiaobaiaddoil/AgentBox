@@ -62,12 +62,6 @@ struct CliArgs {
     profile_b64: Option<String>,
     clear_profile: bool,
     progids: Option<String>,
-    relay_port: Option<u16>,
-    configured_relay_port: Option<u16>,
-    fallback_enable: u32,
-    fallback_server: String,
-    fallback_override: String,
-    apply_relay: bool,
     apply_chrome: bool,
     clear_wincred: bool,
     clear_openai_wincred: bool,
@@ -94,12 +88,6 @@ fn parse_cli_args_from<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
         profile_b64: None,
         clear_profile: false,
         progids: None,
-        relay_port: None,
-        configured_relay_port: None,
-        fallback_enable: 0,
-        fallback_server: String::new(),
-        fallback_override: String::new(),
-        apply_relay: false,
         apply_chrome: false,
         clear_wincred: false,
         clear_openai_wincred: false,
@@ -145,26 +133,6 @@ fn parse_cli_args_from<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
             "--profile-b64" => out.profile_b64 = iter.next(),
             "--clear-profile" => out.clear_profile = true,
             "--progids" => out.progids = iter.next(),
-            "--relay-port" => out.relay_port = iter.next().and_then(|s| s.parse::<u16>().ok()),
-            "--configured-relay-port" => {
-                out.configured_relay_port = iter.next().and_then(|s| s.parse::<u16>().ok());
-            }
-            "--fallback-enable" => {
-                if let Some(v) = iter.next().and_then(|s| s.parse::<u32>().ok()) {
-                    out.fallback_enable = v;
-                }
-            }
-            "--fallback-server" => {
-                if let Some(v) = iter.next() {
-                    out.fallback_server = v;
-                }
-            }
-            "--fallback-override" => {
-                if let Some(v) = iter.next() {
-                    out.fallback_override = v;
-                }
-            }
-            "--apply-relay" => out.apply_relay = true,
             "--apply-chrome" => out.apply_chrome = true,
             "--clear-wincred" => out.clear_wincred = true,
             "--clear-openai-wincred" => out.clear_openai_wincred = true,
@@ -225,7 +193,7 @@ fn notify_sync_side_notes(res: &sandboxie::SyncResult) -> ExitCode {
         winapi::show_message_box(
             "AgentBox - 部分影子目录被占用或状态未知",
             &format!(
-                "Sandboxie.ini 已更新，但以下沙盒仍在运行或状态未知，旧影子目录未移入隔离区：\n{}\n\n请先关闭这些沙盒窗口，再点一次「一键同步托管配置」。",
+                "Sandboxie.ini 已更新，但以下沙盒仍在运行或状态未知，旧影子目录未移入隔离区：\n{}\n\n请先关闭这些沙盒窗口，再点一次右上角「同步配置」。",
                 res.locked_boxes.join(", ")
             ),
             "warning",
@@ -348,12 +316,6 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
         let req = sandboxie::PrepareBoxRequest {
-            apply_relay: cli.apply_relay,
-            relay_port: cli.relay_port.filter(|&p| p > 0),
-            configured_relay_port: cli.configured_relay_port.unwrap_or(17890),
-            fallback_enable: cli.fallback_enable,
-            fallback_server: cli.fallback_server,
-            fallback_override: cli.fallback_override,
             apply_chrome: cli.apply_chrome,
             chrome_exe: decoded_chrome,
             chrome_profile: decoded_profile,
@@ -422,20 +384,6 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
             None => cfg.get_box_chrome_profile(box_name),
         };
         return match sandboxie::apply_chrome_profile_in_current_process(chrome, profile, &progids) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::from(1),
-        };
-    }
-
-    // In-sandbox native Win32 unified relay proxy writer (isolated to sandbox RegHive, never touches host)
-    if action == "apply-relay-proxy-in-box" {
-        return match sandboxie::apply_relay_proxy_in_current_process(
-            cli.relay_port.filter(|&p| p > 0),
-            cli.configured_relay_port.unwrap_or(17890),
-            cli.fallback_enable,
-            &cli.fallback_server,
-            &cli.fallback_override,
-        ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::from(1),
         };
@@ -535,11 +483,11 @@ fn load_app_icon() -> egui::IconData {
     }
 }
 
-/// Detects direct URL relay invocations inside a sandbox, e.g.:
+/// Detects direct browser URL invocations inside a sandbox, e.g.:
 /// `AgentBox.exe "https://auth.openai.com/oauth/authorize?a=1&b=http%3A%2F%2F..."`
 /// or `AgentBox.exe -- "https://..."` or `AgentBox.exe --single-argument "https://..."`
 /// produced by Rust `webbrowser-rs` (`codex login`, `ASSOCSTR_EXECUTABLE`) or `ShellExecuteW`.
-fn extract_sandbox_relay_url_from<I, S>(args: I) -> Option<String>
+fn extract_sandbox_browser_url_from<I, S>(args: I) -> Option<String>
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
@@ -577,7 +525,7 @@ fn main() -> ExitCode {
             .map(|a| a.to_str().map(|s| s.to_string()))
             .collect();
         if let Some(args) = utf8_args {
-            if let Some(url) = extract_sandbox_relay_url_from(args) {
+            if let Some(url) = extract_sandbox_browser_url_from(args) {
                 return match sandboxie::open_url_in_bound_chrome_from_sandbox(&url) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(_) => ExitCode::from(1),
@@ -698,7 +646,6 @@ mod tests {
             "prepare-box-in-box".to_string(),
             "--box".to_string(),
             "box1".to_string(),
-            "--apply-relay".to_string(),
             "--apply-chrome".to_string(),
             "--clear-wincred".to_string(),
             "--clear-openai-wincred".to_string(),
@@ -709,10 +656,9 @@ mod tests {
             "--no-sandbox".to_string(),
             "--action".to_string(),
             "delete-box".to_string(),
-            "--proxy-server=http://127.0.0.1:17890".to_string(),
+            "--delete-files".to_string(),
         ]);
         assert_eq!(parsed.action.as_deref(), Some("prepare-box-in-box"));
-        assert!(parsed.apply_relay);
         assert!(parsed.apply_chrome);
         assert!(parsed.clear_wincred);
         assert!(parsed.clear_openai_wincred);
@@ -728,30 +674,30 @@ mod tests {
                 "--no-sandbox",
                 "--action",
                 "delete-box",
-                "--proxy-server=http://127.0.0.1:17890"
+                "--delete-files"
             ]
         );
     }
 
     #[test]
-    fn extract_sandbox_relay_url_accepts_http_urls_and_rejects_actions_or_unsafe_schemes() {
+    fn extract_sandbox_browser_url_accepts_http_urls_and_rejects_actions_or_unsafe_schemes() {
         let oauth_url = "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_123&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid%20profile";
         assert_eq!(
-            extract_sandbox_relay_url_from([oauth_url]),
+            extract_sandbox_browser_url_from([oauth_url]),
             Some(oauth_url.to_string())
         );
         assert_eq!(
-            extract_sandbox_relay_url_from(["--", oauth_url]),
+            extract_sandbox_browser_url_from(["--", oauth_url]),
             Some(oauth_url.to_string())
         );
         assert_eq!(
-            extract_sandbox_relay_url_from(["--single-argument", oauth_url]),
+            extract_sandbox_browser_url_from(["--single-argument", oauth_url]),
             Some(oauth_url.to_string())
         );
-        assert!(extract_sandbox_relay_url_from(["--action", "sync-all"]).is_none());
-        assert!(extract_sandbox_relay_url_from(["file:///C:/Windows/win.ini"]).is_none());
-        assert!(extract_sandbox_relay_url_from(["javascript:alert(1)"]).is_none());
-        assert!(extract_sandbox_relay_url_from(["https://a.com/a\"b"]).is_none());
-        assert!(extract_sandbox_relay_url_from(["https://a.com", "https://b.com"]).is_none());
+        assert!(extract_sandbox_browser_url_from(["--action", "sync-all"]).is_none());
+        assert!(extract_sandbox_browser_url_from(["file:///C:/Windows/win.ini"]).is_none());
+        assert!(extract_sandbox_browser_url_from(["javascript:alert(1)"]).is_none());
+        assert!(extract_sandbox_browser_url_from(["https://a.com/a\"b"]).is_none());
+        assert!(extract_sandbox_browser_url_from(["https://a.com", "https://b.com"]).is_none());
     }
 }

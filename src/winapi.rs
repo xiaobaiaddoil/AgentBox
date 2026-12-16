@@ -1149,18 +1149,6 @@ pub fn delete_hkcu_value(subkey: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn read_host_inet_proxy() -> (u32, String) {
-    let subkey = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    let enable = read_hkcu_named_dword(subkey, "ProxyEnable").unwrap_or(0);
-    let server = read_hkcu_named_str(subkey, "ProxyServer").unwrap_or_default();
-    (enable, server)
-}
-
-pub fn read_host_inet_proxy_override() -> String {
-    let subkey = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    read_reg_named_str_raw(HKEY_CURRENT_USER, subkey, Some("ProxyOverride")).unwrap_or_default()
-}
-
 const ANTIGRAVITY_PROTOCOL_ROOT_SUBKEY: &str = r"Software\Classes\antigravity";
 const ANTIGRAVITY_PROTOCOL_SHELL_SUBKEY: &str = r"Software\Classes\antigravity\shell";
 const ANTIGRAVITY_PROTOCOL_OPEN_SUBKEY: &str = r"Software\Classes\antigravity\shell\open";

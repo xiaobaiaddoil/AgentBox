@@ -1,9 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -112,14 +110,6 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub protect_install_dirs: bool,
 
-    /// Auto-route sandboxed AI tools through local unified proxy relay (e.g. AIProxyLauncher :17890)
-    #[serde(default = "default_true")]
-    pub enable_local_relay: bool,
-
-    /// Local unified proxy relay TCP port on 127.0.0.1 (defaults to 17890)
-    #[serde(default = "default_relay_port")]
-    pub local_relay_port: u16,
-
     /// Per-box Chrome profile directory name (e.g., "Default", "Profile 14")
     #[serde(default)]
     pub box_chrome_profiles: HashMap<String, String>,
@@ -164,10 +154,6 @@ fn default_true() -> bool {
 
 fn default_false() -> bool {
     false
-}
-
-fn default_relay_port() -> u16 {
-    17890
 }
 
 fn default_chrome_ext_source_profile() -> String {
@@ -277,8 +263,6 @@ impl Default for AppConfig {
             chrome_exe: default_chrome_exe(),
             enable_cdp_theme_daemon: false,
             protect_install_dirs: true,
-            enable_local_relay: true,
-            local_relay_port: default_relay_port(),
             box_chrome_profiles: HashMap::new(),
             chrome_ext_source_profile: default_chrome_ext_source_profile(),
             chrome_shared_extension_ids: Vec::new(),
@@ -664,25 +648,6 @@ impl AppConfig {
             return PathBuf::from(&self.user_home);
         }
         PathBuf::from(".")
-    }
-
-    pub fn probe_local_relay_port(port: u16) -> bool {
-        if port == 0 {
-            return false;
-        }
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
-    }
-
-    pub fn active_relay_port(&self) -> Option<u16> {
-        if self.enable_local_relay
-            && self.local_relay_port > 0
-            && Self::probe_local_relay_port(self.local_relay_port)
-        {
-            Some(self.local_relay_port)
-        } else {
-            None
-        }
     }
 }
 

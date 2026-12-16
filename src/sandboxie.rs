@@ -1461,14 +1461,14 @@ pub fn check_open_credentials_error(cfg: &AppConfig, box_name: &str) -> Option<S
     }
     match (in_global, in_box) {
         (true, true) => Some(format!(
-            "安全保护：[GlobalSettings] 与沙盒 [{box_name}] 均配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请手动从 Sandboxie.ini 的 [GlobalSettings] 移除该规则，并点击「一键同步托管配置」清理 [{box_name}] 后重试。"
+            "安全保护：[GlobalSettings] 与沙盒 [{box_name}] 均配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请手动从 Sandboxie.ini 的 [GlobalSettings] 移除该规则，并点击右上角「同步配置」清理 [{box_name}] 后重试。"
         )),
         (true, false) => Some(
             "安全保护：[GlobalSettings] 配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请手动从 Sandboxie.ini 的 [GlobalSettings] 移除该规则并重载后重试。"
                 .to_string(),
         ),
         (false, true) => Some(format!(
-            "安全保护：沙盒 [{box_name}] 配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请先点击「一键同步托管配置」清理该规则后重试。"
+            "安全保护：沙盒 [{box_name}] 配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请先点击右上角「同步配置」清理该规则后重试。"
         )),
         (false, false) => None,
     }
@@ -1665,7 +1665,7 @@ pub fn check_gpt_auth_isolation_error(cfg: &AppConfig, box_name: &str) -> Option
         .collect();
     if !missing.is_empty() {
         return Some(format!(
-            "安全保护：沙盒 [{box_name}] 尚未同步完整的 GPT/Codex 桌面端+CLI 隔离规则（缺少 {} 项，例如 {}）。为防止读写宿主机账号造成串号，请先在「适配 Agent 预设」勾选 OpenAI GPT / Codex 并点击右上角「一键同步托管配置」。",
+            "安全保护：沙盒 [{box_name}] 尚未同步完整的 GPT/Codex 桌面端+CLI 隔离规则（缺少 {} 项，例如 {}）。为防止读写宿主机账号造成串号，请先在「管理」页启用 OpenAI GPT / Codex 并点击右上角「同步配置」。",
             missing.len(),
             missing[0]
         ));
@@ -3178,6 +3178,7 @@ pub fn chrome_profile_target_progids(extra_progids: &[String]) -> Vec<String> {
     progids
 }
 
+const AGENTBOX_REG_KEY: &str = r"Software\AgentBox";
 const SANDBOX_BOUND_CHROME_EXE_VAL: &str = "BoundChromeExe";
 const SANDBOX_BOUND_CHROME_PROFILE_VAL: &str = "BoundChromeProfile";
 
@@ -3188,7 +3189,7 @@ pub fn chrome_profile_command_value(chrome_exe: &str, profile_dir: Option<&str>)
     }
 }
 
-/// Command template using AgentBox.exe itself as an in-sandbox URL relay.
+/// Command template using AgentBox.exe itself as an in-sandbox URL handler.
 /// Critical for Rust `webbrowser-rs` (`codex login`), which calls
 /// `AssocQueryStringW(ASSOCSTR_EXECUTABLE)` — stripping `--profile-directory=...`
 /// if `chrome.exe` is registered directly. Registering `AgentBox.exe` as `arg0`
@@ -3196,8 +3197,8 @@ pub fn chrome_profile_command_value(chrome_exe: &str, profile_dir: Option<&str>)
 /// (`ASSOCSTR_EXECUTABLE`) invoke `AgentBox.exe "<url>"` inside the sandbox,
 /// which then reads that sandbox's own `HKCU\Software\AgentBox\BoundChromeProfile`
 /// and spawns `chrome.exe --profile-directory="<profile>" -- "<url>"`.
-pub fn sandbox_url_relay_command_value(relay_exe: &str) -> String {
-    format!("\"{relay_exe}\" \"%1\"")
+pub fn sandbox_url_handler_command_value(handler_exe: &str) -> String {
+    format!("\"{handler_exe}\" \"%1\"")
 }
 
 /// Validates an `http://` or `https://` URL for direct `CreateProcessW` browser launch
@@ -3244,7 +3245,7 @@ pub fn open_url_in_bound_chrome_from_sandbox(url: &str) -> Result<(), String> {
             "安全保护：沙盒 URL 转发仅允许在沙盒内部进程执行。".to_string(),
         );
     }
-    let chrome = winapi::read_hkcu_named_str(AGENTBOX_PROXY_KEY, SANDBOX_BOUND_CHROME_EXE_VAL)
+    let chrome = winapi::read_hkcu_named_str(AGENTBOX_REG_KEY, SANDBOX_BOUND_CHROME_EXE_VAL)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(winapi::detect_chrome_exe)
@@ -3252,7 +3253,7 @@ pub fn open_url_in_bound_chrome_from_sandbox(url: &str) -> Result<(), String> {
     if !is_safe_exe_path_str(&chrome) || !Path::new(&chrome).is_file() {
         return Err(format!("无效或找不到 Chrome 可执行文件: {chrome}"));
     }
-    let profile = winapi::read_hkcu_named_str(AGENTBOX_PROXY_KEY, SANDBOX_BOUND_CHROME_PROFILE_VAL)
+    let profile = winapi::read_hkcu_named_str(AGENTBOX_REG_KEY, SANDBOX_BOUND_CHROME_PROFILE_VAL)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let args = build_bound_chrome_launch_args(profile.as_deref(), url)?;
@@ -3289,9 +3290,9 @@ pub fn apply_chrome_profile_in_current_process(
     };
 
     // Persist exact Chrome path & bound Profile inside this sandbox's isolated HKCU\Software\AgentBox
-    winapi::set_hkcu_named_str(AGENTBOX_PROXY_KEY, SANDBOX_BOUND_CHROME_EXE_VAL, chrome)?;
+    winapi::set_hkcu_named_str(AGENTBOX_REG_KEY, SANDBOX_BOUND_CHROME_EXE_VAL, chrome)?;
     winapi::set_hkcu_named_str(
-        AGENTBOX_PROXY_KEY,
+        AGENTBOX_REG_KEY,
         SANDBOX_BOUND_CHROME_PROFILE_VAL,
         clean_profile.unwrap_or(""),
     )?;
@@ -3299,12 +3300,12 @@ pub fn apply_chrome_profile_in_current_process(
     // Register AgentBox.exe as the sandbox URL handler so both ShellExecuteW (ASSOCSTR_COMMAND)
     // and Rust webbrowser-rs / codex login (ASSOCSTR_EXECUTABLE) route through this sandbox's
     // bound Chrome Profile without stripping `--profile-directory=...`.
-    let relay_exe = std::env::current_exe()
+    let handler_exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(|s| s.trim().to_string()))
         .filter(|s| is_safe_exe_path_str(s) && Path::new(s).is_file());
-    let cmd_val = match relay_exe {
-        Some(ref self_path) => sandbox_url_relay_command_value(self_path),
+    let cmd_val = match handler_exe {
+        Some(ref self_path) => sandbox_url_handler_command_value(self_path),
         None => chrome_profile_command_value(chrome, clean_profile),
     };
     let targets = chrome_profile_target_progids(progids);
@@ -3637,12 +3638,6 @@ pub fn reset_box_antigravity_auth_isolation(
     };
 
     let req = PrepareBoxRequest {
-        apply_relay: false,
-        relay_port: None,
-        configured_relay_port: cfg.local_relay_port,
-        fallback_enable: 0,
-        fallback_server: String::new(),
-        fallback_override: String::new(),
         apply_chrome,
         chrome_exe: chrome.to_string(),
         chrome_profile: cfg.get_box_chrome_profile(box_name).map(|s| s.to_string()),
@@ -3836,12 +3831,6 @@ pub fn reset_box_gpt_auth_isolation(cfg: &AppConfig, box_name: &str) -> Result<S
     };
 
     let req = PrepareBoxRequest {
-        apply_relay: false,
-        relay_port: None,
-        configured_relay_port: cfg.local_relay_port,
-        fallback_enable: 0,
-        fallback_server: String::new(),
-        fallback_override: String::new(),
         apply_chrome,
         chrome_exe: chrome.to_string(),
         chrome_profile: cfg.get_box_chrome_profile(box_name).map(|s| s.to_string()),
@@ -4450,7 +4439,7 @@ pub fn apply_codex_auth_profile_to_box(
         write_file_atomic_checked(&box_user, &box_auth, &bytes)?;
         write_codex_auth_binding_marker(&box_user, CODEX_AUTH_BIND_HOST)?;
         if !box_has_codex_auth_write_isolation_rule(cfg, box_name) {
-            notes.push("提示：请先点一次「一键同步托管配置」补齐 WriteFilePath 隔离规则".to_string());
+            notes.push("提示：请先点一次右上角「同步配置」补齐 WriteFilePath 隔离规则".to_string());
         }
         let shared_peers = find_codex_profile_shared_peers(cfg, CODEX_AUTH_BIND_HOST, Some(box_name), false);
         if !shared_peers.is_empty() {
@@ -4515,7 +4504,7 @@ pub fn apply_codex_auth_profile_to_box(
         write_file_atomic_checked(&box_user, &box_auth, &bytes)?;
         write_codex_auth_binding_marker(&box_user, target_binding)?;
         if !box_has_codex_auth_write_isolation_rule(cfg, box_name) {
-            notes.push("提示：请先点一次「一键同步托管配置」补齐 WriteFilePath 隔离规则".to_string());
+            notes.push("提示：请先点一次右上角「同步配置」补齐 WriteFilePath 隔离规则".to_string());
         }
         let note_suffix = if notes.is_empty() {
             String::new()
@@ -4836,204 +4825,6 @@ pub fn decode_base64_utf8(input: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn normalize_proxy_endpoint(raw: &str, default_scheme: &str) -> Option<String> {
-    let t = raw.trim();
-    if t.is_empty()
-        || t.chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '`'))
-    {
-        return None;
-    }
-    if t.contains("://") {
-        Some(t.to_string())
-    } else {
-        Some(format!("{default_scheme}://{t}"))
-    }
-}
-
-/// Converts Windows WinINET (`ProxyEnable` + `ProxyServer`) into `(http_proxy, https_proxy, all_proxy)`
-/// URLs suitable for Rust/Node CLI tools (`codex`, `claude`, `gemini`) when the local unified relay is offline.
-pub fn parse_wininet_proxy_for_env(enable: u32, server: &str) -> Option<(String, String, String)> {
-    if enable == 0 {
-        return None;
-    }
-    let trimmed = server.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if !trimmed.contains('=') {
-        let url = normalize_proxy_endpoint(trimmed, "http")?;
-        return Some((url.clone(), url.clone(), url));
-    }
-    let mut http_p: Option<String> = None;
-    let mut https_p: Option<String> = None;
-    let mut socks_p: Option<String> = None;
-    for part in trimmed.split(';') {
-        let Some((k, v)) = part.split_once('=') else {
-            continue;
-        };
-        match k.trim().to_ascii_lowercase().as_str() {
-            "http" => http_p = normalize_proxy_endpoint(v, "http"),
-            "https" => https_p = normalize_proxy_endpoint(v, "http"),
-            "socks" => socks_p = normalize_proxy_endpoint(v, "socks5"),
-            _ => {}
-        }
-    }
-    let any = https_p
-        .clone()
-        .or_else(|| http_p.clone())
-        .or_else(|| socks_p.clone())?;
-    let http_url = http_p.unwrap_or_else(|| any.clone());
-    let https_url = https_p.unwrap_or_else(|| http_url.clone());
-    let all_url = socks_p.unwrap_or_else(|| https_url.clone());
-    Some((http_url, https_url, all_url))
-}
-
-fn resolve_effective_cli_proxy_urls(
-    active_relay: Option<u16>,
-    fallback_enable: u32,
-    fallback_server: &str,
-) -> Option<(String, String, String)> {
-    if let Some(port) = active_relay.filter(|&p| p > 0) {
-        let url = format!("http://127.0.0.1:{port}");
-        return Some((url.clone(), url.clone(), url));
-    }
-    parse_wininet_proxy_for_env(fallback_enable, fallback_server)
-}
-
-const INET_SETTINGS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-const ENV_KEY: &str = "Environment";
-const AGENTBOX_PROXY_KEY: &str = r"Software\AgentBox";
-const MANAGED_PROXY_ACTIVE_VAL: &str = "ManagedRelayActive";
-const MANAGED_PROXY_PORT_VAL: &str = "ManagedRelayPort";
-const RELAY_BYPASS_WININET: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
-const RELAY_BYPASS_ENV: &str = "localhost,127.0.0.1,::1";
-
-pub fn electron_relay_args(relay_port: Option<u16>) -> Vec<String> {
-    match relay_port {
-        Some(port) if port > 0 => vec![
-            format!("--proxy-server=http://127.0.0.1:{port}"),
-            "--proxy-bypass-list=localhost;127.0.0.1;[::1]".to_string(),
-            "--disable-quic".to_string(),
-        ],
-        _ => Vec::new(),
-    }
-}
-
-fn is_configured_relay_val(val: &str, configured_port: u16) -> bool {
-    if configured_port == 0 {
-        return false;
-    }
-    let trimmed = val.trim().trim_end_matches('/');
-    let host_port = format!("127.0.0.1:{configured_port}");
-    let http_url = format!("http://{host_port}");
-    trimmed.eq_ignore_ascii_case(&host_port) || trimmed.eq_ignore_ascii_case(&http_url)
-}
-
-pub fn apply_relay_proxy_with_guard(
-    in_sandbox: bool,
-    relay_port: Option<u16>,
-    configured_relay_port: u16,
-    fallback_enable: u32,
-    fallback_server: &str,
-    fallback_override: &str,
-) -> Result<(), String> {
-    if !in_sandbox {
-        return Err("拒绝在宿主机进程修改代理注册表".to_string());
-    }
-    if let Some(port) = relay_port.filter(|&p| p > 0) {
-        let server = format!("127.0.0.1:{port}");
-        let proxy_url = format!("http://{server}");
-        winapi::set_hkcu_named_dword(INET_SETTINGS_KEY, "ProxyEnable", 1)?;
-        winapi::set_hkcu_named_str(INET_SETTINGS_KEY, "ProxyServer", &server)?;
-        winapi::set_hkcu_named_str(INET_SETTINGS_KEY, "ProxyOverride", RELAY_BYPASS_WININET)?;
-        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-            winapi::set_hkcu_named_str(ENV_KEY, key, &proxy_url)?;
-        }
-        winapi::set_hkcu_named_str(ENV_KEY, "NO_PROXY", RELAY_BYPASS_ENV)?;
-        winapi::set_hkcu_named_dword(AGENTBOX_PROXY_KEY, MANAGED_PROXY_ACTIVE_VAL, 1)?;
-        winapi::set_hkcu_named_dword(AGENTBOX_PROXY_KEY, MANAGED_PROXY_PORT_VAL, port as u32)?;
-        return Ok(());
-    }
-
-    // Relay is offline or disabled: if AgentBox ever managed this sandbox's proxy (or current value points to our relay),
-    // continuously resync WinINET to the host's latest proxy settings so the sandbox never gets stuck on stale snapshots.
-    let target_port = if configured_relay_port > 0 {
-        configured_relay_port
-    } else {
-        17890
-    };
-    let prev_managed_port = winapi::read_hkcu_named_dword(AGENTBOX_PROXY_KEY, MANAGED_PROXY_PORT_VAL)
-        .and_then(|p| u16::try_from(p).ok())
-        .unwrap_or(0);
-    let was_managed =
-        winapi::read_hkcu_named_dword(AGENTBOX_PROXY_KEY, MANAGED_PROXY_ACTIVE_VAL) == Some(1);
-    let matches_relay = winapi::read_hkcu_named_str(INET_SETTINGS_KEY, "ProxyServer")
-        .map(|s| {
-            is_configured_relay_val(&s, target_port)
-                || (prev_managed_port > 0 && is_configured_relay_val(&s, prev_managed_port))
-        })
-        .unwrap_or(false);
-
-    if was_managed || matches_relay {
-        winapi::set_hkcu_named_dword(INET_SETTINGS_KEY, "ProxyEnable", fallback_enable)?;
-        if !fallback_server.trim().is_empty() {
-            winapi::set_hkcu_named_str(
-                INET_SETTINGS_KEY,
-                "ProxyServer",
-                fallback_server.trim(),
-            )?;
-        } else {
-            winapi::set_hkcu_named_str(INET_SETTINGS_KEY, "ProxyServer", "")?;
-        }
-        winapi::set_hkcu_named_str(
-            INET_SETTINGS_KEY,
-            "ProxyOverride",
-            fallback_override.trim(),
-        )?;
-        let _ = winapi::set_hkcu_named_dword(AGENTBOX_PROXY_KEY, MANAGED_PROXY_ACTIVE_VAL, 1);
-    }
-
-    let mut cleared_env = false;
-    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-        if let Some(val) = winapi::read_hkcu_named_str(ENV_KEY, key) {
-            if is_configured_relay_val(&val, target_port)
-                || (prev_managed_port > 0 && is_configured_relay_val(&val, prev_managed_port))
-            {
-                winapi::delete_hkcu_value(ENV_KEY, key)?;
-                cleared_env = true;
-            }
-        }
-    }
-    if cleared_env {
-        if let Some(no_p) = winapi::read_hkcu_named_str(ENV_KEY, "NO_PROXY") {
-            if no_p.trim().eq_ignore_ascii_case(RELAY_BYPASS_ENV) {
-                winapi::delete_hkcu_value(ENV_KEY, "NO_PROXY")?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Applies or clears local relay proxy settings inside the sandbox's virtualized registry hive.
-/// Must ONLY execute inside a Sandboxie process so the host registry is never modified.
-pub fn apply_relay_proxy_in_current_process(
-    relay_port: Option<u16>,
-    configured_relay_port: u16,
-    fallback_enable: u32,
-    fallback_server: &str,
-    fallback_override: &str,
-) -> Result<(), String> {
-    apply_relay_proxy_with_guard(
-        winapi::is_in_sandbox(),
-        relay_port,
-        configured_relay_port,
-        fallback_enable,
-        fallback_server,
-        fallback_override,
-    )
-}
-
 /// Escapes all 5 PowerShell single-quote string delimiters (`'`, `‘`, `’`, `‚`, `‛`)
 /// and strips NUL bytes so arbitrary directory/file paths cannot break out of `'...'`.
 pub fn escape_ps_single_quoted(raw: &str) -> String {
@@ -5051,83 +4842,18 @@ pub fn escape_ps_single_quoted(raw: &str) -> String {
     out
 }
 
-pub fn build_powershell_encoded_command_with_proxy(
-    box_name: &str,
-    short_tag: &str,
-    workdir: &Path,
-    cli_exe: &Path,
-    proxy_urls: Option<&(String, String, String)>,
-) -> String {
-    let box_esc = escape_ps_single_quoted(box_name);
-    let tag_esc = escape_ps_single_quoted(short_tag);
-    let workdir_esc = escape_ps_single_quoted(&workdir.to_string_lossy());
-    let cli_esc = escape_ps_single_quoted(&cli_exe.to_string_lossy());
-    let proxy_prefix = match proxy_urls {
-        Some((http_p, https_p, all_p)) => format!(
-            "$env:HTTP_PROXY='{}'; $env:HTTPS_PROXY='{}'; $env:ALL_PROXY='{}'; $env:NO_PROXY='{RELAY_BYPASS_ENV}'; ",
-            escape_ps_single_quoted(http_p),
-            escape_ps_single_quoted(https_p),
-            escape_ps_single_quoted(all_p),
-        ),
-        None => String::new(),
-    };
-    let ps_cmd = format!(
-        "{proxy_prefix}$Host.UI.RawUI.WindowTitle = '[{box_esc}] {tag_esc}'; Set-Location -LiteralPath '{workdir_esc}'; & '{cli_esc}'"
-    );
-    let mut utf16le = Vec::with_capacity(ps_cmd.len() * 2);
-    for unit in ps_cmd.encode_utf16() {
-        utf16le.extend_from_slice(&unit.to_le_bytes());
-    }
-    encode_base64(&utf16le)
-}
-
-#[cfg(test)]
 pub fn build_powershell_encoded_command(
     box_name: &str,
     short_tag: &str,
     workdir: &Path,
     cli_exe: &Path,
-    relay_port: Option<u16>,
-) -> String {
-    let proxy_urls = resolve_effective_cli_proxy_urls(relay_port, 0, "");
-    build_powershell_encoded_command_with_proxy(
-        box_name,
-        short_tag,
-        workdir,
-        cli_exe,
-        proxy_urls.as_ref(),
-    )
-}
-
-pub fn build_powershell_codex_login_command_with_context(
-    box_name: &str,
-    workdir: &Path,
-    cli_exe: &Path,
-    proxy_urls: Option<&(String, String, String)>,
-    chrome_profile: Option<&str>,
 ) -> String {
     let box_esc = escape_ps_single_quoted(box_name);
+    let tag_esc = escape_ps_single_quoted(short_tag);
     let workdir_esc = escape_ps_single_quoted(&workdir.to_string_lossy());
     let cli_esc = escape_ps_single_quoted(&cli_exe.to_string_lossy());
-    let proxy_prefix = match proxy_urls {
-        Some((http_p, https_p, all_p)) => format!(
-            "$env:HTTP_PROXY='{}'; $env:HTTPS_PROXY='{}'; $env:ALL_PROXY='{}'; $env:NO_PROXY='{RELAY_BYPASS_ENV}'; ",
-            escape_ps_single_quoted(http_p),
-            escape_ps_single_quoted(https_p),
-            escape_ps_single_quoted(all_p),
-        ),
-        None => String::new(),
-    };
-    let proxy_note = match proxy_urls {
-        Some((_, https_p, _)) => format!("代理: {}", escape_ps_single_quoted(https_p)),
-        None => "代理: 直连".to_string(),
-    };
-    let chrome_note = match chrome_profile.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => format!("绑定浏览器: Chrome ({})", escape_ps_single_quoted(p)),
-        None => "绑定浏览器: 系统默认 Chrome".to_string(),
-    };
     let ps_cmd = format!(
-        "{proxy_prefix}$Host.UI.RawUI.WindowTitle = '[{box_esc}] GPT 独立登录 (codex login)'; Set-Location -LiteralPath '{workdir_esc}'; Write-Host '正在沙盒 [{box_esc}] 内发起独立 GPT/Codex OAuth 登录（{chrome_note} · {proxy_note}）' -ForegroundColor Cyan; Write-Host '提示：若需使用其他账号/无痕窗口登录，可直接复制下方 auth.openai.com 链接到目标浏览器打开，回调 localhost:1455 仍会自动写入本沙盒。' -ForegroundColor DarkGray; & '{cli_esc}' login"
+        "$Host.UI.RawUI.WindowTitle = '[{box_esc}] {tag_esc}'; Set-Location -LiteralPath '{workdir_esc}'; & '{cli_esc}'"
     );
     let mut utf16le = Vec::with_capacity(ps_cmd.len() * 2);
     for unit in ps_cmd.encode_utf16() {
@@ -5136,26 +4862,31 @@ pub fn build_powershell_codex_login_command_with_context(
     encode_base64(&utf16le)
 }
 
-#[cfg(test)]
 pub fn build_powershell_codex_login_command(
     box_name: &str,
     workdir: &Path,
     cli_exe: &Path,
-    relay_port: Option<u16>,
+    chrome_profile: Option<&str>,
 ) -> String {
-    let proxy_urls = resolve_effective_cli_proxy_urls(relay_port, 0, "");
-    build_powershell_codex_login_command_with_context(
-        box_name,
-        workdir,
-        cli_exe,
-        proxy_urls.as_ref(),
-        None,
-    )
+    let box_esc = escape_ps_single_quoted(box_name);
+    let workdir_esc = escape_ps_single_quoted(&workdir.to_string_lossy());
+    let cli_esc = escape_ps_single_quoted(&cli_exe.to_string_lossy());
+    let chrome_note = match chrome_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => format!("绑定浏览器: Chrome ({})", escape_ps_single_quoted(p)),
+        None => "绑定浏览器: 系统默认 Chrome".to_string(),
+    };
+    let ps_cmd = format!(
+        "$Host.UI.RawUI.WindowTitle = '[{box_esc}] GPT 独立登录 (codex login)'; Set-Location -LiteralPath '{workdir_esc}'; Write-Host '正在沙盒 [{box_esc}] 内发起独立 GPT/Codex OAuth 登录（{chrome_note}）' -ForegroundColor Cyan; Write-Host '提示：若需使用其他账号/无痕窗口登录，可直接复制下方 auth.openai.com 链接到目标浏览器打开，回调 localhost:1455 仍会自动写入本沙盒。' -ForegroundColor DarkGray; & '{cli_esc}' login"
+    );
+    let mut utf16le = Vec::with_capacity(ps_cmd.len() * 2);
+    for unit in ps_cmd.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_base64(&utf16le)
 }
 
 pub const PREPARE_EXIT_OK: u8 = 0;
 pub const PREPARE_PARTIAL_BASE: u8 = 100;
-pub const PREPARE_BIT_RELAY_FAILED: u8 = 1 << 0;
 pub const PREPARE_BIT_CHROME_FAILED: u8 = 1 << 1;
 pub const PREPARE_BIT_WINCRED_FAILED: u8 = 1 << 2;
 pub const PREPARE_EXIT_LAUNCH_FAILED: u8 = 108;
@@ -5163,12 +4894,6 @@ pub const PREPARE_EXIT_NOT_IN_SANDBOX: u8 = 109;
 
 #[derive(Debug, Clone, Default)]
 pub struct PrepareBoxRequest {
-    pub apply_relay: bool,
-    pub relay_port: Option<u16>,
-    pub configured_relay_port: u16,
-    pub fallback_enable: u32,
-    pub fallback_server: String,
-    pub fallback_override: String,
     pub apply_chrome: bool,
     pub chrome_exe: String,
     pub chrome_profile: Option<String>,
@@ -5181,63 +4906,12 @@ pub struct PrepareBoxRequest {
     pub theme_vbs: Option<String>,
 }
 
-fn apply_or_scrub_relay_env(cmd: &mut Command, req: &PrepareBoxRequest) {
-    if let Some(port) = req.relay_port.filter(|&p| p > 0) {
-        apply_relay_env_to_command(cmd, Some(port));
-    } else if req.apply_relay {
-        if let Some((http_p, https_p, all_p)) =
-            parse_wininet_proxy_for_env(req.fallback_enable, &req.fallback_server)
-        {
-            cmd.env("HTTP_PROXY", &http_p)
-                .env("HTTPS_PROXY", &https_p)
-                .env("ALL_PROXY", &all_p)
-                .env("NO_PROXY", RELAY_BYPASS_ENV);
-            return;
-        }
-        let target_port = if req.configured_relay_port > 0 {
-            req.configured_relay_port
-        } else {
-            17890
-        };
-        let mut removed_any = false;
-        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-            if let Ok(val) = std::env::var(key) {
-                if is_configured_relay_val(&val, target_port) {
-                    cmd.env_remove(key);
-                    removed_any = true;
-                }
-            }
-        }
-        if removed_any {
-            if let Ok(no_p) = std::env::var("NO_PROXY") {
-                if no_p.trim().eq_ignore_ascii_case(RELAY_BYPASS_ENV) {
-                    cmd.env_remove("NO_PROXY");
-                }
-            }
-        }
-    }
-}
-
 pub fn prepare_box_with_guard(in_sandbox: bool, req: &PrepareBoxRequest) -> u8 {
     if !in_sandbox {
         return PREPARE_EXIT_NOT_IN_SANDBOX;
     }
 
     let mut warn_bits: u8 = 0;
-    if req.apply_relay
-        && apply_relay_proxy_with_guard(
-            true,
-            req.relay_port,
-            req.configured_relay_port,
-            req.fallback_enable,
-            &req.fallback_server,
-            &req.fallback_override,
-        )
-        .is_err()
-    {
-        warn_bits |= PREPARE_BIT_RELAY_FAILED;
-    }
-
     if req.apply_chrome
         && apply_chrome_profile_in_current_process(
             &req.chrome_exe,
@@ -5277,7 +4951,6 @@ pub fn prepare_box_with_guard(in_sandbox: bool, req: &PrepareBoxRequest) -> u8 {
         if !exe_trimmed.is_empty() {
             let mut cmd = Command::new(exe_trimmed);
             cmd.args(&req.launch_args);
-            apply_or_scrub_relay_env(&mut cmd, req);
             if cmd.spawn().is_err() {
                 return PREPARE_EXIT_LAUNCH_FAILED;
             }
@@ -5329,24 +5002,6 @@ fn spawn_in_box_prepare(
         "--box".to_string(),
         box_name.to_string(),
     ];
-
-    if req.apply_relay {
-        args.push("--apply-relay".to_string());
-        args.push("--relay-port".to_string());
-        args.push(req.relay_port.unwrap_or(0).to_string());
-        args.push("--configured-relay-port".to_string());
-        args.push(req.configured_relay_port.to_string());
-        args.push("--fallback-enable".to_string());
-        args.push(req.fallback_enable.to_string());
-        if !req.fallback_server.is_empty() {
-            args.push("--fallback-server".to_string());
-            args.push(req.fallback_server.clone());
-        }
-        if !req.fallback_override.is_empty() {
-            args.push("--fallback-override".to_string());
-            args.push(req.fallback_override.clone());
-        }
-    }
 
     if req.apply_chrome {
         args.push("--apply-chrome".to_string());
@@ -5418,12 +5073,11 @@ fn spawn_in_box_prepare(
     }
 }
 
-pub fn build_electron_gui_target_args(use_cdp: bool, active_relay: Option<u16>) -> Vec<String> {
+pub fn build_electron_gui_target_args(use_cdp: bool) -> Vec<String> {
     let mut args = vec!["--no-sandbox".to_string()];
     if use_cdp {
         args.push("--remote-debugging-port=0".to_string());
     }
-    args.extend(electron_relay_args(active_relay));
     args
 }
 
@@ -5431,24 +5085,13 @@ pub fn build_electron_gui_start_args(
     box_name: &str,
     exe_path: &Path,
     use_cdp: bool,
-    active_relay: Option<u16>,
 ) -> Vec<String> {
     let mut args = vec![
         format!("/box:{box_name}"),
         exe_path.to_string_lossy().into_owned(),
     ];
-    args.extend(build_electron_gui_target_args(use_cdp, active_relay));
+    args.extend(build_electron_gui_target_args(use_cdp));
     args
-}
-
-fn apply_relay_env_to_command(cmd: &mut Command, active_relay: Option<u16>) {
-    if let Some(port) = active_relay {
-        let proxy_url = format!("http://127.0.0.1:{port}");
-        cmd.env("HTTP_PROXY", &proxy_url)
-            .env("HTTPS_PROXY", &proxy_url)
-            .env("ALL_PROXY", &proxy_url)
-            .env("NO_PROXY", RELAY_BYPASS_ENV);
-    }
 }
 
 /// Launches any configured target (`ag_agent`, `ag_ide`, `cursor`, `windsurf`, `claude_cli`, `codex_cli`, `gemini_cli`)
@@ -5502,7 +5145,7 @@ pub fn launch_target_in_box(
         .ok_or_else(|| format!("未知启动目标: {target_id}"))?;
     let exe_path = cfg.resolve_target_exe(target_id).ok_or_else(|| {
         format!(
-            "未在本机检测到 {} 的可执行文件，请切换到「适配 Agent 预设」手动指定路径。",
+            "未在本机检测到 {} 的可执行文件，请前往「管理」页手动指定路径。",
             spec.label
         )
     })?;
@@ -5522,12 +5165,9 @@ pub fn launch_target_in_box(
         }
     }
 
-    let active_relay = cfg.active_relay_port();
     let box_data_dir = resolve_box_data_dir_best_effort(cfg, box_name);
     let box_user = box_data_dir.join(r"user\current");
 
-    let apply_relay =
-        cfg.local_relay_port > 0 && (cfg.enable_local_relay || box_data_dir.join("RegHive").is_file());
     let chrome = cfg.chrome_exe.trim();
     let apply_chrome = is_safe_exe_path_str(chrome) && Path::new(chrome).is_file();
 
@@ -5602,26 +5242,15 @@ pub fn launch_target_in_box(
             };
             (
                 exe_path.to_string_lossy().into_owned(),
-                build_electron_gui_target_args(use_cdp, active_relay),
+                build_electron_gui_target_args(use_cdp),
                 theme_vbs,
                 true,
             )
         }
         TargetKind::TerminalCli => {
             let workdir = cfg.default_cli_workdir();
-            let (fb_enable, fb_server) = if active_relay.is_none() {
-                winapi::read_host_inet_proxy()
-            } else {
-                (0, String::new())
-            };
-            let cli_proxy = resolve_effective_cli_proxy_urls(active_relay, fb_enable, &fb_server);
-            let encoded = build_powershell_encoded_command_with_proxy(
-                box_name,
-                spec.short_tag,
-                &workdir,
-                &exe_path,
-                cli_proxy.as_ref(),
-            );
+            let encoded =
+                build_powershell_encoded_command(box_name, spec.short_tag, &workdir, &exe_path);
             (
                 "powershell.exe".to_string(),
                 vec![
@@ -5635,18 +5264,7 @@ pub fn launch_target_in_box(
         }
     };
 
-    if apply_relay || apply_chrome || clear_wincred || clear_openai_wincred || clear_openai_auth_files
-    {
-        let (fb_enable, fb_server) = if apply_relay {
-            winapi::read_host_inet_proxy()
-        } else {
-            (0, String::new())
-        };
-        let fb_override = if apply_relay {
-            winapi::read_host_inet_proxy_override()
-        } else {
-            String::new()
-        };
+    if apply_chrome || clear_wincred || clear_openai_wincred || clear_openai_auth_files {
         let progids = if apply_chrome {
             chrome_profile_target_progids(&winapi::detect_url_progids())
         } else {
@@ -5654,12 +5272,6 @@ pub fn launch_target_in_box(
         };
 
         let req = PrepareBoxRequest {
-            apply_relay,
-            relay_port: active_relay,
-            configured_relay_port: cfg.local_relay_port,
-            fallback_enable: fb_enable,
-            fallback_server: fb_server,
-            fallback_override: fb_override,
             apply_chrome,
             chrome_exe: chrome.to_string(),
             chrome_profile: cfg.get_box_chrome_profile(box_name).map(|s| s.to_string()),
@@ -5673,9 +5285,6 @@ pub fn launch_target_in_box(
         };
 
         let warn_bits = spawn_in_box_prepare(cfg, box_name, &req, 6000)?;
-        if (warn_bits & PREPARE_BIT_RELAY_FAILED) != 0 {
-            preflight_warns.push("中继代理写入失败".to_string());
-        }
         if (warn_bits & PREPARE_BIT_CHROME_FAILED) != 0 {
             preflight_warns.push("Chrome Profile 预写入失败".to_string());
         }
@@ -5701,7 +5310,6 @@ pub fn launch_target_in_box(
             .arg(&launch_exe)
             .args(&launch_args)
             .creation_flags(CREATE_NO_WINDOW);
-        apply_relay_env_to_command(&mut cmd, active_relay);
         cmd.spawn()
             .map_err(|e| format!("启动 {} 失败: {e}", spec.label))?;
 
@@ -5720,22 +5328,11 @@ pub fn launch_target_in_box(
         cmd.arg(format!("/box:{box_name}"))
             .arg(&launch_exe)
             .args(&launch_args);
-        apply_relay_env_to_command(&mut cmd, active_relay);
         cmd.spawn()
             .map_err(|e| format!("在沙箱终端中启动 {} 失败: {e}", spec.label))?;
     }
 
-    let mut msg = match active_relay {
-        Some(port) => format!(
-            "已在沙箱 [{box_name}] 中启动 {}（已接入统一中继 127.0.0.1:{port}）。",
-            spec.label
-        ),
-        None if cfg.enable_local_relay => format!(
-            "已在沙箱 [{box_name}] 中启动 {}（未检测到统一中继 :{}，已回退默认网络）。",
-            spec.label, cfg.local_relay_port
-        ),
-        None => format!("已在沙箱 [{box_name}] 中启动 {}。", spec.label),
-    };
+    let mut msg = format!("已在沙箱 [{box_name}] 中启动 {}。", spec.label);
     if !preflight_warns.is_empty() {
         msg.push_str(&format!("（{}）", preflight_warns.join("；")));
     }
@@ -6008,7 +5605,7 @@ pub fn start_vault_codex_login(
             && matches!(probe_box_pids(cfg, bn), BoxPidProbe::Stopped)
     })
     .ok_or_else(|| {
-        "没有确认已停止、无 Codex 账号且隔离规则合格的托管沙盒。请在「沙盒与规则」新建空闲或登录专用沙盒，启用 Codex 并同步规则。不会借用运行中、状态未知或已有账号的沙盒。".to_string()
+        "没有确认已停止、无 Codex 账号且隔离规则合格的托管沙盒。请在「管理」页新建空闲或登录专用沙盒，启用 Codex 并点击右上角「同步配置」。不会借用运行中、状态未知或已有账号的沙盒。".to_string()
     })?;
 
     if !cfg.start_exe().is_file() {
@@ -6016,7 +5613,7 @@ pub fn start_vault_codex_login(
     }
     if cfg.resolve_target_exe("codex_cli").is_none() {
         return Err(
-            "未在本机检测到 Codex CLI (codex.exe / codex.cmd)，请先在「工具与系统」手动指定路径。"
+            "未在本机检测到 Codex CLI (codex.exe / codex.cmd)，请先在「管理」页手动指定路径。"
                 .to_string(),
         );
     }
@@ -6066,7 +5663,7 @@ pub fn start_vault_codex_login(
 }
 
 /// Launches `codex login` inside an isolated sandboxed PowerShell terminal after applying
-/// the box's Chrome Profile binding (or explicit override), relay proxy, and OpenAI WinCred isolation.
+/// the box's Chrome Profile binding (or explicit override) and OpenAI WinCred isolation.
 fn launch_codex_login_in_box_with_override(
     cfg: &AppConfig,
     box_name: &str,
@@ -6083,15 +5680,12 @@ fn launch_codex_login_in_box_with_override(
         return Err(format!("找不到 Start.exe: {}", start_exe.display()));
     }
     let cli_exe = cfg.resolve_target_exe("codex_cli").ok_or_else(|| {
-        "未在本机检测到 Codex CLI (codex.exe / codex.cmd)，请先在「工具与系统」手动指定路径。"
+        "未在本机检测到 Codex CLI (codex.exe / codex.cmd)，请先在「管理」页手动指定路径。"
             .to_string()
     })?;
 
-    let active_relay = cfg.active_relay_port();
     let box_data_dir = resolve_box_data_dir_best_effort(cfg, box_name);
     let box_user = box_data_dir.join(r"user\current");
-    let apply_relay =
-        cfg.local_relay_port > 0 && (cfg.enable_local_relay || box_data_dir.join("RegHive").is_file());
     let chrome = cfg.chrome_exe.trim();
     let apply_chrome = is_safe_exe_path_str(chrome) && Path::new(chrome).is_file();
 
@@ -6103,44 +5697,26 @@ fn launch_codex_login_in_box_with_override(
     let clear_openai_auth_files =
         no_codex_acc && !box_user.join(OPENAI_AUTH_FILES_TOMBSTONE_MARKER_FILE).is_file();
 
-    let (fb_enable, fb_server) = winapi::read_host_inet_proxy();
-    let cli_proxy = resolve_effective_cli_proxy_urls(active_relay, fb_enable, &fb_server);
     let effective_chrome_prof = chrome_profile_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| cfg.get_box_chrome_profile(box_name));
     let workdir = cfg.default_cli_workdir();
-    let encoded = build_powershell_codex_login_command_with_context(
-        box_name,
-        &workdir,
-        &cli_exe,
-        cli_proxy.as_ref(),
-        effective_chrome_prof,
-    );
+    let encoded =
+        build_powershell_codex_login_command(box_name, &workdir, &cli_exe, effective_chrome_prof);
     let launch_args = vec![
         "-NoExit".to_string(),
         "-EncodedCommand".to_string(),
         encoded,
     ];
 
-    if apply_relay || apply_chrome || clear_openai_wincred || clear_openai_auth_files {
-        let fb_override = if apply_relay {
-            winapi::read_host_inet_proxy_override()
-        } else {
-            String::new()
-        };
+    if apply_chrome || clear_openai_wincred || clear_openai_auth_files {
         let progids = if apply_chrome {
             chrome_profile_target_progids(&winapi::detect_url_progids())
         } else {
             Vec::new()
         };
         let req = PrepareBoxRequest {
-            apply_relay,
-            relay_port: active_relay,
-            configured_relay_port: cfg.local_relay_port,
-            fallback_enable: fb_enable,
-            fallback_server: fb_server,
-            fallback_override: fb_override,
             apply_chrome,
             chrome_exe: chrome.to_string(),
             chrome_profile: effective_chrome_prof.map(|s| s.to_string()),
@@ -6153,9 +5729,6 @@ fn launch_codex_login_in_box_with_override(
             theme_vbs: None,
         };
         let warn_bits = spawn_in_box_prepare(cfg, box_name, &req, 6000)?;
-        if (warn_bits & PREPARE_BIT_RELAY_FAILED) != 0 {
-            preflight_warns.push("中继代理写入失败".to_string());
-        }
         if (warn_bits & PREPARE_BIT_CHROME_FAILED) != 0 {
             preflight_warns.push("Chrome Profile 预写入失败".to_string());
         }
@@ -6177,7 +5750,6 @@ fn launch_codex_login_in_box_with_override(
         cmd.arg(format!("/box:{box_name}"))
             .arg("powershell.exe")
             .args(&launch_args);
-        apply_relay_env_to_command(&mut cmd, active_relay);
         cmd.spawn()
             .map_err(|e| format!("在沙箱 [{box_name}] 中启动 codex login 失败: {e}"))?;
     }
@@ -6232,18 +5804,16 @@ pub fn wake_target_in_box(
         return Err("找不到 Start.exe。".to_string());
     }
 
-    let active_relay = cfg.active_relay_port();
     let use_cdp = matches!(
         spec.kind,
         TargetKind::ElectronGui {
             supports_cdp_theme: true
         }
     ) && cfg.enable_cdp_theme_daemon;
-    let args = build_electron_gui_start_args(box_name, &exe_path, use_cdp, active_relay);
+    let args = build_electron_gui_start_args(box_name, &exe_path, use_cdp);
 
     let mut cmd = Command::new(&start_exe);
     cmd.args(&args).creation_flags(CREATE_NO_WINDOW);
-    apply_relay_env_to_command(&mut cmd, active_relay);
     cmd.spawn()
         .map_err(|e| format!("唤起后台 {} 失败: {e}", spec.label))?;
 
@@ -6847,8 +6417,6 @@ mod tests {
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: true,
             protect_install_dirs: false,
-            enable_local_relay: true,
-            local_relay_port: 17890,
             box_chrome_profiles: HashMap::new(),
             chrome_ext_source_profile: "Default".to_string(),
             chrome_shared_extension_ids: Vec::new(),
@@ -6980,8 +6548,6 @@ mod tests {
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: false,
             protect_install_dirs: false,
-            enable_local_relay: true,
-            local_relay_port: 17890,
             box_chrome_profiles: HashMap::new(),
             chrome_ext_source_profile: "Default".to_string(),
             chrome_shared_extension_ids: Vec::new(),
@@ -7069,8 +6635,6 @@ mod tests {
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: true,
             protect_install_dirs: false,
-            enable_local_relay: true,
-            local_relay_port: 17890,
             box_chrome_profiles: HashMap::new(),
             chrome_ext_source_profile: "Default".to_string(),
             chrome_shared_extension_ids: Vec::new(),
@@ -7228,8 +6792,6 @@ mod tests {
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: true,
             protect_install_dirs: false,
-            enable_local_relay: true,
-            local_relay_port: 17890,
             box_chrome_profiles: HashMap::new(),
             chrome_ext_source_profile: "Default".to_string(),
             chrome_shared_extension_ids: Vec::new(),
@@ -7346,8 +6908,6 @@ mod tests {
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: false,
             protect_install_dirs: false,
-            enable_local_relay: true,
-            local_relay_port: 17890,
             box_chrome_profiles: HashMap::new(),
             chrome_ext_source_profile: "Default".to_string(),
             chrome_shared_extension_ids: Vec::new(),
@@ -7403,8 +6963,6 @@ mod tests {
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: false,
             protect_install_dirs: false,
-            enable_local_relay: true,
-            local_relay_port: 17890,
             box_chrome_profiles: HashMap::new(),
             chrome_ext_source_profile: "Default".to_string(),
             chrome_shared_extension_ids: Vec::new(),
@@ -7429,13 +6987,15 @@ mod tests {
     }
 
     #[test]
-    fn test_powershell_encoded_command_roundtrip() {
+    fn test_cli_command_has_no_proxy_environment_injection() {
         let workdir = Path::new(r"E:\Projects\My 'App' (v2)\src");
         let cli = Path::new(r"C:\Program Files\NodeJS\claude.cmd");
-        let encoded = build_powershell_encoded_command("box'1", "Claude", workdir, cli, None);
+        let encoded = build_powershell_encoded_command("box'1", "Claude", workdir, cli);
         assert!(!encoded.contains(' '));
         assert!(!encoded.contains('"'));
         let decoded = decode_base64_utf16le(&encoded);
+        assert!(!decoded.to_ascii_lowercase().contains("$env:"));
+        assert!(!decoded.contains("代理"));
         assert!(decoded.contains("WindowTitle = '[box''1] Claude'"));
         assert!(decoded.contains(r"Set-Location -LiteralPath 'E:\Projects\My ''App'' (v2)\src'"));
         assert!(decoded.contains(r"& 'C:\Program Files\NodeJS\claude.cmd'"));
@@ -7472,8 +7032,6 @@ mod tests {
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: false,
             protect_install_dirs: false,
-            enable_local_relay: true,
-            local_relay_port: 17890,
             box_chrome_profiles: HashMap::new(),
             chrome_ext_source_profile: "Default".to_string(),
             chrome_shared_extension_ids: Vec::new(),
@@ -7506,79 +7064,81 @@ mod tests {
     }
 
     #[test]
-    fn test_electron_relay_args_and_powershell_encoding_online_and_offline() {
-        assert!(electron_relay_args(None).is_empty());
-        assert!(electron_relay_args(Some(0)).is_empty());
-        let args = electron_relay_args(Some(17890));
-        assert_eq!(
-            args,
-            vec![
-                "--proxy-server=http://127.0.0.1:17890",
-                "--proxy-bypass-list=localhost;127.0.0.1;[::1]",
-                "--disable-quic",
-            ]
-        );
-
-        let workdir = Path::new(r"E:\Projects");
-        let cli = Path::new(r"E:\Env\nodejs\claude.cmd");
-        let online = decode_base64_utf16le(&build_powershell_encoded_command(
-            "AG_Pro_1",
-            "Claude",
-            workdir,
-            cli,
-            Some(17890),
-        ));
-        assert!(online.contains("$env:HTTP_PROXY='http://127.0.0.1:17890'"));
-        assert!(online.contains("$env:HTTPS_PROXY='http://127.0.0.1:17890'"));
-        assert!(online.contains("$env:ALL_PROXY='http://127.0.0.1:17890'"));
-
-        let offline = decode_base64_utf16le(&build_powershell_encoded_command(
-            "AG_Pro_1",
-            "Claude",
-            workdir,
-            cli,
-            None,
-        ));
-        assert!(!offline.contains("17890"));
-        assert!(!offline.contains("HTTP_PROXY"));
+    fn test_legacy_relay_fields_ignored_without_data_loss() {
+        let cfg: AppConfig = serde_json::from_str(
+            r#"{
+                "enableLocalRelay": true,
+                "localRelayPort": "invalid",
+                "managedBoxes": ["box1"],
+                "enabledAgents": ["codex"],
+                "boxChromeProfiles": {"box1": "Profile 14"},
+                "boxCodexAuthProfiles": {"box1": "work"},
+                "enableCdpThemeDaemon": true,
+                "protectInstallDirs": false
+            }"#,
+        )
+        .unwrap();
+        assert!(cfg.is_box_managed("box1"));
+        assert_eq!(cfg.enabled_agents, ["codex"]);
+        assert_eq!(cfg.get_box_chrome_profile("box1"), Some("Profile 14"));
+        assert_eq!(cfg.get_box_codex_auth_profile("box1"), Some("work"));
+        assert!(cfg.enable_cdp_theme_daemon);
+        assert!(!cfg.protect_install_dirs);
     }
 
     #[test]
-    fn test_app_config_legacy_json_defaults_relay_enabled_17890() {
+    fn test_saved_config_omits_legacy_relay_fields() {
         let tmp = make_temp_test_dir("legacy_relay_cfg");
-        let cfg_file = tmp.join("config.json");
-        fs::write(&cfg_file, r#"{"userHome":"C:\\Users\\cc"}"#).unwrap();
-        let cfg = AppConfig::load(&cfg_file, None);
-        assert!(cfg.enable_local_relay);
-        assert_eq!(cfg.local_relay_port, 17890);
-        let _ = fs::remove_dir_all(&tmp);
+        let path = tmp.join("config.json");
+        fs::write(
+            &path,
+            r#"{"enableLocalRelay":false,"localRelayPort":17890,"projectDirs":["E:\\Projects"]}"#,
+        )
+        .unwrap();
+        let cfg = AppConfig::load(&path, None);
+        assert!(cfg.load_error.is_none());
+        cfg.save(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved.get("enableLocalRelay").is_none());
+        assert!(saved.get("localRelayPort").is_none());
+        assert_eq!(saved["projectDirs"][0], r"E:\Projects");
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
-    fn test_apply_relay_proxy_refuses_host_process() {
-        let res = apply_relay_proxy_with_guard(false, Some(17890), 17890, 0, "", "");
-        assert!(res.is_err());
-        assert!(res.unwrap_err().contains("宿主机"));
+    fn test_chrome_breakout_rule_preserved_after_sync() {
+        let cfg = AppConfig::default();
+        let mut lines = vec!["[box1]".to_string(), "Enabled=y".to_string()];
+        for _ in 0..2 {
+            apply_sync_rules_in_memory(&mut lines, &cfg, &["box1".to_string()]);
+            let (start, end) = find_section_bounds(&lines, "box1").unwrap();
+            let count = lines[start + 1..end]
+                .iter()
+                .filter(|line| line.eq_ignore_ascii_case("BreakoutProcess=chrome.exe"))
+                .count();
+            assert_eq!(count, 1);
+        }
     }
 
     #[test]
-    fn test_electron_gui_start_args_shared_by_launch_and_wake() {
+    fn test_gui_launch_and_wake_have_no_proxy_args() {
         let exe = Path::new(r"C:\Apps\Antigravity\Antigravity.exe");
-        let with_cdp_and_relay = build_electron_gui_start_args("runaanis06", exe, true, Some(17890));
+        assert_eq!(build_electron_gui_target_args(false), ["--no-sandbox"]);
         assert_eq!(
-            with_cdp_and_relay,
+            build_electron_gui_target_args(true),
+            ["--no-sandbox", "--remote-debugging-port=0"]
+        );
+        assert_eq!(
+            build_electron_gui_start_args("runaanis06", exe, true),
             vec![
                 "/box:runaanis06",
                 r"C:\Apps\Antigravity\Antigravity.exe",
                 "--no-sandbox",
                 "--remote-debugging-port=0",
-                "--proxy-server=http://127.0.0.1:17890",
-                "--proxy-bypass-list=localhost;127.0.0.1;[::1]",
-                "--disable-quic",
             ]
         );
 
-        let plain = build_electron_gui_start_args("wwcc671", exe, false, None);
+        let plain = build_electron_gui_start_args("wwcc671", exe, false);
         assert_eq!(
             plain,
             vec![
@@ -7666,8 +7226,6 @@ mod tests {
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: true,
             protect_install_dirs: false,
-            enable_local_relay: true,
-            local_relay_port: 17890,
             box_chrome_profiles: profiles,
             chrome_ext_source_profile: "Default".to_string(),
             chrome_shared_extension_ids: Vec::new(),
@@ -7883,9 +7441,6 @@ mod tests {
     #[test]
     fn test_prepare_box_with_guard_refuses_host() {
         let req = PrepareBoxRequest {
-            apply_relay: true,
-            relay_port: Some(17890),
-            configured_relay_port: 17890,
             apply_chrome: true,
             chrome_exe: r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
             clear_wincred: true,
@@ -7989,7 +7544,7 @@ mod tests {
         )
         .unwrap();
         let err_box_only = check_open_credentials_error(&cfg, "box1").unwrap();
-        assert!(err_box_only.contains("一键同步托管配置"));
+        assert!(err_box_only.contains("同步配置"));
         assert!(!err_box_only.contains("[GlobalSettings]"));
 
         sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
@@ -8523,7 +8078,7 @@ mod tests {
     fn test_s05_powershell_escapes_unicode_smart_single_quotes() {
         let workdir = Path::new("E:\\Projects\\Alice\u{2019}s;Write-Host PWN");
         let cli = Path::new("E:\\Bin\\tool\u{2018}v1\u{201A}\u{201B}.cmd");
-        let encoded = build_powershell_encoded_command("box1", "Codex", workdir, cli, None);
+        let encoded = build_powershell_encoded_command("box1", "Codex", workdir, cli);
         let decoded = decode_base64_utf16le(&encoded);
         assert!(decoded.contains("Alice\u{2019}\u{2019}s;Write-Host PWN"));
         assert!(decoded.contains("tool\u{2018}\u{2018}v1\u{201A}\u{201A}\u{201B}\u{201B}.cmd"));
@@ -9227,19 +8782,24 @@ WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n";
     }
 
     #[test]
-    fn test_powershell_codex_login_command_and_openai_wincred_guard() {
+    fn test_codex_login_has_no_proxy_environment_injection() {
         let encoded = build_powershell_codex_login_command(
             "gpt'1\u{2019}box",
             Path::new(r"E:\Proj's\Demo"),
             Path::new(r"C:\Users\cc\codex.exe"),
-            Some(17890),
+            Some("Profile 14"),
         );
         let decoded = decode_base64_utf16le(&encoded);
-        assert!(decoded.contains("HTTP_PROXY='http://127.0.0.1:17890'"));
+        assert!(!decoded.to_ascii_lowercase().contains("$env:"));
+        assert!(!decoded.contains("代理"));
+        assert!(decoded.contains("Chrome (Profile 14)"));
         assert!(decoded.contains("& 'C:\\Users\\cc\\codex.exe' login"));
         assert!(decoded.contains("gpt''1\u{2019}\u{2019}box"));
         assert!(decoded.contains("E:\\Proj''s\\Demo"));
+    }
 
+    #[test]
+    fn test_openai_wincred_guard_and_chrome_profile_encoding() {
         assert!(winapi::is_openai_wincred_target("Codex Auth"));
         assert!(winapi::is_openai_wincred_target("ChatGPT Desktop Session"));
         assert!(winapi::is_openai_wincred_target("https://auth.openai.com/oauth"));
@@ -9259,46 +8819,6 @@ WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n";
             decode_base64_utf8(&encode_base64(prof_name.as_bytes())).as_deref(),
             Some(prof_name)
         );
-
-        // Verify WinINET system proxy fallback parsing for offline relay
-        assert_eq!(parse_wininet_proxy_for_env(0, "127.0.0.1:7897"), None);
-        assert_eq!(
-            parse_wininet_proxy_for_env(1, "127.0.0.1:7897"),
-            Some((
-                "http://127.0.0.1:7897".to_string(),
-                "http://127.0.0.1:7897".to_string(),
-                "http://127.0.0.1:7897".to_string()
-            ))
-        );
-        assert_eq!(
-            parse_wininet_proxy_for_env(
-                1,
-                "http=127.0.0.1:7897;https=127.0.0.1:7898;socks=127.0.0.1:7899"
-            ),
-            Some((
-                "http://127.0.0.1:7897".to_string(),
-                "http://127.0.0.1:7898".to_string(),
-                "socks5://127.0.0.1:7899".to_string()
-            ))
-        );
-        assert_eq!(
-            parse_wininet_proxy_for_env(1, "127.0.0.1:7897'; evil"),
-            None
-        );
-
-        // Verify codex login command inherits WinINET fallback proxy + displays bound Chrome profile
-        let fb_proxy = parse_wininet_proxy_for_env(1, "127.0.0.1:7897");
-        let enc_fb = build_powershell_codex_login_command_with_context(
-            "runaanis06",
-            Path::new(r"E:\Projects"),
-            Path::new(r"E:\Env\nodejs\codex.cmd"),
-            fb_proxy.as_ref(),
-            Some("Profile 14"),
-        );
-        let dec_fb = decode_base64_utf16le(&enc_fb);
-        assert!(dec_fb.contains("HTTPS_PROXY='http://127.0.0.1:7897'"));
-        assert!(dec_fb.contains("NO_PROXY='localhost,127.0.0.1,::1'"));
-        assert!(dec_fb.contains("Profile 14"));
     }
 
     #[test]
@@ -9911,9 +9431,12 @@ WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n";
     }
 
     #[test]
-    fn test_sandbox_url_relay_command_and_bound_chrome_args() {
+    fn test_bound_chrome_args_contain_only_profile_separator_and_url() {
+        assert_eq!(AGENTBOX_REG_KEY, r"Software\AgentBox");
+        assert_eq!(SANDBOX_BOUND_CHROME_EXE_VAL, "BoundChromeExe");
+        assert_eq!(SANDBOX_BOUND_CHROME_PROFILE_VAL, "BoundChromeProfile");
         assert_eq!(
-            sandbox_url_relay_command_value(r"E:\Projects\AgentBox\AgentBox.exe"),
+            sandbox_url_handler_command_value(r"E:\Projects\AgentBox\AgentBox.exe"),
             r#""E:\Projects\AgentBox\AgentBox.exe" "%1""#
         );
         let with_prof = build_bound_chrome_launch_args(
