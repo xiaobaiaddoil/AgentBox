@@ -193,7 +193,7 @@ fn notify_sync_side_notes(res: &sandboxie::SyncResult) -> ExitCode {
         winapi::show_message_box(
             "AgentBox - 部分影子目录被占用或状态未知",
             &format!(
-                "Sandboxie.ini 已更新，但以下沙盒仍在运行或状态未知，旧影子目录未移入隔离区：\n{}\n\n请先关闭这些沙盒窗口，再点一次「一键同步托管配置」。",
+                "Sandboxie.ini 已更新，但以下沙盒仍在运行或状态未知，旧影子目录未移入隔离区：\n{}\n\n请先关闭这些沙盒窗口，再点一次右上角「同步配置」。",
                 res.locked_boxes.join(", ")
             ),
             "warning",

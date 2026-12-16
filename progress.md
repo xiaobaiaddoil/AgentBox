@@ -936,3 +936,41 @@
   - `README.md`: 同步 Codex 最新隔离与共享路径表。
   - `progress.md`: 追加本轮审查修复与验证记录。
 - 回滚方式：可通过 `git revert <commit_sha>` 安全回退本地提交（本轮仅本地提交，未执行 `git push`）。
+
+
+## 2026-12-16 - Task: 彻底移除代理功能并按 Less-is-More 重构三标签页极简 UI（分支 `refactor/no-proxy-less-is-more-ui`）
+
+### What was done
+- **Codex（`gpt-6.3-astra`，`high` 思考度）架构设计与分阶段落地**：
+  - **阶段 1（设计）**：由 Codex 以只读模式产出完整架构设计，确认零代理清理边界、`AGENTBOX_REG_KEY` 保留、位掩码兼容及 4 → 3 标签页 Less-is-More 交互规范。
+  - **阶段 2A（彻底去除全部代理与中继逻辑，提交 `68dc0d6`）**：
+    - `src/config.rs`：删除 `enable_local_relay` / `local_relay_port` 及默认函数，依赖 `serde` 默认忽略未知字段实现旧 `config.json` 无损加载与保存自动清理；
+    - `src/winapi.rs`、`src/sandboxie.rs`、`src/main.rs`：删除宿主机 WinINET 代理探测、中继 TCP 探活、RegHive `ProxyEnable`/`ProxyServer`/`ManagedRelayActive` 读写、`--apply-relay-proxy` / `apply-relay-proxy-in-box` CLI 入口，以及 GUI/CLI/`codex login` 全部代理环境变量与参数注入；保留 `AGENTBOX_REG_KEY = r"Software\AgentBox"` 供 `BoundChromeExe`/`BoundChromeProfile` 使用，并保持 `PREPARE_BIT_CHROME_FAILED = 1 << 1` / `PREPARE_BIT_WINCRED_FAILED = 1 << 2` 位值不变；新增 5 项零代理回归与旧配置兼容单元测试（`+118 / -790` 行）。
+  - **阶段 2B（Less-is-More 三标签页 UI 重构）**：
+    - `src/ui.rs`：将原 4 标签页收敛为 **「工作台 / 账号 / 管理」** 3 标签页（净减 **906 行**）：
+      - **工作台**：左侧 236px 沙盒列表 + 右侧当前沙盒操作面板（状态、`更多 ▾` 次级菜单、Chrome/Codex 身份绑定及仅变更时启用的 `应用` 按钮、GUI/CLI 启动行；被登录占用时完整锁定）；
+      - **账号**：合并 4 种账号添加入口为单一 `+ 添加账号` **内联面板**（`AddAccountMode { Login, Host, File, Box }`，非弹窗以保证 1.5s 后台登录轮询持续运行），移除冗余 Google×Codex 组合矩阵，默认折叠 `Chrome Profiles` 与 `Chrome 扩展同步`；
+      - **管理**：合并沙盒新建/纳管/编辑、单行 `Agent 预设`（可展开编辑路径）、行内 `[移除]` 的共享/冲突目录（发现不安全目录自动展开），以及默认折叠的 `运行选项` / `基础路径` / `宿主机协议辅助` 与底部 `打开 Sandboxie` 按钮；
+      - 完整保留全部 P0-01 ~ P0-06 安全与状态机不变量，新增 8 项 UI 回归测试（含 `960×650` 与 `1140×760` 双窗口无头 `egui` 布局无重叠校验）。
+  - **阶段 3（全量审查与文案一致性收口）**：同步更新 `src/main.rs` 与 `src/sandboxie.rs` 中指向旧页签/旧按钮（「适配 Agent 预设」「沙盒与规则」「工具与系统」「一键同步托管配置」）的全部用户提示文案，使其与新 UI（「管理」「同步配置」）100% 一致。
+- **文档、记忆与发布产物**：同步更新 `README.md`、`docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/notes/2026-12-16-no-proxy-less-is-more-ui.md`、`.agents/memory/INDEX.md`，并重新编译部署根目录 `AgentBox.exe`。
+
+### Testing
+- `cargo test`：**88 passed; 0 failed**（0.98s；涵盖 5 项零代理/旧配置兼容测试与 10 项 UI 状态机/双窗口无头布局回归测试）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**0 errors; 0 warnings**。
+- 静态残留扫描（`src/*.rs`）：生产代码代理相关符号与旧页签文案均为 **0 命中**（仅保留 5 行单元测试验证旧 `config.json` 字段兼容性）。
+- `git diff --check`：**0 异常**。
+- `cargo build --release --target-dir target\release_stage`：**0 errors; 0 warnings**（32.33s）；部署至根目录 `AgentBox.exe`（`5,181,952` bytes），SHA-256 = `F277A91FB91584204EEB6BF554F0E80F4440314A4CEE1C91A17A03CCFA11F7EC`（与构建源逐字节校验一致）。
+- **验证缺口说明**：当前会话运行在 Sandboxie 沙盒环境中，未在宿主机真实桌面环境实测 GUI 视觉渲染、UAC 提权同步 `Sandboxie.ini`、实机 `codex login` 浏览器回调与跨沙盒交互，需用户在宿主机双击根目录新 `AgentBox.exe` 按验收清单复核。
+
+### Notes
+- 改动文件清单：
+  - `src/config.rs`：移除本地中继配置字段，保持旧 `config.json` 兼容。
+  - `src/winapi.rs`：移除 WinINET 代理读取与写入逻辑，保留 `AGENTBOX_REG_KEY` 供 Chrome 绑定使用。
+  - `src/sandboxie.rs`：移除中继探测/代理注入逻辑、新增 5 项零代理与兼容性单测，并同步 9 处用户提示文案为新页签/按钮名。
+  - `src/main.rs`：移除代理相关 CLI 子命令与参数，并同步 1 处影子迁移弹窗按钮文案。
+  - `src/ui.rs`：按 Less-is-More 重构为「工作台 / 账号 / 管理」3 标签页极简界面并新增 8 项 UI 回归测试（净减 906 行）。
+  - `README.md` & `docs/ARCHITECTURE_AND_GUIDE.md`：更新零代理边界、3 标签页界面说明与宿主机验收清单。
+  - `.agents/memory/notes/2026-12-16-no-proxy-less-is-more-ui.md` & `.agents/memory/INDEX.md`：记录零代理边界与 Less-is-More UI 架构约定。
+  - `progress.md`：追加本轮重构、审查与部署验证记录。
+- 回滚方式：当前所有改动均在独立本地分支 `refactor/no-proxy-less-is-more-ui`（未推送远端、未合并 `main`），可随时 `git checkout main` 切回原主线，或 `git revert` 对应提交。

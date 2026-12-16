@@ -17,12 +17,20 @@ enum ActiveTab {
     Launch,
     AuthCenter,
     ManageBoxes,
-    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddAccountMode {
+    Login,
+    Host,
+    File,
+    Box,
 }
 
 struct SnapshotPayload {
     cfg: AppConfig,
     snapshot: SandboxSnapshot,
+    login_ready_boxes: Vec<String>,
     chrome_profiles: Vec<ChromeProfileInfo>,
     chrome_extensions: Vec<ChromeExtensionInfo>,
     chrome_external_ext_ids: Vec<String>,
@@ -51,10 +59,10 @@ const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(243, 244, 246);
 const TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(196, 203, 214);
 const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(142, 152, 170);
 const ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(37, 99, 235);
-const ACCENT_INDIGO: egui::Color32 = egui::Color32::from_rgb(79, 70, 229);
 const ACCENT_TEAL: egui::Color32 = egui::Color32::from_rgb(13, 148, 136);
-const ACCENT_GREEN: egui::Color32 = egui::Color32::from_rgb(5, 150, 105);
 const ACCENT_AMBER: egui::Color32 = egui::Color32::from_rgb(180, 83, 9);
+const WARNING_TEXT: egui::Color32 = egui::Color32::from_rgb(253, 204, 120);
+const ERROR_TEXT: egui::Color32 = egui::Color32::from_rgb(255, 151, 151);
 const ACCENT_RED: egui::Color32 = egui::Color32::from_rgb(153, 27, 27);
 
 #[derive(Debug, Clone)]
@@ -345,6 +353,7 @@ pub struct BoxManagerApp {
     host_accounts: HashMap<String, String>,
     sandboxes: Vec<SandboxInfo>,
     unmanaged_boxes: Vec<String>,
+    login_ready_boxes: Vec<String>,
     chrome_profiles: Vec<ChromeProfileInfo>,
     chrome_extensions: Vec<ChromeExtensionInfo>,
     chrome_external_ext_ids: Vec<String>,
@@ -360,6 +369,7 @@ pub struct BoxManagerApp {
     edit_color_hex: String,
 
     // Codex auth vault & host switcher state
+    add_account_mode: Option<AddAccountMode>,
     new_codex_profile_id: String,
     import_codex_from_box: String,
     host_codex_profile_sel: String,
@@ -375,15 +385,13 @@ pub struct BoxManagerApp {
     create_box_name: String,
     create_box_color: String,
 
-    // Shared dirs & conflict DLL dirs state
-    selected_proj_dir: Option<usize>,
-    selected_conflict_dir: Option<usize>,
+    show_create: bool,
+    show_adopt: bool,
 
-    // Paths tab state
+    // Basic paths
     path_sbie_dir: String,
     path_root_dir: String,
     path_chrome_exe: String,
-    path_protect_install_dirs: bool,
     antigravity_protocol_blocked: bool,
 
     // Async worker & polling state
@@ -412,12 +420,11 @@ impl BoxManagerApp {
         let is_admin = winapi::is_admin();
 
         let mut cfg = AppConfig::load(&cfg_path, None);
-        if !in_sandbox && cfg.managed_boxes.is_none() && cfg.load_error.is_none() {
-            if let Ok(lines) = sandboxie::read_ini_lines_auto(&cfg.ini_path()) {
-                sandboxie::ensure_managed_boxes_migrated(&mut cfg, &cfg_path, &lines);
-            }
+        if !in_sandbox && cfg.managed_boxes.is_none() && cfg.load_error.is_none()
+            && let Ok(lines) = sandboxie::read_ini_lines_auto(&cfg.ini_path())
+        {
+            sandboxie::ensure_managed_boxes_migrated(&mut cfg, &cfg_path, &lines);
         }
-        let (tx, rx) = mpsc::channel();
 
         let initial_modal = if let Some(ref err) = cfg.load_error {
             ModalState::Alert {
@@ -433,12 +440,22 @@ impl BoxManagerApp {
             Ok(None) => (None, LoginState::Waiting),
             Err(e) => (None, LoginState::Invalid(e)),
         };
-        let mut app = Self {
+        let mut app = Self::initial(cfg, cfg_path, in_sandbox, is_admin);
+        app.pending_vault_codex_login = pending_vault_codex_login;
+        app.login_state = login_state;
+        app.modal = initial_modal;
+        app.antigravity_protocol_blocked = winapi::is_antigravity_protocol_blocked();
+        app.spawn_refresh(&cc.egui_ctx, true);
+        app
+    }
+
+    fn initial(cfg: AppConfig, cfg_path: PathBuf, in_sandbox: bool, is_admin: bool) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
             path_sbie_dir: cfg.sandboxie_dir.clone(),
             path_root_dir: cfg.sandbox_root_dir.clone(),
             path_chrome_exe: cfg.chrome_exe.clone(),
-            path_protect_install_dirs: cfg.protect_install_dirs,
-            antigravity_protocol_blocked: winapi::is_antigravity_protocol_blocked(),
+            antigravity_protocol_blocked: false,
             cfg,
             cfg_path,
             in_sandbox,
@@ -447,6 +464,7 @@ impl BoxManagerApp {
             host_accounts: HashMap::new(),
             sandboxes: Vec::new(),
             unmanaged_boxes: Vec::new(),
+            login_ready_boxes: Vec::new(),
             chrome_profiles: Vec::new(),
             chrome_extensions: Vec::new(),
             chrome_external_ext_ids: Vec::new(),
@@ -458,20 +476,21 @@ impl BoxManagerApp {
             edit_target_box: String::new(),
             edit_new_name: String::new(),
             edit_color_hex: "#00cc66".to_string(),
+            add_account_mode: None,
             new_codex_profile_id: String::new(),
             import_codex_from_box: String::new(),
             host_codex_profile_sel: String::new(),
             vault_login_chrome_prof: String::new(),
-            pending_vault_codex_login,
-            login_state,
+            pending_vault_codex_login: None,
+            login_state: LoginState::Waiting,
             wait_since: 0,
             launch_chrome_profile_sel: String::new(),
             launch_codex_profile_sel: String::new(),
             launch_synced_box: None,
             create_box_name: String::new(),
             create_box_color: "#00cc66".to_string(),
-            selected_proj_dir: None,
-            selected_conflict_dir: None,
+            show_create: false,
+            show_adopt: false,
             tx,
             rx,
             config_epoch: 0,
@@ -484,10 +503,8 @@ impl BoxManagerApp {
             pending_refresh: None,
             last_poll_at: Instant::now() - Duration::from_secs(10),
             status_text: "正在加载沙盒与 Agent 预设状态...".to_string(),
-            modal: initial_modal,
-        };
-        app.spawn_refresh(&cc.egui_ctx, true);
-        app
+            modal: ModalState::None,
+        }
     }
 
     fn bump_config_epoch(&mut self) {
@@ -521,12 +538,18 @@ impl BoxManagerApp {
         thread::spawn(move || {
             let guard = WorkerPanicGuard::new(tx, ctx_clone, true, "刷新沙盒状态");
             let mut cfg = AppConfig::load_with_backup(&cfg_path, None, false);
-            if !winapi::is_in_sandbox() && cfg.managed_boxes.is_none() && cfg.load_error.is_none() {
-                if let Ok(lines) = sandboxie::read_ini_lines_auto(&cfg.ini_path()) {
-                    sandboxie::ensure_managed_boxes_migrated(&mut cfg, &cfg_path, &lines);
-                }
+            if !winapi::is_in_sandbox() && cfg.managed_boxes.is_none() && cfg.load_error.is_none()
+                && let Ok(lines) = sandboxie::read_ini_lines_auto(&cfg.ini_path())
+            {
+                sandboxie::ensure_managed_boxes_migrated(&mut cfg, &cfg_path, &lines);
             }
             let snapshot = sandboxie::get_sandbox_snapshot(&cfg);
+            // Cache isolation checks off the UI thread. Login rechecks rules and PIDs.
+            let login_ready_boxes = snapshot.managed.iter()
+                .filter(|s| cfg.is_agent_enabled("codex") && cfg.is_box_managed(&s.name))
+                .filter(|s| sandboxie::check_gpt_auth_isolation_error(&cfg, &s.name).is_none())
+                .map(|s| s.name.clone())
+                .collect();
             let chrome_profiles = crate::config::list_chrome_profiles(&cfg.user_home);
             let chrome_extensions = crate::config::list_chrome_extensions(
                 &cfg.user_home,
@@ -541,6 +564,7 @@ impl BoxManagerApp {
                 payload: Box::new(SnapshotPayload {
                     cfg,
                     snapshot,
+                    login_ready_boxes,
                     chrome_profiles,
                     chrome_extensions,
                     chrome_external_ext_ids,
@@ -631,6 +655,7 @@ impl BoxManagerApp {
         self.host_accounts = payload.snapshot.host_accounts;
         self.sandboxes = payload.snapshot.managed;
         self.unmanaged_boxes = payload.snapshot.unmanaged_names;
+        self.login_ready_boxes = payload.login_ready_boxes;
         self.chrome_profiles = payload.chrome_profiles;
         self.chrome_extensions = payload.chrome_extensions;
         self.chrome_external_ext_ids = payload.chrome_external_ext_ids;
@@ -650,7 +675,6 @@ impl BoxManagerApp {
                 .host_codex_auth_profile
                 .clone()
                 .filter(|id| self.codex_auth_profiles.iter().any(|p| &p.id == id))
-                .or_else(|| self.codex_auth_profiles.first().map(|p| p.id.clone()))
                 .unwrap_or_default();
         }
         if self.import_codex_from_box.is_empty()
@@ -681,12 +705,8 @@ impl BoxManagerApp {
             self.selected_box = self.sandboxes.first().map(|s| s.name.clone());
         }
 
-        if self.edit_target_box.is_empty()
-            || !self.sandboxes.iter().any(|s| s.name == self.edit_target_box)
-        {
-            if let Some(sel) = self.selected_box.clone() {
-                self.load_box_into_editor(&sel);
-            }
+        if !self.sandboxes.iter().any(|s| s.name == self.edit_target_box) {
+            self.edit_target_box.clear();
         } else if sync_path_fields {
             let cur = self.edit_target_box.clone();
             self.load_box_into_editor(&cur);
@@ -696,7 +716,6 @@ impl BoxManagerApp {
             self.path_sbie_dir = self.cfg.sandboxie_dir.clone();
             self.path_root_dir = self.cfg.sandbox_root_dir.clone();
             self.path_chrome_exe = self.cfg.chrome_exe.clone();
-            self.path_protect_install_dirs = self.cfg.protect_install_dirs;
             self.launch_synced_box = None;
         }
     }
@@ -712,9 +731,9 @@ impl BoxManagerApp {
     fn format_codex_binding_label(&self, binding: &str) -> String {
         let trimmed = binding.trim();
         if trimmed.is_empty() {
-            "(沙盒独立管理 / 不托管)".to_string()
+            "沙盒独立".to_string()
         } else if trimmed == sandboxie::CODEX_AUTH_BIND_HOST {
-            "同步宿主机当前认证 (@host)".to_string()
+            "宿主机快照 (@host)".to_string()
         } else {
             self.codex_auth_profiles
                 .iter()
@@ -738,9 +757,7 @@ impl BoxManagerApp {
                         } else if self.status_text == "正在加载沙盒与 Agent 预设状态..."
                             || self.status_text.starts_with("Sandboxie.ini 读取失败")
                         {
-                            self.status_text =
-                                "就绪：选择沙盒即可组合 Google × Codex 认证并一键启动工具。"
-                                    .to_string();
+                            self.status_text = "就绪".into();
                         }
                         if let Some(pending_sync) = self.pending_refresh.take() {
                             self.spawn_refresh(ctx, pending_sync);
@@ -815,12 +832,12 @@ impl BoxManagerApp {
                     {
                         self.finish_login(ctx, true);
                     } else {
-                        if let Some((box_n, acc)) = newly_logged_codex {
-                            if self.pending_vault_codex_login.is_none() {
-                                self.status_text = format!(
-                                    "检测到沙盒 [{box_n}] 已完成 Codex 登录 ({acc})，可在「账号与认证」提取入库。"
-                                );
-                            }
+                        if let Some((box_n, acc)) = newly_logged_codex
+                            && self.pending_vault_codex_login.is_none()
+                        {
+                            self.status_text = format!(
+                                "检测到沙盒 [{box_n}] 已完成 Codex 登录 ({acc})，可在「账号」页导入。"
+                            );
                         }
                         if let Some(pending_sync) = self.pending_refresh.take() {
                             self.spawn_refresh(ctx, pending_sync);
@@ -859,6 +876,7 @@ impl BoxManagerApp {
                     self.status_text = session.status_note.clone();
                     self.wait_since = session.started_at;
                     self.login_state = LoginState::Waiting;
+                    self.add_account_mode = None;
                     self.pending_vault_codex_login = Some(*session);
                 }
                 WorkerEvent::LoginFinished { message, restore_error, import_failed } => {
@@ -908,16 +926,25 @@ impl BoxManagerApp {
                     self.status_text = status;
                     let mut bumped_epoch = false;
                     if let Some(new_cfg) = updated_cfg {
+                        if let Some(name) = &self.launch_synced_box
+                            && self.cfg.get_box_codex_auth_profile(name) != new_cfg.get_box_codex_auth_profile(name)
+                        {
+                            self.launch_codex_profile_sel = new_cfg.get_box_codex_auth_profile(name)
+                                .unwrap_or_default().to_string();
+                        }
                         self.cfg = *new_cfg;
                         self.bump_config_epoch();
                         bumped_epoch = true;
-                        self.launch_synced_box = None;
+                        if sync_path_fields {
+                            self.launch_synced_box = None;
+                        }
                     }
                     if let Some(target) = select_box {
-                        self.pending_select_box = Some(target.clone());
-                        self.edit_target_box = target;
+                        self.pending_select_box = Some(target);
+                        self.edit_target_box.clear();
                     }
                     if clear_create_name {
+                        self.show_create = false;
                         self.create_box_name.clear();
                     }
                     if let Some((title, message)) = alert {
@@ -961,18 +988,16 @@ impl BoxManagerApp {
             };
             return;
         }
-        if box_name.is_some_and(|b| self.login_occupies(b))
-            || (action == "sync-all" && self.pending_vault_codex_login.is_some())
-        {
+        if self.pending_vault_codex_login.is_some() {
             self.status_text = "当前有沙盒正被 Codex 登录占用，请先在顶部恢复栏完成或取消登录。".to_string();
             return;
         }
 
-        if let Ok(home) = std::env::var("USERPROFILE") {
-            if !home.trim().is_empty() && self.cfg.user_home != home {
-                self.bump_config_epoch();
-                self.cfg.user_home = home;
-            }
+        if let Ok(home) = std::env::var("USERPROFILE")
+            && !home.trim().is_empty() && self.cfg.user_home != home
+        {
+            self.bump_config_epoch();
+            self.cfg.user_home = home;
         }
         if let Err(e) = self.cfg.save(&self.cfg_path) {
             self.status_text = e;
@@ -1262,7 +1287,7 @@ impl BoxManagerApp {
     }
 
     fn trigger_sync_all(&mut self, ctx: &egui::Context) {
-        if self.is_config_locked() || self.reject_if_in_sandbox("一键同步托管配置") {
+        if self.is_config_locked() || self.reject_if_in_sandbox("同步配置") {
             return;
         }
         if self.pending_vault_codex_login.is_some() {
@@ -1619,14 +1644,14 @@ impl BoxManagerApp {
         if self.is_config_locked() || self.reject_if_in_sandbox("修改 Chrome Profile 绑定") {
             return;
         }
-        if let Some(ref p) = profile {
-            if !sandboxie::is_valid_chrome_profile_dir(p) {
-                self.modal = ModalState::Alert {
-                    title: "非法 Chrome Profile 名称".to_string(),
-                    message: format!("拒绝保存含非法字符的 Chrome Profile 目录名: {p}"),
-                };
-                return;
-            }
+        if let Some(ref p) = profile
+            && !sandboxie::is_valid_chrome_profile_dir(p)
+        {
+            self.modal = ModalState::Alert {
+                title: "非法 Chrome Profile 名称".to_string(),
+                message: format!("拒绝保存含非法字符的 Chrome Profile 目录名: {p}"),
+            };
+            return;
         }
         if !winapi::is_sbie_service_running() {
             self.modal = ModalState::ConfirmStartSbieSvc;
@@ -1692,7 +1717,7 @@ impl BoxManagerApp {
     }
 
     fn trigger_start_vault_codex_login(&mut self, ctx: &egui::Context) {
-        if self.is_busy || self.reject_if_in_sandbox("登录新增 Codex 账号") {
+        if self.is_config_locked() || self.reject_if_in_sandbox("登录新增 Codex 账号") {
             return;
         }
         if !winapi::is_sbie_service_running() {
@@ -1771,7 +1796,7 @@ impl BoxManagerApp {
             let err_msg = e.clone();
             ui.add_enabled_ui(!self.is_config_locked() && !self.in_sandbox, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(ACCENT_RED, format!("登录恢复失败：{err_msg}"));
+                    ui.colored_label(ERROR_TEXT, format!("登录恢复失败：{err_msg}"));
                     if ui.button("清理无效记录").clicked() {
                         match sandboxie::clear_invalid_pending_login(&self.cfg) {
                             Ok(()) => {
@@ -1799,7 +1824,7 @@ impl BoxManagerApp {
             ui.horizontal_wrapped(|ui| {
                 let cancel = match &self.login_state {
                     LoginState::Interrupted => {
-                        ui.colored_label(ACCENT_RED, format!("[{name}] 存在未完成的 Codex 登录"));
+                        ui.colored_label(ERROR_TEXT, format!("[{name}] 存在未完成的 Codex 登录"));
                         if ui.button("重新接管检测").clicked() {
                             self.wait_since = sandboxie::login_timestamp();
                             self.login_state = LoginState::Waiting;
@@ -1807,7 +1832,7 @@ impl BoxManagerApp {
                         "尝试恢复并清理"
                     }
                     LoginState::RestoreFailed(e) => {
-                        ui.colored_label(ACCENT_RED, format!("[{name}] {e}"));
+                        ui.colored_label(ERROR_TEXT, format!("[{name}] {e}"));
                         if ui
                             .button("强制清理恢复记录")
                             .on_hover_text("若原沙盒配置已变更或备份丢失导致无法自动还原，可清理本地恢复记录以解除占用锁")
@@ -1836,7 +1861,7 @@ impl BoxManagerApp {
                     LoginState::Waiting => {
                         let now = sandboxie::login_timestamp();
                         if now.saturating_sub(self.wait_since) >= 600 {
-                            ui.colored_label(ACCENT_RED, format!("[{name}] 登录等待超时（10 分钟）"));
+                            ui.colored_label(ERROR_TEXT, format!("[{name}] 登录等待超时（10 分钟）"));
                             if ui.button("继续等待").clicked() {
                                 self.wait_since = now;
                             }
@@ -1864,14 +1889,14 @@ impl BoxManagerApp {
         if self.is_config_locked() || self.reject_if_in_sandbox("切换沙盒 Codex 认证档案") {
             return;
         }
-        if let Some(ref b) = binding {
-            if !sandboxie::is_valid_codex_auth_binding(b) {
-                self.modal = ModalState::Alert {
-                    title: "非法 Codex 认证档案名".to_string(),
-                    message: format!("拒绝保存非法 Codex 认证绑定值: {b}"),
-                };
-                return;
-            }
+        if let Some(ref b) = binding
+            && !sandboxie::is_valid_codex_auth_binding(b)
+        {
+            self.modal = ModalState::Alert {
+                title: "非法 Codex 认证档案名".to_string(),
+                message: format!("拒绝保存非法 Codex 认证绑定值: {b}"),
+            };
+            return;
         }
         self.change_binding(ctx, box_name, BindingChange::Codex(binding));
     }
@@ -1959,11 +1984,11 @@ impl BoxManagerApp {
         if self.is_config_locked() || self.reject_if_in_sandbox("导入 Codex 认证档案") {
             return;
         }
-        if let CodexImportSource::Box(ref box_name) = source {
-            if self.login_occupies(box_name) {
-                self.status_text = format!("沙盒 [{box_name}] 正在被 Codex 登录占用，请先完成或取消登录。");
-                return;
-            }
+        if let CodexImportSource::Box(ref box_name) = source
+            && self.login_occupies(box_name)
+        {
+            self.status_text = format!("沙盒 [{box_name}] 正在被 Codex 登录占用，请先完成或取消登录。");
+            return;
         }
         let trimmed = profile_id.trim().to_string();
         if !trimmed.is_empty() && !sandboxie::is_valid_codex_profile_id(&trimmed) {
@@ -2027,7 +2052,10 @@ impl BoxManagerApp {
     }
 
     fn trigger_delete_codex_profile(&mut self, ctx: &egui::Context, profile_id: String) {
-        if self.is_config_locked() || self.reject_if_in_sandbox("删除 Codex 认证档案") {
+        if self.is_config_locked()
+            || self.pending_vault_codex_login.is_some()
+            || self.reject_if_in_sandbox("删除 Codex 认证档案")
+        {
             return;
         }
         if let Some(ref err) = self.cfg.load_error {
@@ -2213,1577 +2241,840 @@ impl eframe::App for BoxManagerApp {
             ctx.request_repaint_after(Duration::from_millis(1500));
         }
 
-        // Footer
-        egui::TopBottomPanel::bottom("footer")
-            .frame(
-                egui::Frame::NONE
-                    .fill(BG_SURFACE)
-                    .inner_margin(egui::Margin::symmetric(16, 8))
-                    .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let right_text = if self.in_sandbox {
-                        "环境: 沙盒内(受限)"
-                    } else if self.is_admin {
-                        "权限: 管理员 (建议普通权限)"
-                    } else {
-                        "AgentBox v2.0.0 · Sandboxie-Plus"
-                    };
-                    let max_left = (ui.available_width() - 240.0).max(200.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(max_left, 18.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            if self.is_busy {
-                                ui.spinner();
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&self.busy_label)
-                                            .color(egui::Color32::from_rgb(251, 191, 36))
-                                            .strong()
-                                            .size(12.0),
-                                    )
-                                    .truncate(),
-                                );
-                            } else {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&self.status_text)
-                                            .color(egui::Color32::from_rgb(147, 197, 253))
-                                            .size(12.0),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                        },
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(right_text)
-                                .color(TEXT_MUTED)
-                                .size(11.5),
-                        );
-                    });
-                });
-            });
-
-        // Header
-        egui::TopBottomPanel::top("header")
-            .frame(
-                egui::Frame::NONE
-                    .fill(BG_BASE)
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
-            )
-            .show(ctx, |ui| {
-                if self.in_sandbox {
-                    warning_banner(
-                        ui,
-                        egui::Color32::from_rgb(127, 29, 29),
-                        egui::Color32::from_rgb(239, 68, 68),
-                        egui::Color32::from_rgb(254, 202, 202),
-                        "警告：当前 AgentBox 运行在沙盒内部！无法修改宿主机 Sandboxie.ini 或认证档案，请从宿主机直接双击 AgentBox.exe。",
-                    );
-                    ui.add_space(6.0);
-                }
-
-                self.login_banner(ctx, ui);
-                if let Some(e) = &self.ini_read_error {
-                    ui.colored_label(ACCENT_RED, format!("Sandboxie.ini 读取失败：{e}"));
-                }
-                if let Some(e) = &self.last_reload_error {
-                    ui.colored_label(ACCENT_AMBER, format!("上次重载失败，需重载 Sandboxie：{e}"));
-                }
-                if let Some(ref err) = self.cfg.load_error.clone() {
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgb(127, 29, 29))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(239, 68, 68)))
-                        .corner_radius(8.0)
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(err)
-                                        .color(egui::Color32::from_rgb(254, 202, 202))
-                                        .size(12.0),
-                                );
-                                if styled_btn_enabled(
-                                    ui,
-                                    "重置为默认配置",
-                                    ACCENT_RED,
-                                    !self.in_sandbox && !self.is_config_locked(),
-                                )
-                                .clicked()
-                                {
-                                    self.modal = ModalState::ConfirmResetCorruptConfig;
-                                }
-                            });
-                        });
-                    ui.add_space(6.0);
-                }
-
-                let total_issues: usize = self.sandboxes.iter().map(|s| s.issue_count()).sum();
-                let running_boxes = self.sandboxes.iter().filter(|s| s.running_pids > 0).count();
-                let total_boxes = self.sandboxes.len();
-                let enabled_names: Vec<&str> = BUILTIN_PRESETS
-                    .iter()
-                    .filter(|p| self.cfg.is_agent_enabled(p.id))
-                    .map(|p| p.short_name)
-                    .collect();
-
-                egui::Frame::NONE
-                    .fill(BG_SURFACE)
-                    .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(10.0)
-                    .inner_margin(egui::Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("AgentBox")
-                                            .size(18.5)
-                                            .strong()
-                                            .color(egui::Color32::WHITE),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new("多账号 AI Agent 沙箱工作台")
-                                            .size(13.0)
-                                            .color(TEXT_MUTED),
-                                    );
-                                });
-                                ui.add_space(3.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    pill_badge(
-                                        ui,
-                                        &format!("运行中 {running_boxes}/{total_boxes}"),
-                                        if running_boxes > 0 {
-                                            egui::Color32::from_rgb(6, 78, 59)
-                                        } else {
-                                            BG_ELEVATED
-                                        },
-                                        if running_boxes > 0 {
-                                            egui::Color32::from_rgb(110, 231, 183)
-                                        } else {
-                                            TEXT_MUTED
-                                        },
-                                    );
-                                    pill_badge(
-                                        ui,
-                                        &format!("预设: {}", enabled_names.join(" · ")),
-                                        BG_ELEVATED,
-                                        egui::Color32::from_rgb(147, 197, 253),
-                                    );
-                                });
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.add_enabled_ui(!self.is_busy, |ui| {
-                                    if styled_btn(ui, "Sandboxie", BG_BTN_SUBTLE)
-                                        .on_hover_text("打开 Sandboxie-Plus 控制面板 (SandMan.exe)")
-                                        .clicked()
-                                    {
-                                        self.launch_sandman();
-                                    }
-                                    ui.add_space(4.0);
-                                    if styled_btn(ui, "刷新", BG_BTN_SUBTLE).clicked() {
-                                        self.spawn_refresh(ctx, true);
-                                        self.status_text =
-                                            "正在刷新托管沙盒列表、认证档案与运行状态...".to_string();
-                                    }
-                                    ui.add_space(4.0);
-                                    let (sync_label, sync_fill) = if self.cfg.load_error.is_some() {
-                                        ("配置文件异常".into(), ACCENT_RED)
-                                    } else if self.ini_read_error.is_some() {
-                                        ("Sandboxie.ini 读取失败".into(), ACCENT_RED)
-                                    } else if self.last_reload_error.is_some() {
-                                        ("重新同步并重载".into(), ACCENT_AMBER)
-                                    } else if total_boxes == 0 {
-                                        ("同步托管配置".into(), BG_BTN_SUBTLE)
-                                    } else if total_issues > 0 {
-                                        (
-                                            format!("一键同步托管配置 ({total_issues})"),
-                                            ACCENT_AMBER,
-                                        )
-                                    } else {
-                                        ("配置已同步 · 重新同步".to_string(), ACCENT_GREEN)
-                                    };
-                                    if styled_btn_enabled(
-                                        ui,
-                                        &sync_label,
-                                        sync_fill,
-                                        !self.is_config_locked()
-                                            && self.ini_read_error.is_none()
-                                            && self.cfg.load_error.is_none()
-                                            && self.pending_vault_codex_login.is_none(),
-                                    )
-                                    .on_hover_text("同步所有托管沙盒的 Sandboxie.ini 隔离/共享规则、无损迁出旧影子并重载驱动")
-                                    .clicked()
-                                    {
-                                        self.trigger_sync_all(ctx);
-                                    }
-                                });
-                            });
-                        });
-                    });
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    tab_btn_badge(
-                        ui,
-                        &mut self.active_tab,
-                        ActiveTab::Launch,
-                        "工作台",
-                        if total_boxes > 0 {
-                            Some(format!("{total_boxes}"))
-                        } else {
-                            None
-                        },
-                    );
-                    tab_btn_badge(
-                        ui,
-                        &mut self.active_tab,
-                        ActiveTab::AuthCenter,
-                        "账号与认证",
-                        if self.pending_vault_codex_login.is_some() {
-                            Some("登录中".to_string())
-                        } else if !self.codex_auth_profiles.is_empty() {
-                            Some(format!("{}", self.codex_auth_profiles.len()))
-                        } else {
-                            None
-                        },
-                    );
-                    tab_btn_badge(
-                        ui,
-                        &mut self.active_tab,
-                        ActiveTab::ManageBoxes,
-                        "沙盒与规则",
-                        if !self.unmanaged_boxes.is_empty() {
-                            Some(format!("+{}", self.unmanaged_boxes.len()))
-                        } else {
-                            None
-                        },
-                    );
-                    tab_btn_badge(
-                        ui,
-                        &mut self.active_tab,
-                        ActiveTab::Settings,
-                        "工具与系统",
-                        Some(format!("{}/{}", enabled_names.len(), BUILTIN_PRESETS.len())),
-                    );
-                });
-            });
-
-        // Main Content
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(BG_BASE)
-                    .inner_margin(egui::Margin::symmetric(16, 6)),
-            )
-            .show(ctx, |ui| match self.active_tab {
-                ActiveTab::Launch => self.ui_tab_launch(ctx, ui),
-                ActiveTab::AuthCenter => self.ui_tab_auth_center(ctx, ui),
-                ActiveTab::ManageBoxes => self.ui_tab_manage(ctx, ui),
-                ActiveTab::Settings => self.ui_tab_settings(ctx, ui),
-            });
-
-        self.ui_modals(ctx);
+        self.render(ctx);
     }
 }
 
 impl BoxManagerApp {
-    fn ui_tab_launch(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
-            .id_salt("launch_workbench_main_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if self.is_admin {
-                    warning_banner(
-                        ui,
-                        egui::Color32::from_rgb(113, 63, 18),
-                        egui::Color32::from_rgb(245, 158, 11),
-                        egui::Color32::from_rgb(254, 243, 199),
-                        "提示：当前 AgentBox 以管理员权限运行，直接启动的沙盒进程会继承管理员令牌。建议日常以普通权限打开（修改配置时自动按需 UAC 提权）。",
-                    );
-                    ui.add_space(6.0);
-                }
-
-                // 1. Compact Host Status Bar (wrapping-safe, zero overlap)
+    fn render(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("footer")
+            .frame(
                 egui::Frame::NONE
                     .fill(BG_SURFACE)
-                    .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            pill_badge(
-                                ui,
-                                "宿主机",
-                                egui::Color32::from_rgb(30, 58, 138),
-                                egui::Color32::from_rgb(191, 219, 254),
-                            );
-                            let host_ag = self
-                                .host_accounts
-                                .get("antigravity")
-                                .map(String::as_str)
-                                .unwrap_or("未登录");
-                            let host_codex = self
-                                .host_accounts
-                                .get("codex")
-                                .map(String::as_str)
-                                .unwrap_or("未登录");
-                            ui.label(
-                                egui::RichText::new(format!("AG: {host_ag}"))
-                                    .size(12.0)
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.label(egui::RichText::new("·").color(TEXT_MUTED));
-                            ui.label(
-                                egui::RichText::new(format!("Codex: {host_codex}"))
-                                    .size(12.0)
-                                    .color(egui::Color32::from_rgb(94, 234, 212)),
-                            );
-                            if let Some(ref hp) = self.cfg.host_codex_auth_profile {
-                                pill_badge(
-                                    ui,
-                                    &format!("档案: {hp}"),
-                                    egui::Color32::from_rgb(19, 78, 74),
-                                    egui::Color32::from_rgb(153, 246, 228),
-                                );
-                            }
-                            ui.add_space(8.0);
-                            if ui.small_button("宿主机 / 认证中心").clicked() {
-                                self.active_tab = ActiveTab::AuthCenter;
-                            }
-                            if ui.small_button("+ 新建沙盒").clicked() {
-                                self.active_tab = ActiveTab::ManageBoxes;
-                            }
-                        });
-                    });
-
-                ui.add_space(8.0);
-
-                if self.sandboxes.is_empty() {
-                    if self.ini_read_error.is_some() {
-                        ui.colored_label(ACCENT_RED, "Sandboxie.ini 读取失败，请检查安装路径和文件权限后刷新。");
-                        return;
-                    }
-                    if self.last_reload_error.is_some() {
-                        ui.colored_label(ACCENT_AMBER, "上次重载失败，需重载 Sandboxie");
-                        return;
-                    }
-                    if self.refresh_in_flight {
-                        ui.label("正在读取托管沙盒列表…");
-                        return;
-                    }
-                    if self.cfg.managed_boxes.as_ref().is_some_and(|v| !v.is_empty()) {
-                        ui.colored_label(ACCENT_AMBER, "托管名单在 Sandboxie.ini 中无匹配沙盒，请核对配置。");
-                        return;
-                    }
-                }
-                // 2. Full-Width Managed Sandbox Selector List
-                card_frame(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("托管沙盒列表 ({})", self.sandboxes.len()))
-                                .size(14.0)
-                                .strong()
-                                .color(TEXT_PRIMARY),
+                    .inner_margin(egui::Margin::symmetric(16, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.is_admin {
+                        ui.colored_label(
+                            WARNING_TEXT,
+                            "管理员权限 · 沙盒进程将继承权限，建议普通运行",
                         );
-                        ui.label(
-                            egui::RichText::new("点击任意一行选中沙盒，在下方全宽控制面板中切换认证或启动工具")
-                                .size(11.5)
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                    ui.add_space(6.0);
-
-                    if self.sandboxes.is_empty() {
-                        sub_panel(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(
-                                    "当前托管白名单为空。请前往「沙盒与规则」新建或纳管已有沙盒。",
-                                )
-                                .size(12.5)
-                                .color(TEXT_MUTED),
-                            );
-                        });
+                    } else if self.in_sandbox {
+                        ui.weak("沙盒内 · 受限");
                     } else {
-                        let list_h = (self.sandboxes.len() as f32 * 58.0).clamp(64.0, 260.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("launch_top_boxes_scroll")
-                            .max_height(list_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                let list_clone = self.sandboxes.clone();
-                                for box_info in list_clone {
-                                    let is_sel = self.selected_box.as_deref()
-                                        == Some(box_info.name.as_str());
-                                    let fill = if is_sel { BG_ELEVATED } else { BG_BASE };
-                                    let stroke_col = if is_sel {
-                                        egui::Color32::from_rgb(59, 130, 246)
-                                    } else if box_info.account_warning.is_some() {
-                                        egui::Color32::from_rgb(185, 28, 28)
-                                    } else {
-                                        egui::Color32::from_rgb(35, 42, 56)
-                                    };
-
-                                    let resp = egui::Frame::NONE
-                                        .fill(fill)
-                                        .stroke(egui::Stroke::new(
-                                            if is_sel { 1.5 } else { 1.0 },
-                                            stroke_col,
-                                        ))
-                                        .corner_radius(8.0)
-                                        .inner_margin(egui::Margin::symmetric(10, 7))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            let accent_col =
-                                                parse_hex_color32(&box_info.border_color);
-                                            ui.horizontal(|ui| {
-                                                let (bar_rect, _) = ui.allocate_exact_size(
-                                                    egui::vec2(4.0, 34.0),
-                                                    egui::Sense::hover(),
-                                                );
-                                                ui.painter().rect_filled(bar_rect, 2.0, accent_col);
-                                                ui.add_space(6.0);
-
-                                                ui.vertical(|ui| {
-                                                    // Row 1: Name + Status Badges (all left-to-right wrapped, ZERO overlap)
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(&box_info.name)
-                                                                .size(14.0)
-                                                                .strong()
-                                                                .color(egui::Color32::WHITE),
-                                                        );
-                                                        if self.login_occupies(&box_info.name) {
-                                                            pill_badge(ui, "登录占用中", ACCENT_RED, egui::Color32::WHITE);
-                                                        }
-                                                        let (r_bg, r_fg) =
-                                                            if box_info.probe_error.is_some() {
-                                                                (
-                                                                    egui::Color32::from_rgb(
-                                                                        120, 53, 15,
-                                                                    ),
-                                                                    egui::Color32::from_rgb(
-                                                                        253, 230, 138,
-                                                                    ),
-                                                                )
-                                                            } else if box_info.running_pids > 0 {
-                                                                (
-                                                                    egui::Color32::from_rgb(
-                                                                        6, 78, 59,
-                                                                    ),
-                                                                    egui::Color32::from_rgb(
-                                                                        110, 231, 183,
-                                                                    ),
-                                                                )
-                                                            } else {
-                                                                (BG_SURFACE, TEXT_MUTED)
-                                                            };
-                                                        pill_badge(
-                                                            ui,
-                                                            &box_info.run_status_text(),
-                                                            r_bg,
-                                                            r_fg,
-                                                        );
-                                                        if self.last_reload_error.is_some() && box_info.issue_count() == 0 {
-                                                            pill_badge(ui, "需重载", BG_ELEVATED, ACCENT_AMBER);
-                                                        } else if box_info.issue_count() == 0 {
-                                                            pill_badge(
-                                                                ui,
-                                                                "已同步",
-                                                                egui::Color32::from_rgb(20, 83, 45),
-                                                                egui::Color32::from_rgb(
-                                                                    134, 239, 172,
-                                                                ),
-                                                            );
-                                                        } else {
-                                                            pill_badge(
-                                                                ui,
-                                                                &format!(
-                                                                    "待同步 {}",
-                                                                    box_info.issue_count()
-                                                                ),
-                                                                egui::Color32::from_rgb(
-                                                                    120, 53, 15,
-                                                                ),
-                                                                egui::Color32::from_rgb(
-                                                                    253, 230, 138,
-                                                                ),
-                                                            );
-                                                        }
-                                                        if let Some(ref prof) =
-                                                            box_info.chrome_profile
-                                                        {
-                                                            pill_badge(
-                                                                ui,
-                                                                &format!("Chrome: {prof}"),
-                                                                egui::Color32::from_rgb(
-                                                                    30, 58, 138,
-                                                                ),
-                                                                egui::Color32::from_rgb(
-                                                                    191, 219, 254,
-                                                                ),
-                                                            );
-                                                        }
-                                                        if let Some(ref cp) =
-                                                            box_info.codex_auth_profile
-                                                        {
-                                                            let tag = if cp
-                                                                == sandboxie::CODEX_AUTH_BIND_HOST
-                                                            {
-                                                                "Codex: @host".to_string()
-                                                            } else {
-                                                                format!("Codex: {cp}")
-                                                            };
-                                                            pill_badge(
-                                                                ui,
-                                                                &tag,
-                                                                egui::Color32::from_rgb(19, 78, 74),
-                                                                egui::Color32::from_rgb(
-                                                                    153, 246, 228,
-                                                                ),
-                                                            );
-                                                        }
-                                                        if box_info.account_warning.is_some() {
-                                                            pill_badge(
-                                                                ui,
-                                                                "账号告警",
-                                                                egui::Color32::from_rgb(
-                                                                    127, 29, 29,
-                                                                ),
-                                                                egui::Color32::from_rgb(
-                                                                    254, 202, 202,
-                                                                ),
-                                                            );
-                                                        }
-                                                    });
-
-                                                    // Row 2: Account summary
-                                                    ui.label(
-                                                        egui::RichText::new(
-                                                            &box_info.account_summary,
-                                                        )
-                                                        .size(11.5)
-                                                        .color(
-                                                            if box_info.account_warning.is_some() {
-                                                                egui::Color32::from_rgb(
-                                                                    252, 165, 165,
-                                                                )
-                                                            } else {
-                                                                TEXT_MUTED
-                                                            },
-                                                        ),
-                                                    );
-                                                });
-                                            });
-                                        })
-                                        .response
-                                        .interact(egui::Sense::click());
-
-                                    if resp.clicked() {
-                                        self.selected_box = Some(box_info.name.clone());
-                                    }
-                                    ui.add_space(5.0);
-                                }
-                            });
+                        ui.weak("普通权限");
                     }
-                });
-
-                ui.add_space(10.0);
-
-                // 3. Full-Width Selected Sandbox Control Panel (Spacious, Zero Clipping, Zero Overlap)
-                let sel_info = self
-                    .selected_box
-                    .as_deref()
-                    .and_then(|n| self.sandboxes.iter().find(|s| s.name == n))
-                    .cloned();
-
-                let Some(info) = sel_info else {
-                    card_frame(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("请先在上方列表中选择一个托管沙盒")
-                                .size(14.5)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.add_space(6.0);
-                        if styled_btn(ui, "前往「沙盒与规则」新建或纳管沙盒", ACCENT_BLUE)
-                            .clicked()
-                        {
-                            self.active_tab = ActiveTab::ManageBoxes;
-                        }
-                    });
-                    return;
-                };
-
-                // Sync selectors whenever selected box changes (read from live self.cfg so immediate saves never bounce back)
-                if self.launch_synced_box.as_deref() != Some(info.name.as_str()) {
-                    self.launch_synced_box = Some(info.name.clone());
-                    self.launch_chrome_profile_sel = self
-                        .cfg
-                        .get_box_chrome_profile(&info.name)
-                        .unwrap_or("")
-                        .to_string();
-                    self.launch_codex_profile_sel = self
-                        .cfg
-                        .get_box_codex_auth_profile(&info.name)
-                        .unwrap_or("")
-                        .to_string();
-                }
-
-                card_frame(ui, |ui| {
-                    if self.login_occupies(&info.name) {
-                        ui.colored_label(ACCENT_RED, format!("{} · 登录占用中，请在「账号与认证」完成或取消登录。", info.name));
-                        return;
-                    }
-                    // Selected Sandbox Header + Quick Actions (horizontal_wrapped -> never collides)
-                    ui.horizontal_wrapped(|ui| {
-                        let dot_col = parse_hex_color32(&info.border_color);
-                        let (r, _) =
-                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                        ui.painter().circle_filled(r.center(), 6.5, dot_col);
-                        ui.label(
-                            egui::RichText::new(format!("当前选中沙盒：{}", info.name))
-                                .size(15.5)
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        );
-                        pill_badge(
-                            ui,
-                            &info.run_status_text(),
-                            if info.running_pids > 0 {
-                                egui::Color32::from_rgb(6, 78, 59)
-                            } else {
-                                BG_ELEVATED
-                            },
-                            if info.running_pids > 0 {
-                                egui::Color32::from_rgb(110, 231, 183)
-                            } else {
-                                TEXT_MUTED
-                            },
-                        );
-                        pill_badge(
-                            ui,
-                            &if self.last_reload_error.is_some() && info.issue_count() == 0 {
-                                "规则一致，需重载".to_string()
-                            } else {
-                                info.sync_status_text()
-                            },
-                            if info.issue_count() == 0 && self.last_reload_error.is_none() {
-                                egui::Color32::from_rgb(20, 83, 45)
-                            } else {
-                                egui::Color32::from_rgb(120, 53, 15)
-                            },
-                            if info.issue_count() == 0 && self.last_reload_error.is_none() {
-                                egui::Color32::from_rgb(134, 239, 172)
-                            } else {
-                                egui::Color32::from_rgb(253, 230, 138)
-                            },
-                        );
-
-                        ui.add_space(10.0);
-                        if ui
-                            .small_button("打开沙盒目录")
-                            .on_hover_text("在资源管理器中打开该沙盒的隔离数据根目录")
-                            .clicked()
-                        {
-                            let dir = sandboxie::resolve_box_data_dir_best_effort(
-                                &self.cfg,
-                                &info.name,
-                            );
-                            if dir.exists() {
-                                let _ = Command::new("explorer.exe").arg(&dir).spawn();
-                            } else {
-                                self.status_text = format!(
-                                    "沙盒数据目录尚未生成（首次启动后自动创建）：{}",
-                                    dir.display()
-                                );
-                            }
-                        }
-                        if let Some(ref qdir) = info.quarantine_dir {
-                            if ui
-                                .small_button("打开隔离区")
-                                .on_hover_text(format!(
-                                    "查看无损移出的影子备份: {}",
-                                    qdir.display()
-                                ))
-                                .clicked()
-                            {
-                                let _ = Command::new("explorer.exe").arg(qdir).spawn();
-                            }
-                        }
-                        if ui.small_button("重命名 / 改边框色").clicked() {
-                            self.load_box_into_editor(&info.name);
-                            self.active_tab = ActiveTab::ManageBoxes;
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(format!("当前探测登录态: {}", info.account_summary))
-                            .size(12.0)
-                            .color(TEXT_SECONDARY),
-                    );
-                    if let Some(ref warn) = info.account_warning {
-                        ui.add_space(6.0);
-                        warning_banner(
-                            ui,
-                            egui::Color32::from_rgb(127, 29, 29),
-                            egui::Color32::from_rgb(239, 68, 68),
-                            egui::Color32::from_rgb(254, 202, 202),
-                            &format!("账号告警：{warn}"),
-                        );
-                    }
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
-                    // Section A: Identity Composition (Spacious full-width rows, ZERO Grid overflow)
-                    section_title(
-                        ui,
-                        "① 身份组合配置 (Google × Codex)",
-                        "两个账号集合独立管理、自由组合；点击按钮即时热切换，无需重启已运行的沙盒程序",
-                    );
-                    ui.add_space(6.0);
-
-                    ui.add_enabled_ui(!self.is_config_locked(), |ui| {
-                        // Row 1: Google / Chrome Profile
-                        sub_panel(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add_sized(
-                                    [132.0, 24.0],
-                                    egui::Label::new(
-                                        egui::RichText::new("Google / Chrome:")
-                                            .size(12.5)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(147, 197, 253)),
-                                    ),
-                                );
-                                let chrome_label = if self.launch_chrome_profile_sel.is_empty() {
-                                    "(未绑定 / 跟随默认)".to_string()
-                                } else {
-                                    self.chrome_profiles
-                                        .iter()
-                                        .find(|p| p.dir_name == self.launch_chrome_profile_sel)
-                                        .map(|p| p.label())
-                                        .unwrap_or_else(|| self.launch_chrome_profile_sel.clone())
-                                };
-                                egui::ComboBox::from_id_salt("launch_chrome_profile_combo")
-                                    .width(340.0)
-                                    .selected_text(chrome_label)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.launch_chrome_profile_sel,
-                                            String::new(),
-                                            "(未绑定 / 跟随默认)",
-                                        );
-                                        for p in &self.chrome_profiles {
-                                            ui.selectable_value(
-                                                &mut self.launch_chrome_profile_sel,
-                                                p.dir_name.clone(),
-                                                p.label(),
-                                            );
-                                        }
-                                    });
-                                ui.add_space(6.0);
-                                if styled_btn(ui, "应用 Chrome 绑定", ACCENT_GREEN).clicked() {
-                                    let prof = if self.launch_chrome_profile_sel.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(self.launch_chrome_profile_sel.trim().to_string())
-                                    };
-                                    self.trigger_apply_chrome_profile(
-                                        ctx,
-                                        info.name.clone(),
-                                        prof,
-                                    );
-                                }
-                                if styled_btn(ui, "测试打开链接", BG_BTN_SUBTLE)
-                                    .on_hover_text("从运行中的沙盒内打开 accounts.google.com 验证 Chrome Profile 落点")
-                                    .clicked()
-                                {
-                                    self.trigger_test_chrome_breakout(ctx, info.name.clone());
-                                }
-                            });
-                        });
-
-                        ui.add_space(6.0);
-
-                        // Row 2: Codex Auth Profile
-                        sub_panel(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add_sized(
-                                    [132.0, 24.0],
-                                    egui::Label::new(
-                                        egui::RichText::new("Codex 认证档案:")
-                                            .size(12.5)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(94, 234, 212)),
-                                    ),
-                                );
-                                let codex_label =
-                                    self.format_codex_binding_label(&self.launch_codex_profile_sel);
-                                egui::ComboBox::from_id_salt("launch_codex_profile_combo")
-                                    .width(340.0)
-                                    .selected_text(codex_label)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.launch_codex_profile_sel,
-                                            String::new(),
-                                            "(沙盒独立管理 / 不托管)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.launch_codex_profile_sel,
-                                            sandboxie::CODEX_AUTH_BIND_HOST.to_string(),
-                                            "同步宿主机当前认证 (@host)",
-                                        );
-                                        for p in &self.codex_auth_profiles {
-                                            ui.selectable_value(
-                                                &mut self.launch_codex_profile_sel,
-                                                p.id.clone(),
-                                                p.label(),
-                                            );
-                                        }
-                                    });
-                                ui.add_space(6.0);
-                                if styled_btn(ui, "热切换 Codex 认证", ACCENT_TEAL)
-                                    .on_hover_text("原子更新该沙盒的 .codex\\auth.json，运行中 Antigravity/Codex 无需重启即刻生效")
-                                    .clicked()
-                                {
-                                    let binding =
-                                        if self.launch_codex_profile_sel.trim().is_empty() {
-                                            None
-                                        } else {
-                                            Some(self.launch_codex_profile_sel.trim().to_string())
-                                        };
-                                    self.trigger_apply_codex_profile(
-                                        ctx,
-                                        info.name.clone(),
-                                        binding,
-                                    );
-                                }
-                                if styled_btn(ui, "新增 / 管理档案 →", BG_BTN_SUBTLE)
-                                    .on_hover_text("前往「账号与认证」一键浏览器登录新增 Codex 档案（自动隔离入库）或切换宿主机档案")
-                                    .clicked()
-                                {
-                                    self.active_tab = ActiveTab::AuthCenter;
-                                }
-                            });
-                        });
-                    });
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
-                    // Section B: Launch Tools
-                    section_title(
-                        ui,
-                        "② 启动隔离工具",
-                        "启动前自动应用当前沙盒的 Chrome Profile 与 Codex 认证",
-                    );
-                    ui.add_space(6.0);
-
-                    let mut gui_targets = Vec::new();
-                    let mut cli_targets = Vec::new();
-                    for preset in BUILTIN_PRESETS {
-                        if !self.cfg.is_agent_enabled(preset.id) {
-                            continue;
-                        }
-                        for target in preset.targets {
-                            match target.kind {
-                                TargetKind::ElectronGui { .. } => gui_targets.push(target),
-                                TargetKind::TerminalCli => cli_targets.push(target),
-                            }
-                        }
-                    }
-
-                    ui.horizontal_wrapped(|ui| {
-                        for target in gui_targets {
-                            let st = info.target_state(target.id);
-                            let bg_hidden = st.running && !st.visible;
-                            let enabled = !self.is_busy && (!st.running || bg_hidden);
-                            let (label, fill) = if !st.running {
-                                (format!("启动 {}", target.label), ACCENT_BLUE)
-                            } else if bg_hidden {
-                                (format!("唤起 {} (后台)", target.short_tag), ACCENT_TEAL)
-                            } else {
-                                (format!("{} (已运行)", target.short_tag), ACCENT_BLUE)
-                            };
-                            let resp = styled_btn_enabled(ui, &label, fill, enabled)
-                                .on_disabled_hover_text(
-                                    "当前沙盒已有该程序可见窗口在运行，不可重复启动",
-                                );
-                            if resp.clicked() {
-                                if bg_hidden {
-                                    self.trigger_wake_target(ctx, target.id.to_string());
-                                } else {
-                                    self.trigger_launch_target(ctx, target.id.to_string());
-                                }
-                            }
-                        }
-                        for target in cli_targets {
-                            let resp = styled_btn_enabled(
-                                ui,
-                                target.label,
-                                ACCENT_INDIGO,
-                                !self.is_busy,
-                            )
-                            .on_hover_text("在当前沙盒内打开带彩色边框的隔离 PowerShell 终端并运行该 CLI");
-                            if resp.clicked() {
-                                self.trigger_launch_target(ctx, target.id.to_string());
-                            }
-                        }
-                    });
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
-                    // Section C: Process Control & Account Maintenance
-                    section_title(
-                        ui,
-                        "③ 进程控制与登录态重置",
-                        "与日常启动按钮独立分区，避免误触；新增/管理 Codex 账号请前往「账号与认证」",
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let can_stop = !self.is_busy && info.running_pids > 0;
-                        if styled_btn_enabled(ui, "关闭该沙盒进程", ACCENT_RED, can_stop)
-                            .on_disabled_hover_text("当前沙盒未运行任何进程")
-                            .clicked()
-                        {
-                            self.trigger_stop_box(ctx, info.name.clone());
-                        }
-
-                        if self.cfg.is_agent_enabled("codex") {
-                            let has_gpt_warn = info
-                                .account_warning
-                                .as_deref()
-                                .is_some_and(|w| w.contains("GPT"));
-                            if styled_btn_enabled(
-                                ui,
-                                "重置 GPT 登录态",
-                                if has_gpt_warn {
-                                    ACCENT_AMBER
-                                } else {
-                                    BG_BTN_SUBTLE
-                                },
-                                !self.is_config_locked(),
-                            )
-                            .on_hover_text("停止该沙盒并清理其 GPT/Codex 登录态与绑定（绝不改宿主机，保留共享配置）")
-                            .clicked()
-                            {
-                                self.modal = ModalState::ConfirmResetBoxGptAuth {
-                                    target: info.name.clone(),
-                                };
-                            }
-                        }
-
-                        if self.cfg.is_agent_enabled("antigravity")
-                            || self.cfg.is_agent_enabled("gemini_cli")
-                        {
-                            let has_ag_warn = info
-                                .account_warning
-                                .as_deref()
-                                .is_some_and(|w| w.contains("AG") || w.contains("Gemini"));
-                            if styled_btn_enabled(
-                                ui,
-                                "重置 AG 登录态(修串号)",
-                                if has_ag_warn {
-                                    ACCENT_AMBER
-                                } else {
-                                    BG_BTN_SUBTLE
-                                },
-                                !self.is_busy,
-                            )
-                            .on_hover_text("停止该沙盒、写入 WinCred 隔断标记并清理缓存邮箱，重写入绑定 Chrome Profile")
-                            .clicked()
-                            {
-                                self.modal = ModalState::ConfirmResetBoxAuth {
-                                    target: info.name.clone(),
-                                };
-                            }
-                        }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let status = if self.is_busy {
+                            ui.spinner();
+                            &self.busy_label
+                        } else {
+                            &self.status_text
+                        };
+                        ui.add(egui::Label::new(status).truncate())
+                            .on_hover_text(status);
                     });
                 });
             });
+
+        egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_SURFACE)
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("AgentBox");
+                    ui.add_space(14.0);
+                    for (tab, label) in [
+                        (ActiveTab::Launch, "工作台"),
+                        (ActiveTab::AuthCenter, "账号"),
+                        (ActiveTab::ManageBoxes, "管理"),
+                    ] {
+                        ui.selectable_value(
+                            &mut self.active_tab,
+                            tab,
+                            egui::RichText::new(label).size(15.0),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let issues: usize =
+                            self.sandboxes.iter().map(SandboxInfo::issue_count).sum();
+                        let (label, color) = if self.last_reload_error.is_some() {
+                            ("重新同步并重载".into(), ACCENT_AMBER)
+                        } else if issues > 0 {
+                            (format!("同步配置 ({issues})"), ACCENT_AMBER)
+                        } else {
+                            ("同步配置".into(), BG_BTN_SUBTLE)
+                        };
+                        if styled_btn_enabled(ui, &label, color, self.can_manage_boxes())
+                            .on_hover_text("同步托管沙盒规则，迁出旧影子并重载 Sandboxie")
+                            .clicked()
+                        {
+                            self.trigger_sync_all(ctx);
+                        }
+                        if styled_btn_enabled(ui, "刷新", BG_BTN_SUBTLE, !self.is_busy).clicked()
+                        {
+                            self.spawn_refresh(ctx, true);
+                        }
+                    });
+                });
+                if self.in_sandbox {
+                    warning_banner(
+                        ui,
+                        ACCENT_RED,
+                        ERROR_TEXT,
+                        TEXT_PRIMARY,
+                        "当前在沙盒内运行，无法修改宿主机配置或认证档案。请从宿主机打开 AgentBox。",
+                    );
+                }
+                self.login_banner(ctx, ui);
+                if let Some(e) = &self.ini_read_error {
+                    ui.colored_label(ERROR_TEXT, format!("Sandboxie.ini 读取失败：{e}"));
+                }
+                if let Some(e) = &self.last_reload_error {
+                    ui.colored_label(WARNING_TEXT, format!("上次重载失败：{e}"));
+                }
+                if let Some(err) = &self.cfg.load_error {
+                    ui.colored_label(ERROR_TEXT, err);
+                    if styled_btn_enabled(
+                        ui,
+                        "重置为默认配置",
+                        ACCENT_RED,
+                        !self.in_sandbox
+                            && !self.is_config_locked()
+                            && self.pending_vault_codex_login.is_none(),
+                    )
+                    .clicked()
+                    {
+                        self.modal = ModalState::ConfirmResetCorruptConfig;
+                    }
+                }
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_BASE)
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(9.0, 7.0);
+                match self.active_tab {
+                    ActiveTab::Launch => self.ui_tab_launch(ctx, ui),
+                    ActiveTab::AuthCenter => self.ui_tab_auth_center(ctx, ui),
+                    ActiveTab::ManageBoxes => self.ui_tab_manage(ctx, ui),
+                }
+            });
+        self.ui_modals(ctx);
+    }
+
+    fn can_manage_boxes(&self) -> bool {
+        !self.in_sandbox
+            && !self.is_config_locked()
+            && self.cfg.load_error.is_none()
+            && self.ini_read_error.is_none()
+            && self.pending_vault_codex_login.is_none()
+    }
+
+    fn box_status(&self, info: &SandboxInfo) -> egui::RichText {
+        let (status, color) = if self.login_occupies(&info.name) {
+            ("登录占用中", WARNING_TEXT)
+        } else if info.probe_error.is_some() {
+            ("状态未知", ERROR_TEXT)
+        } else if info.issue_count() > 0 || self.last_reload_error.is_some() {
+            ("待同步", WARNING_TEXT)
+        } else if info.running_pids > 0 {
+            ("运行中", TEXT_SECONDARY)
+        } else {
+            ("已停止", TEXT_MUTED)
+        };
+        if info.account_warning.is_some() {
+            egui::RichText::new(format!("! {status}")).color(ERROR_TEXT)
+        } else {
+            egui::RichText::new(status).color(color)
+        }
+    }
+
+    fn ui_tab_launch(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        if self.sandboxes.is_empty() {
+            if self.ini_read_error.is_some()
+                || self.last_reload_error.is_some()
+                || self.cfg.load_error.is_some()
+            {
+                return; // Each error has its own global banner.
+            }
+            if self.refresh_in_flight || self.pending_config_reload {
+                ui.label("正在读取托管沙盒列表…");
+            } else if self
+                .cfg
+                .managed_boxes
+                .as_ref()
+                .is_some_and(|v| !v.is_empty())
+            {
+                ui.colored_label(
+                    WARNING_TEXT,
+                    "托管名单在 Sandboxie.ini 中无匹配沙盒，请核对配置。",
+                );
+            } else {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.32);
+                    ui.heading("暂无托管沙盒");
+                    if styled_btn(ui, "新建或纳管沙盒", ACCENT_BLUE).clicked() {
+                        self.active_tab = ActiveTab::ManageBoxes;
+                    }
+                });
+            }
+            return;
+        }
+
+        egui::SidePanel::left("box_list")
+            .resizable(false)
+            .exact_width(236.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_SURFACE)
+                    .corner_radius(9.0)
+                    .inner_margin(10.0)
+                    .outer_margin(egui::Margin {
+                        right: 10,
+                        ..Default::default()
+                    }),
+            )
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("沙盒");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(self.can_manage_boxes(), egui::Button::new("+ 新建"))
+                            .clicked()
+                        {
+                            self.show_create = true;
+                            self.show_adopt = false;
+                            self.active_tab = ActiveTab::ManageBoxes;
+                        }
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("boxes")
+                    .show(ui, |ui| {
+                        for info in &self.sandboxes {
+                            let selected = self.selected_box.as_ref() == Some(&info.name);
+                            let row = egui::Frame::NONE
+                                .corner_radius(5.0)
+                                .inner_margin(6.0)
+                                .fill(if selected { BG_BTN_SUBTLE } else { BG_SURFACE })
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        color_dot(ui, &info.border_color);
+                                        ui.allocate_ui(
+                                            egui::vec2(ui.available_width() - 86.0, 20.0),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(&info.name)
+                                                        .truncate()
+                                                        .selectable(false),
+                                                );
+                                            },
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(self.box_status(info))
+                                                        .selectable(false),
+                                                );
+                                            },
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if row
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "{} · {}",
+                                    info.name,
+                                    info.run_status_text()
+                                ))
+                                .clicked()
+                            {
+                                self.selected_box = Some(info.name.clone());
+                            }
+                        }
+                    });
+            });
+
+        if let Some(info) = self
+            .sandboxes
+            .iter()
+            .find(|s| Some(&s.name) == self.selected_box.as_ref())
+            .cloned()
+        {
+            egui::ScrollArea::vertical()
+                .id_salt(("box_controls", &info.name))
+                .show(ui, |ui| {
+                    card_frame(ui, |ui| self.box_controls(ctx, ui, &info));
+                });
+        }
+    }
+
+    fn box_controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, info: &SandboxInfo) {
+        let name = &info.name;
+        let occupied = self.login_occupies(name);
+        ui.horizontal(|ui| {
+            color_dot(ui, &info.border_color);
+            ui.heading(name);
+            if !occupied {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button("更多 ▾", |ui| self.box_menu(ctx, ui, info));
+                });
+            }
+        });
+        if occupied {
+            ui.colored_label(WARNING_TEXT, "登录占用中，请在顶部恢复栏完成或取消登录。");
+        }
+        ui.label(format!("实际登录态  {}", info.account_summary));
+        if let Some(warn) = &info.account_warning {
+            warning_banner(
+                ui,
+                ACCENT_RED,
+                ERROR_TEXT,
+                TEXT_PRIMARY,
+                &format!("账号告警：{warn}"),
+            );
+        }
+        if let Some(e) = &info.probe_error {
+            ui.colored_label(ERROR_TEXT, format!("状态未知，无法启动：{e}"));
+        }
+        if info.issue_count() > 0 {
+            ui.colored_label(WARNING_TEXT, info.sync_status_text());
+        }
+        if occupied {
+            return;
+        }
+        if self.launch_synced_box.as_ref() != Some(name) {
+            self.launch_synced_box = Some(name.clone());
+            self.launch_chrome_profile_sel = self
+                .cfg
+                .get_box_chrome_profile(name)
+                .unwrap_or_default()
+                .into();
+            self.launch_codex_profile_sel = self
+                .cfg
+                .get_box_codex_auth_profile(name)
+                .unwrap_or_default()
+                .into();
+        }
+
+        ui.separator();
+        ui.strong("身份绑定");
+        ui.add_enabled_ui(
+            !self.is_config_locked() && !self.in_sandbox && self.cfg.load_error.is_none(),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_sized([64.0, 24.0], egui::Label::new("Chrome"));
+                    chrome_combo(
+                        ui,
+                        &self.chrome_profiles,
+                        &mut self.launch_chrome_profile_sel,
+                        "默认 Chrome",
+                    );
+                    let selected = self.launch_chrome_profile_sel.trim();
+                    let changed = self.can_apply_binding(
+                        name,
+                        self.cfg.get_box_chrome_profile(name),
+                        selected,
+                    );
+                    if styled_btn_enabled(ui, "应用", ACCENT_BLUE, changed).clicked() {
+                        self.trigger_apply_chrome_profile(ctx, name.clone(), nonempty(selected));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([64.0, 24.0], egui::Label::new("Codex"));
+                    profile_combo(
+                        ui,
+                        "box_codex",
+                        self.format_codex_binding_label(&self.launch_codex_profile_sel),
+                        |ui| {
+                            ui.selectable_value(
+                                &mut self.launch_codex_profile_sel,
+                                String::new(),
+                                "沙盒独立",
+                            );
+                            ui.selectable_value(
+                                &mut self.launch_codex_profile_sel,
+                                sandboxie::CODEX_AUTH_BIND_HOST.into(),
+                                "宿主机快照 (@host)",
+                            );
+                            for p in &self.codex_auth_profiles {
+                                ui.selectable_value(
+                                    &mut self.launch_codex_profile_sel,
+                                    p.id.clone(),
+                                    p.label(),
+                                );
+                            }
+                        },
+                    );
+                    let selected = self.launch_codex_profile_sel.trim();
+                    let changed = self.can_apply_binding(
+                        name,
+                        self.cfg.get_box_codex_auth_profile(name),
+                        selected,
+                    );
+                    if styled_btn_enabled(ui, "应用", ACCENT_BLUE, changed).clicked() {
+                        self.trigger_apply_codex_profile(ctx, name.clone(), nonempty(selected));
+                    }
+                });
+            },
+        );
+
+        ui.separator();
+        ui.strong("工具启动");
+        for gui in [true, false] {
+            let targets = BUILTIN_PRESETS
+                .iter()
+                .filter(|p| self.cfg.is_agent_enabled(p.id))
+                .flat_map(|p| p.targets)
+                .filter(|t| matches!(t.kind, TargetKind::ElectronGui { .. }) == gui)
+                .collect::<Vec<_>>();
+            if targets.is_empty() {
+                continue;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(if gui { "GUI" } else { "CLI" });
+                for target in targets {
+                    let state = info.target_state(target.id);
+                    let running = gui && state.running;
+                    let wake = running && !state.visible;
+                    let (label, color) = if wake {
+                        (format!("唤起 {}", target.short_tag), ACCENT_TEAL)
+                    } else if running {
+                        (format!("{} (已运行)", target.short_tag), BG_BTN_SUBTLE)
+                    } else {
+                        (
+                            target.label.into(),
+                            if gui { ACCENT_BLUE } else { BG_BTN_SUBTLE },
+                        )
+                    };
+                    let disabled = if info.probe_error.is_some() {
+                        Some("沙盒状态未知，请刷新后重试")
+                    } else if running && !wake {
+                        Some("窗口已在运行")
+                    } else if !wake && !self.target_detected(target.id) {
+                        Some("未检测到路径，请在「管理」页指定可执行文件")
+                    } else if self.in_sandbox || self.is_config_locked() {
+                        Some("请在宿主机上等待配置就绪")
+                    } else {
+                        None
+                    };
+                    if styled_btn_enabled(ui, &label, color, disabled.is_none())
+                        .on_disabled_hover_text(disabled.unwrap_or_default())
+                        .clicked()
+                    {
+                        if wake {
+                            self.trigger_wake_target(ctx, target.id.into());
+                        } else {
+                            self.trigger_launch_target(ctx, target.id.into());
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    fn target_detected(&self, id: &str) -> bool {
+        self.resolved_target_exes
+            .get(id)
+            .is_some_and(Option::is_some)
+    }
+
+    fn can_apply_binding(&self, name: &str, current: Option<&str>, selected: &str) -> bool {
+        !self.is_config_locked()
+            && !self.login_occupies(name)
+            && !current.unwrap_or_default().eq_ignore_ascii_case(selected)
+    }
+
+    fn box_menu(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, info: &SandboxInfo) {
+        let name = &info.name;
+        let enabled = !self.is_config_locked() && !self.in_sandbox;
+        if ui
+            .add_enabled(enabled, egui::Button::new("测试打开链接"))
+            .clicked()
+        {
+            ui.close_menu();
+            self.trigger_test_chrome_breakout(ctx, name.clone());
+        }
+        if ui.button("打开沙盒目录").clicked() {
+            ui.close_menu();
+            let dir = sandboxie::resolve_box_data_dir_best_effort(&self.cfg, name);
+            if dir.exists() {
+                let _ = Command::new("explorer.exe").arg(dir).spawn();
+            } else {
+                self.status_text = format!("沙盒目录将在首次启动后生成：{}", dir.display());
+            }
+        }
+        if ui
+            .add_enabled(
+                info.quarantine_dir.is_some(),
+                egui::Button::new("打开隔离区"),
+            )
+            .clicked()
+            && let Some(dir) = &info.quarantine_dir
+        {
+            ui.close_menu();
+            let _ = Command::new("explorer.exe").arg(dir).spawn();
+        }
+        if ui
+            .add_enabled(self.can_manage_boxes(), egui::Button::new("编辑沙盒"))
+            .clicked()
+        {
+            ui.close_menu();
+            self.load_box_into_editor(name);
+            self.active_tab = ActiveTab::ManageBoxes;
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                enabled && info.running_pids > 0,
+                egui::Button::new("关闭沙盒进程"),
+            )
+            .clicked()
+        {
+            ui.close_menu();
+            self.trigger_stop_box(ctx, name.clone());
+        }
+        if self.cfg.is_agent_enabled("codex")
+            && ui
+                .add_enabled(enabled, egui::Button::new("重置 GPT 登录态…"))
+                .clicked()
+        {
+            ui.close_menu();
+            self.modal = ModalState::ConfirmResetBoxGptAuth {
+                target: name.clone(),
+            };
+        }
+        if (self.cfg.is_agent_enabled("antigravity") || self.cfg.is_agent_enabled("gemini_cli"))
+            && ui
+                .add_enabled(enabled, egui::Button::new("重置 AG 登录态…"))
+                .clicked()
+        {
+            ui.close_menu();
+            self.modal = ModalState::ConfirmResetBoxAuth {
+                target: name.clone(),
+            };
+        }
     }
 
     fn ui_tab_auth_center(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
-            .id_salt("auth_center_scroll")
+            .id_salt("accounts")
             .show(ui, |ui| {
-                // Card 1: Host Codex Auth Switcher + Chrome Profiles Pool Overview
+                let unlocked =
+                    !self.is_config_locked() && !self.in_sandbox && self.cfg.load_error.is_none();
                 card_frame(ui, |ui| {
-                    section_title(
-                        ui,
-                        "宿主机认证配置 & Google Chrome Profile 集合",
-                        "宿主机与所有沙盒共用同一套独立的 Google / Codex 账号集合，可任意组合切换",
-                    );
-                    ui.add_space(8.0);
-
-                    sub_panel(ui, |ui| {
-                        ui.add_enabled_ui(!self.is_config_locked(), |ui| {
-                            let host_ag = self
-                                .host_accounts
-                                .get("antigravity")
-                                .cloned()
-                                .unwrap_or_else(|| "未登录".to_string());
-                            let host_codex = self
-                                .host_accounts
-                                .get("codex")
-                                .cloned()
-                                .unwrap_or_else(|| "未登录".to_string());
-                            ui.horizontal_wrapped(|ui| {
-                                pill_badge(
-                                    ui,
-                                    "宿主机当前状态",
-                                    egui::Color32::from_rgb(30, 58, 138),
-                                    egui::Color32::from_rgb(191, 219, 254),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!("Antigravity: {host_ag}"))
-                                        .size(12.0)
-                                        .color(TEXT_SECONDARY),
-                                );
-                                ui.label(egui::RichText::new("·").color(TEXT_MUTED));
-                                ui.label(
-                                    egui::RichText::new(format!("Codex: {host_codex}"))
-                                        .size(12.0)
-                                        .color(egui::Color32::from_rgb(94, 234, 212)),
-                                );
-                                if let Some(ref hp) = self.cfg.host_codex_auth_profile {
-                                    pill_badge(
-                                        ui,
-                                        &format!("启用档案: {hp}"),
-                                        egui::Color32::from_rgb(19, 78, 74),
-                                        egui::Color32::from_rgb(153, 246, 228),
-                                    );
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    egui::RichText::new("为宿主机切换 Codex 档案:")
-                                        .size(12.5)
-                                        .color(TEXT_PRIMARY),
-                                );
-                                let host_sel_label = if self.host_codex_profile_sel.is_empty() {
-                                    "(请先在下方导入 Codex 认证档案)".to_string()
-                                } else {
-                                    self.format_codex_binding_label(&self.host_codex_profile_sel)
-                                };
-                                egui::ComboBox::from_id_salt("auth_center_host_codex_combo")
-                                    .width(290.0)
-                                    .selected_text(host_sel_label)
-                                    .show_ui(ui, |ui| {
-                                        for p in &self.codex_auth_profiles {
-                                            ui.selectable_value(
-                                                &mut self.host_codex_profile_sel,
-                                                p.id.clone(),
-                                                p.label(),
-                                            );
-                                        }
-                                    });
-                                let can_apply = !self.host_codex_profile_sel.trim().is_empty();
-                                if styled_btn_enabled(ui, "应用到宿主机", ACCENT_BLUE, can_apply)
-                                    .on_hover_text("原子切换宿主机 %USERPROFILE%\\.codex\\auth.json 为所选档案（首次切换前会自动备份原宿主机登录态，切换走前自动回写刷新后的 Token）")
-                                    .clicked()
-                                {
-                                    let pid = self.host_codex_profile_sel.clone();
-                                    self.trigger_apply_codex_profile_to_host(ctx, pid);
-                                }
-                            });
+                    ui.horizontal(|ui| {
+                        ui.heading("Codex 账号");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if styled_btn_enabled(ui, "+ 添加账号", ACCENT_BLUE, unlocked).clicked()
+                            {
+                                self.add_account_mode = self
+                                    .add_account_mode
+                                    .is_none()
+                                    .then_some(AddAccountMode::Login);
+                            }
                         });
                     });
-
-                    ui.add_space(8.0);
-                    egui::CollapsingHeader::new(
-                        egui::RichText::new(format!(
-                            "Google / Chrome Profile 集合 ({} 个已探测 Profile)",
-                            self.chrome_profiles.len()
-                        ))
-                        .size(12.5)
-                        .strong()
-                        .color(egui::Color32::from_rgb(147, 197, 253)),
-                    )
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        if self.chrome_profiles.is_empty() {
-                            ui.label(
-                                egui::RichText::new("未在本地 Chrome Local State 中检测到 Profile。")
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
-                            );
-                        } else {
-                            for cp in &self.chrome_profiles {
-                                let bound_boxes: Vec<String> = self
-                                    .sandboxes
-                                    .iter()
-                                    .filter(|s| {
-                                        s.chrome_profile
-                                            .as_deref()
-                                            .is_some_and(|b| b.eq_ignore_ascii_case(&cp.dir_name))
-                                    })
-                                    .map(|s| s.name.clone())
-                                    .collect();
-                                ui.horizontal_wrapped(|ui| {
-                                    pill_badge(
-                                        ui,
-                                        &cp.dir_name,
-                                        egui::Color32::from_rgb(30, 58, 138),
-                                        egui::Color32::from_rgb(191, 219, 254),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(&cp.display_name)
-                                            .size(12.0)
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    if !cp.user_email.is_empty() {
-                                        ui.label(
-                                            egui::RichText::new(&cp.user_email)
-                                                .size(12.0)
-                                                .color(TEXT_MUTED),
-                                        );
-                                    }
-                                    if !bound_boxes.is_empty() {
-                                        pill_badge(
-                                            ui,
-                                            &format!("已绑定: {}", bound_boxes.join(", ")),
-                                            egui::Color32::from_rgb(20, 83, 45),
-                                            egui::Color32::from_rgb(134, 239, 172),
-                                        );
-                                    }
-                                });
+                    if let Some(mode) = self.add_account_mode {
+                        ui.separator();
+                        ui.add_enabled_ui(unlocked, |ui| self.add_account_panel(ctx, ui, mode));
+                        ui.separator();
+                    }
+                    if self.codex_auth_profiles.is_empty() {
+                        ui.weak("暂无账号档案");
+                    }
+                    for p in &self.codex_auth_profiles {
+                        let mut usage = Vec::new();
+                        if self
+                            .cfg
+                            .host_codex_auth_profile
+                            .as_ref()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(&p.id))
+                        {
+                            usage.push("宿主机");
+                        }
+                        for s in &self.sandboxes {
+                            if self
+                                .cfg
+                                .get_box_codex_auth_profile(&s.name)
+                                .is_some_and(|id| id.eq_ignore_ascii_case(&p.id))
+                            {
+                                usage.push(&s.name);
                             }
                         }
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // Card 2: Independent Codex Auth Profile Vault (front & center with one-click login!)
-                card_frame(ui, |ui| {
-                    section_title(
-                        ui,
-                        &format!(
-                            "Codex 认证档案库 ({} 个独立档案)",
-                            self.codex_auth_profiles.len()
-                        ),
-                        "托管于 %LocalAppData%\\AgentBox\\codex_auth_profiles（已通过 ClosedFilePath 禁止沙盒跨档案读取）；档案名留空将按账号自动命名",
-                    );
-                    ui.add_space(8.0);
-
-                    sub_panel(ui, |ui| {
-                        ui.add_enabled_ui(!self.is_config_locked(), |ui| {
-                            // Primary one-click browser login flow (auto-picks isolated sandbox, auto-imports & restores!)
-                            ui.horizontal_wrapped(|ui| {
-                                pill_badge(
-                                    ui,
-                                    "一键新增",
-                                    egui::Color32::from_rgb(30, 58, 138),
-                                    egui::Color32::from_rgb(191, 219, 254),
-                                );
-                                ui.label("登录浏览器 Profile:");
-                                let login_prof_label = if self.vault_login_chrome_prof.is_empty() {
-                                    "系统默认 Chrome Profile".to_string()
-                                } else {
-                                    self.chrome_profiles
-                                        .iter()
-                                        .find(|p| p.dir_name == self.vault_login_chrome_prof)
-                                        .map(|p| {
-                                            if p.user_email.is_empty() {
-                                                format!("{} ({})", p.dir_name, p.display_name)
-                                            } else {
-                                                format!("{} ({})", p.dir_name, p.user_email)
-                                            }
-                                        })
-                                        .unwrap_or_else(|| self.vault_login_chrome_prof.clone())
-                                };
-                                egui::ComboBox::from_id_salt("auth_center_vault_login_chrome_combo")
-                                    .width(240.0)
-                                    .selected_text(login_prof_label)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.vault_login_chrome_prof,
-                                            String::new(),
-                                            "系统默认 Chrome Profile",
-                                        );
-                                        for cp in &self.chrome_profiles {
-                                            let lbl = if cp.user_email.is_empty() {
-                                                format!("{} ({})", cp.dir_name, cp.display_name)
-                                            } else {
-                                                format!("{} ({})", cp.dir_name, cp.user_email)
-                                            };
-                                            ui.selectable_value(
-                                                &mut self.vault_login_chrome_prof,
-                                                cp.dir_name.clone(),
-                                                lbl,
-                                            );
-                                        }
-                                    });
-                                let can_start_login = self.cfg.is_agent_enabled("codex")
-                                    && self.pending_vault_codex_login.is_none()
-                                    && !matches!(self.login_state, LoginState::Invalid(_))
-                                    && !self.sandboxes.is_empty();
-                                if styled_btn_enabled(
-                                    ui,
-                                    "登录新增 Codex 账号（自动隔离入库）",
-                                    ACCENT_BLUE,
-                                    can_start_login,
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(&p.id);
+                            ui.label(&p.account_display);
+                            ui.weak(if usage.is_empty() {
+                                "未使用".into()
+                            } else {
+                                usage.join("、")
+                            });
+                            if ui
+                                .add_enabled(
+                                    unlocked && self.pending_vault_codex_login.is_none(),
+                                    egui::Button::new("删除").small(),
                                 )
-                                .on_hover_text(
-                                    "只使用已停止且无 Codex 账号的托管沙盒，授权成功后自动入库并尝试还原。",
-                                )
-                                .on_disabled_hover_text(if self.pending_vault_codex_login.is_some() {
-                                    "正在等待当前登录完成，请先在浏览器授权或取消"
-                                } else {
-                                    "请启用 Codex 预设，并在「沙盒与规则」新建空闲或登录专用沙盒"
-                                })
                                 .clicked()
-                                {
-                                    self.trigger_start_vault_codex_login(ctx);
-                                }
-                            });
-
-                            // Secondary manual import / extract row
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("手动导入 · 档案名(可选):");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.new_codex_profile_id)
-                                        .hint_text("留空自动按邮箱命名")
-                                        .desired_width(145.0),
-                                );
-                                if styled_btn(ui, "导入宿主机认证", ACCENT_GREEN)
-                                    .on_hover_text("保存宿主机 %USERPROFILE%\\.codex\\auth.json 为独立档案")
-                                    .clicked()
-                                {
-                                    let id = self.new_codex_profile_id.clone();
-                                    self.trigger_import_codex_profile(
-                                        ctx,
-                                        id,
-                                        CodexImportSource::Host,
-                                    );
-                                }
-                                if styled_btn(ui, "从本地 JSON 导入...", BG_BTN_SUBTLE)
-                                    .on_hover_text("从磁盘选择任意独立 auth.json 文件导入到档案库")
-                                    .clicked()
-                                {
-                                    let id = self.new_codex_profile_id.trim().to_string();
-                                    if !id.is_empty() && !sandboxie::is_valid_codex_profile_id(&id)
-                                    {
-                                        self.modal = ModalState::Alert {
-                                            title: "档案名格式提示".to_string(),
-                                            message: "档案名仅支持 1-48 位字母、数字、下划线或短横线（留空将自动命名）。".to_string(),
-                                        };
-                                    } else if let Some(path) = rfd::FileDialog::new()
-                                        .set_title("选择 Codex 认证 JSON 文件 (auth.json)")
-                                        .add_filter("JSON 文件", &["json"])
-                                        .pick_file()
-                                    {
-                                        self.trigger_import_codex_profile(
-                                            ctx,
-                                            id,
-                                            CodexImportSource::File(path),
-                                        );
-                                    }
-                                }
-
-                                ui.add_space(6.0);
-                                ui.label("从已有沙盒提取:");
-                                egui::ComboBox::from_id_salt("auth_center_import_box_combo")
-                                    .width(140.0)
-                                    .selected_text(if self.import_codex_from_box.is_empty() {
-                                        "(无沙盒)".to_string()
-                                    } else if self.login_occupies(&self.import_codex_from_box) {
-                                        format!("{} · 登录占用中", self.import_codex_from_box)
-                                    } else {
-                                        self.import_codex_from_box.clone()
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        let names: Vec<String> =
-                                            self.sandboxes.iter().map(|s| s.name.clone()).collect();
-                                        for n in names {
-                                            let lbl = if self.login_occupies(&n) {
-                                                format!("{n} · 登录占用中")
-                                            } else {
-                                                n.clone()
-                                            };
-                                            ui.selectable_value(
-                                                &mut self.import_codex_from_box,
-                                                n,
-                                                lbl,
-                                            );
-                                        }
-                                    });
-                                let can_box = !self.import_codex_from_box.is_empty()
-                                    && !self.login_occupies(&self.import_codex_from_box);
-                                if styled_btn_enabled(ui, "提取入库", ACCENT_TEAL, can_box)
-                                    .on_hover_text("提取该沙盒内已登录的 .codex\\auth.json 保存为独立档案")
-                                    .clicked()
-                                {
-                                    let id = self.new_codex_profile_id.clone();
-                                    let src_box = self.import_codex_from_box.clone();
-                                    self.trigger_import_codex_profile(
-                                        ctx,
-                                        id,
-                                        CodexImportSource::Box(src_box),
-                                    );
-                                }
-                            });
+                            {
+                                self.modal = ModalState::ConfirmDeleteCodexProfile {
+                                    profile_id: p.id.clone(),
+                                };
+                            }
                         });
-                    });
-
-                    ui.add_space(8.0);
-                    if self.codex_auth_profiles.is_empty() {
-                        ui.label(
-                            egui::RichText::new("暂无已入库的 Codex 认证档案。点击上方「导入宿主机认证」或「从本地 JSON 导入...」即可开始自由组合。")
-                                .size(12.0)
-                                .color(TEXT_MUTED),
-                        );
-                    } else {
-                        let profiles_clone = self.codex_auth_profiles.clone();
-                        let host_active = self.cfg.host_codex_auth_profile.clone();
-                        let sel_box_for_assign = self.selected_box.clone().filter(|n| !self.login_occupies(n));
-                        for prof in profiles_clone {
-                            let used_by_boxes: Vec<String> = self
-                                .sandboxes
-                                .iter()
-                                .filter(|s| {
-                                    s.codex_auth_profile
-                                        .as_deref()
-                                        .is_some_and(|b| b.eq_ignore_ascii_case(&prof.id))
-                                })
-                                .map(|s| s.name.clone())
-                                .collect();
-                            let is_host_active = host_active
-                                .as_deref()
-                                .is_some_and(|h| h.eq_ignore_ascii_case(&prof.id));
-
-                            sub_panel(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(&prof.id)
-                                            .size(13.5)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(94, 234, 212)),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(&prof.account_display)
-                                            .size(12.0)
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                    if is_host_active {
-                                        pill_badge(
-                                            ui,
-                                            "宿主机当前",
-                                            egui::Color32::from_rgb(30, 58, 138),
-                                            egui::Color32::from_rgb(191, 219, 254),
-                                        );
-                                    }
-                                    if !used_by_boxes.is_empty() {
-                                        pill_badge(
-                                            ui,
-                                            &format!("沙盒: {}", used_by_boxes.join(", ")),
-                                            egui::Color32::from_rgb(20, 83, 45),
-                                            egui::Color32::from_rgb(134, 239, 172),
-                                        );
-                                    }
-                                });
-                                ui.add_space(4.0);
-                                ui.add_enabled_ui(!self.is_config_locked(), |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        if let Some(ref bn) = sel_box_for_assign {
-                                            if ui
-                                                .small_button(format!("应用到沙盒 [{bn}]"))
-                                                .on_hover_text(format!(
-                                                    "热切换沙盒 [{bn}] 使用此 Codex 认证档案"
-                                                ))
-                                                .clicked()
-                                            {
-                                                self.trigger_apply_codex_profile(
-                                                    ctx,
-                                                    bn.clone(),
-                                                    Some(prof.id.clone()),
-                                                );
-                                            }
-                                        }
-                                        if ui
-                                            .small_button("应用到宿主机")
-                                            .on_hover_text("将宿主机 Codex 认证切换为此档案")
-                                            .clicked()
-                                        {
-                                            self.trigger_apply_codex_profile_to_host(
-                                                ctx,
-                                                prof.id.clone(),
-                                            );
-                                        }
-                                        if ui.small_button("删除档案").clicked() {
-                                            self.modal = ModalState::ConfirmDeleteCodexProfile {
-                                                profile_id: prof.id.clone(),
-                                            };
-                                        }
-                                    });
-                                });
-                            });
-                            ui.add_space(5.0);
-                        }
                     }
                 });
-
-                ui.add_space(10.0);
-
-                // Card 3: Google x Codex Composition Matrix Overview
                 card_frame(ui, |ui| {
-                    section_title(
-                        ui,
-                        "Google × Codex 组合总览矩阵",
-                        "一览宿主机与全部托管沙盒当前组合的 Chrome Profile、Codex 认证档案与实际探测登录态",
-                    );
-                    ui.add_space(8.0);
-
-                    egui::ScrollArea::horizontal()
-                        .id_salt("auth_composition_matrix_hscroll")
-                        .show(ui, |ui| {
-                            egui::Grid::new("auth_composition_matrix")
-                                .num_columns(5)
-                                .striped(true)
-                                .spacing([14.0, 8.0])
-                                .min_col_width(100.0)
-                                .show(ui, |ui| {
-                            for hdr in [
-                                "目标环境",
-                                "Google / Chrome",
-                                "Codex 认证绑定",
-                                "当前探测登录态",
-                                "操作",
-                            ] {
-                                ui.label(
-                                    egui::RichText::new(hdr)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(TEXT_MUTED),
-                                );
-                            }
-                            ui.end_row();
-
-                            // Host Row
-                            ui.horizontal(|ui| {
-                                pill_badge(
-                                    ui,
-                                    "宿主机",
-                                    egui::Color32::from_rgb(30, 58, 138),
-                                    egui::Color32::from_rgb(191, 219, 254),
-                                );
-                            });
-                            ui.label(
-                                egui::RichText::new("系统默认浏览器")
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
-                            );
-                            ui.label(
-                                egui::RichText::new(
-                                    self.cfg
-                                        .host_codex_auth_profile
-                                        .as_deref()
-                                        .unwrap_or("原生 / 未纳管档案"),
-                                )
-                                .size(12.0)
-                                .color(egui::Color32::from_rgb(94, 234, 212)),
-                            );
-                            let host_summary = format!(
-                                "AG: {} · GPT: {}",
-                                self.host_accounts
-                                    .get("antigravity")
-                                    .map(String::as_str)
-                                    .unwrap_or("未登录"),
-                                self.host_accounts
-                                    .get("codex")
-                                    .map(String::as_str)
-                                    .unwrap_or("未登录"),
-                            );
-                            ui.label(
-                                egui::RichText::new(host_summary)
-                                    .size(12.0)
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.label(egui::RichText::new("上方切换").size(11.5).color(TEXT_MUTED));
-                            ui.end_row();
-
-                            // Sandbox Rows
-                            let boxes_clone = self.sandboxes.clone();
-                            for b in boxes_clone {
-                                ui.horizontal(|ui| {
-                                    let c = parse_hex_color32(&b.border_color);
-                                    let (r, _) = ui.allocate_exact_size(
-                                        egui::vec2(10.0, 10.0),
-                                        egui::Sense::hover(),
+                    ui.heading("宿主机 Codex");
+                    let account = |id: &str| {
+                        self.host_accounts
+                            .get(id)
+                            .map(String::as_str)
+                            .unwrap_or("未探测到")
+                    };
+                    ui.label(format!(
+                        "AG  {}     Codex  {}",
+                        account("antigravity"),
+                        account("codex")
+                    ));
+                    ui.add_enabled_ui(unlocked, |ui| {
+                        ui.horizontal(|ui| {
+                            let selected = if self.host_codex_profile_sel.is_empty() {
+                                "选择档案".into()
+                            } else {
+                                self.format_codex_binding_label(&self.host_codex_profile_sel)
+                            };
+                            profile_combo(ui, "host_codex", selected, |ui| {
+                                for p in &self.codex_auth_profiles {
+                                    ui.selectable_value(
+                                        &mut self.host_codex_profile_sel,
+                                        p.id.clone(),
+                                        p.label(),
                                     );
-                                    ui.painter().circle_filled(r.center(), 4.5, c);
-                                    ui.label(
-                                        egui::RichText::new(&b.name)
-                                            .size(12.5)
-                                            .strong()
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                });
-                                ui.label(
-                                    egui::RichText::new(
-                                        b.chrome_profile
-                                            .as_deref()
-                                            .unwrap_or("未绑定"),
-                                    )
-                                    .size(12.0)
-                                    .color(if b.chrome_profile.is_some() {
-                                        egui::Color32::from_rgb(147, 197, 253)
-                                    } else {
-                                        TEXT_MUTED
-                                    }),
-                                );
-                                let codex_text = match b.codex_auth_profile.as_deref() {
-                                    Some(sandboxie::CODEX_AUTH_BIND_HOST) => "同步宿主机 (@host)",
-                                    Some(id) => id,
-                                    None => "沙盒独立",
-                                };
-                                ui.label(
-                                    egui::RichText::new(codex_text)
-                                        .size(12.0)
-                                        .color(if b.codex_auth_profile.is_some() {
-                                            egui::Color32::from_rgb(94, 234, 212)
-                                        } else {
-                                            TEXT_MUTED
-                                        }),
-                                );
-                                ui.label(
-                                    egui::RichText::new(&b.account_summary)
-                                        .size(12.0)
-                                        .color(if b.account_warning.is_some() {
-                                            egui::Color32::from_rgb(252, 165, 165)
-                                        } else {
-                                            TEXT_SECONDARY
-                                        }),
-                                );
-                                if ui.small_button("去工作台配置").clicked() {
-                                    self.selected_box = Some(b.name.clone());
-                                    self.active_tab = ActiveTab::Launch;
                                 }
-                                ui.end_row();
+                            });
+                            if styled_btn_enabled(
+                                ui,
+                                "应用",
+                                ACCENT_BLUE,
+                                !self.host_codex_profile_sel.is_empty(),
+                            )
+                            .on_hover_text("切换宿主机 Codex 登录态，首次切换前自动备份原账号")
+                            .clicked()
+                            {
+                                self.trigger_apply_codex_profile_to_host(
+                                    ctx,
+                                    self.host_codex_profile_sel.clone(),
+                                );
                             }
-                                });
                         });
+                    });
                 });
-
-                ui.add_space(10.0);
-
-                // Card 4: Chrome Extension & Extension Data One-Click Sync (Zero Login State)
-                self.render_chrome_ext_sync_card(ctx, ui);
+                egui::CollapsingHeader::new(format!(
+                    "Chrome Profiles ({})",
+                    self.chrome_profiles.len()
+                ))
+                .id_salt("profiles")
+                .show(ui, |ui| {
+                    if self.chrome_profiles.is_empty() {
+                        ui.weak("未检测到 Chrome Profile");
+                    }
+                    for profile in &self.chrome_profiles {
+                        let bound = self
+                            .sandboxes
+                            .iter()
+                            .filter(|s| {
+                                self.cfg
+                                    .get_box_chrome_profile(&s.name)
+                                    .is_some_and(|id| id.eq_ignore_ascii_case(&profile.dir_name))
+                            })
+                            .map(|s| s.name.as_str())
+                            .collect::<Vec<_>>();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(profile.label());
+                            ui.weak(if bound.is_empty() {
+                                "未绑定".into()
+                            } else {
+                                bound.join("、")
+                            });
+                        });
+                    }
+                });
+                egui::CollapsingHeader::new("Chrome 扩展同步").show(ui, |ui| {
+                    self.render_chrome_ext_sync_card(ctx, ui);
+                });
             });
+    }
+
+    fn add_account_blocker(&self, mode: AddAccountMode) -> Option<&'static str> {
+        if self.is_config_locked() || self.in_sandbox || self.cfg.load_error.is_some() {
+            return Some("当前无法修改账号");
+        }
+        if mode == AddAccountMode::Login {
+            if self.pending_vault_codex_login.is_some()
+                || matches!(self.login_state, LoginState::Invalid(_))
+            {
+                return Some("请先处理顶部的登录恢复记录");
+            }
+            if !self.cfg.is_agent_enabled("codex") || !self.target_detected("codex_cli") {
+                return Some(
+                    "请启用 Codex，设置 CLI 路径，并准备已停止、未登录 Codex 的托管沙盒。",
+                );
+            }
+            if sandboxie::pick_codex_login_runner_box(&self.sandboxes, |name| {
+                self.login_ready_boxes.iter().any(|n| n == name)
+            })
+            .is_none()
+            {
+                return Some(
+                    "没有符合条件的登录沙盒。请准备已停止、未登录 Codex 的托管沙盒，并同步隔离规则。",
+                );
+            }
+        } else {
+            let id = self.new_codex_profile_id.trim();
+            if !id.is_empty() && !sandboxie::is_valid_codex_profile_id(id) {
+                return Some("档案名仅支持 1–48 位英文字母、数字、下划线或短横线");
+            }
+            if mode == AddAccountMode::Box
+                && (self.login_occupies(&self.import_codex_from_box)
+                    || !self
+                        .sandboxes
+                        .iter()
+                        .any(|s| s.name == self.import_codex_from_box))
+            {
+                return Some("请选择未被登录占用的托管沙盒");
+            }
+        }
+        None
+    }
+
+    fn add_account_panel(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        mut mode: AddAccountMode,
+    ) {
+        use AddAccountMode::*;
+        ui.horizontal_wrapped(|ui| {
+            for (value, label) in [
+                (Login, "浏览器登录"),
+                (Host, "从宿主机导入"),
+                (File, "从本地 JSON 导入"),
+                (Box, "从已有沙盒导入"),
+            ] {
+                ui.selectable_value(&mut mode, value, label);
+            }
+        });
+        self.add_account_mode = Some(mode);
+        if mode == Login {
+            ui.horizontal(|ui| {
+                ui.label("登录浏览器");
+                chrome_combo(
+                    ui,
+                    &self.chrome_profiles,
+                    &mut self.vault_login_chrome_prof,
+                    "优先跟随登录沙盒绑定，未绑定时使用默认 Chrome",
+                );
+            });
+            ui.weak("授权后自动保存账号档案，并尝试还原临时使用的沙盒。");
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if mode == Box {
+                    let selected = &self.import_codex_from_box;
+                    let label = if selected.is_empty() {
+                        "无托管沙盒".into()
+                    } else if self.login_occupies(selected) {
+                        format!("{selected} · 登录占用中")
+                    } else {
+                        selected.clone()
+                    };
+                    egui::ComboBox::from_id_salt("import_box")
+                        .width(200.0)
+                        .truncate()
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            for s in &self.sandboxes {
+                                if self.login_occupies(&s.name) {
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new(format!("{} · 登录占用中", s.name)),
+                                    );
+                                } else {
+                                    ui.selectable_value(
+                                        &mut self.import_codex_from_box,
+                                        s.name.clone(),
+                                        &s.name,
+                                    );
+                                }
+                            }
+                        });
+                }
+                ui.label("档案名（可选）");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_codex_profile_id)
+                        .hint_text("留空自动命名"),
+                );
+            });
+        }
+        let blocker = self.add_account_blocker(mode);
+        if let Some(reason) = blocker {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(WARNING_TEXT, reason);
+                if mode == Login
+                    && self.pending_vault_codex_login.is_none()
+                    && !matches!(self.login_state, LoginState::Invalid(_))
+                    && ui.button("前往管理").clicked()
+                {
+                    self.active_tab = ActiveTab::ManageBoxes;
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui.button("取消").clicked() {
+                self.add_account_mode = None;
+                self.new_codex_profile_id.clear();
+                return;
+            }
+            let action = match mode {
+                Login => "开始登录",
+                File => "选择文件并导入...",
+                Host | Box => "导入",
+            };
+            if !styled_btn_enabled(ui, action, ACCENT_BLUE, blocker.is_none()).clicked() {
+                return;
+            }
+            let source = match mode {
+                Login => return self.trigger_start_vault_codex_login(ctx),
+                Host => CodexImportSource::Host,
+                File => {
+                    let Some(path) = rfd::FileDialog::new()
+                        .set_title("选择 Codex 认证 JSON 文件")
+                        .add_filter("JSON 文件", &["json"])
+                        .pick_file()
+                    else {
+                        return;
+                    };
+                    CodexImportSource::File(path)
+                }
+                Box => CodexImportSource::Box(self.import_codex_from_box.clone()),
+            };
+            self.trigger_import_codex_profile(ctx, self.new_codex_profile_id.clone(), source);
+            self.add_account_mode = None;
+        });
     }
 
     fn render_chrome_ext_sync_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -3848,12 +3139,7 @@ impl BoxManagerApp {
 
                     let ext_reg_cnt = self.chrome_external_ext_ids.len();
                     if ext_reg_cnt > 0 {
-                        pill_badge(
-                            ui,
-                            &format!("已注册自动安装 {ext_reg_cnt} 个"),
-                            egui::Color32::from_rgb(20, 83, 45),
-                            egui::Color32::from_rgb(134, 239, 172),
-                        );
+                        ui.weak(format!("已注册自动安装 {ext_reg_cnt} 个"));
                     }
 
                     let all_webstore_ids: Vec<String> = self
@@ -3926,7 +3212,7 @@ impl BoxManagerApp {
 
             ui.add_space(6.0);
 
-            sub_panel(ui, |ui| {
+            ui.scope(|ui| {
                 if self.chrome_extensions.is_empty() {
                     ui.label(
                         egui::RichText::new(format!(
@@ -3981,39 +3267,19 @@ impl BoxManagerApp {
                                         .on_hover_text(format!("完整扩展 ID: {}", ext.id));
 
                                         if in_ext_reg {
-                                            pill_badge(
-                                                ui,
-                                                "已注册外部扩展",
-                                                egui::Color32::from_rgb(20, 83, 45),
-                                                egui::Color32::from_rgb(134, 239, 172),
-                                            );
+                                            ui.weak("已注册外部扩展");
                                         }
                                         if ext.has_local_settings {
-                                            pill_badge(
-                                                ui,
-                                                "Local",
-                                                egui::Color32::from_rgb(30, 58, 138),
-                                                egui::Color32::from_rgb(191, 219, 254),
-                                            );
+                                            ui.weak("Local");
                                         }
                                         if ext.has_sync_settings {
-                                            pill_badge(
-                                                ui,
-                                                "Sync",
-                                                egui::Color32::from_rgb(49, 46, 129),
-                                                egui::Color32::from_rgb(199, 210, 254),
-                                            );
+                                            ui.weak("Sync");
                                         }
                                         if ext.has_indexed_db {
-                                            pill_badge(
-                                                ui,
-                                                "IndexedDB",
-                                                egui::Color32::from_rgb(19, 78, 74),
-                                                egui::Color32::from_rgb(153, 246, 228),
-                                            );
+                                            ui.weak("IndexedDB");
                                         }
                                         if !ext.has_any_data() {
-                                            pill_badge(ui, "无本地数据", BG_ELEVATED, TEXT_MUTED);
+                                            ui.weak("无本地数据");
                                         }
                                         if !ext.is_web_store() {
                                             pill_badge(
@@ -4149,1012 +3415,590 @@ impl BoxManagerApp {
         });
     }
 
-    fn ui_tab_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
-            .id_salt("settings_tab_scroll")
-            .show(ui, |ui| {
-                // Card 1: Runtime Options
-                card_frame(ui, |ui| {
-                    section_title(
-                        ui,
-                        "运行选项",
-                        "全局生效：控制 Antigravity 主题 CDP 守护与 GUI 安装目录只读保护",
-                    );
-                    ui.add_space(8.0);
-                    sub_panel(ui, |ui| {
-                        ui.add_enabled_ui(!self.is_config_locked(), |ui| {
-                            if self.cfg.is_agent_enabled("antigravity") {
-                                let mut cdp_enabled = self.cfg.enable_cdp_theme_daemon;
-                                ui.checkbox(
-                                    &mut cdp_enabled,
-                                    "启动 Antigravity 时加载主题/汉化 CDP 守护 (--remote-debugging-port=0)",
-                                )
-                                .on_hover_text(
-                                    "开启时向 Antigravity Agent 传入 --remote-debugging-port=0 并拉起主题守护进程（本机无鉴权，按需开启）",
-                                );
-                                if cdp_enabled != self.cfg.enable_cdp_theme_daemon {
-                                    self.mutate_and_save_cfg(
-                                        ctx,
-                                        |c| c.enable_cdp_theme_daemon = cdp_enabled,
-                                        format!(
-                                            "已{} Antigravity 主题/汉化 CDP 开关。",
-                                            if cdp_enabled { "开启" } else { "关闭" }
-                                        ),
-                                        None,
-                                    );
-                                }
-                                ui.add_space(4.0);
-                            }
-
-                            let mut protect = self.cfg.protect_install_dirs;
-                            ui.checkbox(
-                                &mut protect,
-                                "保护已启用 GUI 工具的安装目录为只读 (ReadFilePath · 防止沙盒内自动更新生成私有副本，不影响 Node/CLI)",
-                            );
-                            if protect != self.cfg.protect_install_dirs {
-                                self.path_protect_install_dirs = protect;
-                                self.mutate_and_save_cfg(
-                                    ctx,
-                                    |c| c.protect_install_dirs = protect,
-                                    format!(
-                                        "已{} GUI 安装目录只读保护（请点击右上角「一键同步托管配置」生效）。",
-                                        if protect { "开启" } else { "关闭" }
-                                    ),
-                                    Some(false),
-                                );
-                            }
-                        });
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // Card 2: Built-in AI Agent Presets
-                card_frame(ui, |ui| {
-                    section_title(
-                        ui,
-                        "主流 AI Agent 适配预设",
-                        "勾选需要管理的工具后点右上角「一键同步托管配置」，同一沙盒可同时运行多个已启用工具并自动隔离各自凭据",
-                    );
-                });
-
-                ui.add_space(8.0);
-
-                for preset in BUILTIN_PRESETS {
-                    let is_enabled = self.cfg.is_agent_enabled(preset.id);
-                    egui::Frame::NONE
-                        .fill(BG_SURFACE)
-                        .stroke(egui::Stroke::new(
-                            1.0,
-                            if is_enabled {
-                                egui::Color32::from_rgb(30, 84, 65)
-                            } else {
-                                BORDER_SUBTLE
-                            },
-                        ))
-                        .corner_radius(10.0)
-                        .inner_margin(14.0)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add_enabled_ui(!self.is_config_locked(), |ui| {
-                                let mut enabled = is_enabled;
-                                ui.horizontal(|ui| {
-                                    let resp = ui.checkbox(
-                                        &mut enabled,
-                                        egui::RichText::new(preset.name)
-                                            .size(14.5)
-                                            .strong()
-                                            .color(egui::Color32::WHITE),
-                                    );
-                                    if resp.changed() {
-                                        if !enabled && self.cfg.enabled_agents.len() <= 1 {
-                                            self.status_text =
-                                                "至少保留启用 1 个 Agent 预设。".to_string();
-                                        } else {
-                                            self.mutate_and_save_cfg(
-                                                ctx,
-                                                |c| c.set_agent_enabled(preset.id, enabled),
-                                                format!(
-                                                    "已{} [{}]，请点击右上角「一键同步托管配置」应用规则。",
-                                                    if enabled { "启用" } else { "停用" },
-                                                    preset.name
-                                                ),
-                                                Some(false),
-                                            );
-                                        }
-                                    }
-                                    if enabled {
-                                        pill_badge(
-                                            ui,
-                                            "已启用",
-                                            egui::Color32::from_rgb(20, 83, 45),
-                                            egui::Color32::from_rgb(134, 239, 172),
-                                        );
-                                    } else {
-                                        pill_badge(ui, "未启用", BG_ELEVATED, TEXT_MUTED);
-                                    }
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if let Some(host_acc) =
-                                                self.host_accounts.get(preset.id)
-                                            {
-                                                pill_badge(
-                                                    ui,
-                                                    &format!("宿主机: {host_acc}"),
-                                                    BG_ELEVATED,
-                                                    egui::Color32::from_rgb(147, 197, 253),
-                                                );
-                                            }
-                                        },
-                                    );
-                                });
-
-                                ui.add_space(3.0);
-                                ui.label(
-                                    egui::RichText::new(preset.summary)
-                                        .size(12.0)
-                                        .color(TEXT_MUTED),
-                                );
-                                ui.add_space(8.0);
-
-                                for target in preset.targets {
-                                    let resolved = self
-                                        .resolved_target_exes
-                                        .get(target.id)
-                                        .and_then(|opt| opt.clone());
-                                    let has_custom = self
-                                        .cfg
-                                        .custom_tool_paths
-                                        .get(target.id)
-                                        .is_some_and(|v| !v.trim().is_empty());
-
-                                    sub_panel(ui, |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(target.label)
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(TEXT_PRIMARY),
-                                            );
-                                            match resolved {
-                                                Some(_) => {
-                                                    pill_badge(
-                                                        ui,
-                                                        if has_custom {
-                                                            "自定义路径"
-                                                        } else {
-                                                            "已自动检测"
-                                                        },
-                                                        egui::Color32::from_rgb(20, 83, 45),
-                                                        egui::Color32::from_rgb(134, 239, 172),
-                                                    );
-                                                }
-                                                None => {
-                                                    pill_badge(
-                                                        ui,
-                                                        "未检测到",
-                                                        egui::Color32::from_rgb(120, 53, 15),
-                                                        egui::Color32::from_rgb(253, 230, 138),
-                                                    );
-                                                }
-                                            }
-                                            if ui.small_button("指定路径...").clicked() {
-                                                let mut dlg = rfd::FileDialog::new()
-                                                    .set_title(format!(
-                                                        "选择 {} 可执行文件",
-                                                        target.label
-                                                    ));
-                                                dlg = match target.kind {
-                                                    TargetKind::ElectronGui { .. } => {
-                                                        dlg.add_filter("Executable", &["exe"])
-                                                    }
-                                                    TargetKind::TerminalCli => dlg
-                                                        .add_filter(
-                                                            "CLI Executable",
-                                                            &["exe", "cmd", "bat"],
-                                                        ),
-                                                };
-                                                if let Some(p) = dlg.pick_file() {
-                                                    let path_str =
-                                                        p.to_string_lossy().into_owned();
-                                                    let tid = target.id.to_string();
-                                                    let ok = self.mutate_and_save_cfg(
-                                                        ctx,
-                                                        |c| {
-                                                            c.custom_tool_paths.insert(
-                                                                tid.clone(),
-                                                                path_str.clone(),
-                                                            );
-                                                            if tid == "ag_ide" {
-                                                                c.ide_exe = path_str.clone();
-                                                            } else if tid == "ag_agent" {
-                                                                c.agent_candidates.retain(|x| {
-                                                                    !x.eq_ignore_ascii_case(
-                                                                        &path_str,
-                                                                    )
-                                                                });
-                                                                c.agent_candidates
-                                                                    .insert(0, path_str.clone());
-                                                            }
-                                                        },
-                                                        format!(
-                                                            "已设置 {} 路径为 {}",
-                                                            target.label, path_str
-                                                        ),
-                                                        Some(false),
-                                                    );
-                                                    if ok {
-                                                        self.resolved_target_exes =
-                                                            collect_resolved_target_exes(&self.cfg);
-                                                    }
-                                                }
-                                            }
-                                            if has_custom
-                                                && ui
-                                                    .small_button("恢复自动探测")
-                                                    .on_hover_text(
-                                                        "清除自定义路径覆盖并重新自动探测",
-                                                    )
-                                                    .clicked()
-                                            {
-                                                let tid = target.id.to_string();
-                                                let ok = self.mutate_and_save_cfg(
-                                                    ctx,
-                                                    |c| {
-                                                        c.custom_tool_paths.remove(&tid);
-                                                    },
-                                                    format!(
-                                                        "已恢复 {} 为自动探测路径。",
-                                                        target.label
-                                                    ),
-                                                    Some(false),
-                                                );
-                                                if ok {
-                                                    self.resolved_target_exes =
-                                                        collect_resolved_target_exes(&self.cfg);
-                                                }
-                                            }
-                                        });
-                                        if let Some(ref p) = resolved {
-                                            ui.label(
-                                                egui::RichText::new(p.display().to_string())
-                                                    .size(11.5)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        }
-                                    });
-                                    if target.id == "gpt_desktop" {
-                                        ui.label(
-                                            egui::RichText::new("  提示：桌面端与 CLI 在同一沙盒内共用该沙盒选定的 Codex 认证。若商店版 MSIX 受 AppContainer 限制无法直接沙箱拉起，可指定解包版 ChatGPT.exe，或搭配 Codex CLI 使用。")
-                                                .size(11.0)
-                                                .color(TEXT_MUTED),
-                                        );
-                                    }
-                                    ui.add_space(4.0);
-                                }
-                            });
-                        });
-                    ui.add_space(8.0);
-                }
-
-                ui.add_space(4.0);
-
-                // Card 3: Core System Paths & Host Browser/Protocol Helpers
-                card_frame(ui, |ui| {
-                    section_title(
-                        ui,
-                        "基础路径与宿主机辅助 (保存到 config.json)",
-                        "Sandboxie-Plus 目录、兜底沙盒根目录、Chrome 路径与宿主机协议辅助操作",
-                    );
-                    ui.add_space(10.0);
-
-                    ui.add_enabled_ui(!self.is_busy, |ui| {
-                        egui::Grid::new("paths_grid")
-                            .num_columns(3)
-                            .spacing([10.0, 8.0])
-                            .show(ui, |ui| {
-                                ui.label("Sandboxie-Plus 目录:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.path_sbie_dir)
-                                        .desired_width(500.0),
-                                );
-                                if styled_btn(ui, "浏览...", egui::Color32::from_rgb(38, 43, 54))
-                                    .clicked()
-                                {
-                                    if let Some(p) = rfd::FileDialog::new()
-                                        .set_title("选择 Sandboxie-Plus 安装目录")
-                                        .pick_folder()
-                                    {
-                                        self.path_sbie_dir =
-                                            sandboxie::normalize_windows_dir_path(
-                                                &p.to_string_lossy(),
-                                            );
-                                    }
-                                }
-                                ui.end_row();
-
-                                ui.label("兜底沙盒根目录:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.path_root_dir)
-                                        .desired_width(500.0),
-                                )
-                                .on_hover_text(
-                                    "优先自动解析 Sandboxie.ini 中的 FileRootPath，解析不到时使用此兜底路径",
-                                );
-                                if styled_btn(ui, "浏览...", egui::Color32::from_rgb(38, 43, 54))
-                                    .clicked()
-                                {
-                                    if let Some(p) = rfd::FileDialog::new()
-                                        .set_title("选择沙盒数据兜底根目录")
-                                        .pick_folder()
-                                    {
-                                        self.path_root_dir =
-                                            sandboxie::normalize_windows_dir_path(
-                                                &p.to_string_lossy(),
-                                            );
-                                    }
-                                }
-                                ui.end_row();
-
-                                ui.label("Chrome 路径:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.path_chrome_exe)
-                                        .desired_width(500.0),
-                                );
-                                if styled_btn(ui, "浏览...", egui::Color32::from_rgb(38, 43, 54))
-                                    .clicked()
-                                {
-                                    if let Some(p) = rfd::FileDialog::new()
-                                        .set_title("选择 chrome.exe")
-                                        .add_filter("Executable", &["exe"])
-                                        .pick_file()
-                                    {
-                                        self.path_chrome_exe = p.to_string_lossy().into_owned();
-                                    }
-                                }
-                                ui.end_row();
-                            });
-                    });
-
-                    ui.add_space(12.0);
-                    ui.add_enabled_ui(!self.is_config_locked(), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if styled_btn(ui, "保存路径与只读保护设置", ACCENT_BLUE).clicked() {
-                                let sbie_dir =
-                                    sandboxie::normalize_windows_dir_path(&self.path_sbie_dir);
-                                let root_dir =
-                                    sandboxie::normalize_windows_dir_path(&self.path_root_dir);
-                                if self.pending_vault_codex_login.is_some()
-                                    && (!sbie_dir.eq_ignore_ascii_case(&self.cfg.sandboxie_dir)
-                                        || !root_dir.eq_ignore_ascii_case(&self.cfg.sandbox_root_dir))
-                                {
-                                    self.status_text = "Codex 登录会话进行期间禁止修改 Sandboxie 或沙盒根目录路径，请先完成或取消登录。".to_string();
-                                    return;
-                                }
-                                let chrome_exe = self.path_chrome_exe.trim().to_string();
-                                let protect = self.path_protect_install_dirs;
-                                let ok = self.mutate_and_save_cfg(
-                                    ctx,
-                                    |c| {
-                                        c.sandboxie_dir = sbie_dir;
-                                        c.sandbox_root_dir = root_dir;
-                                        c.chrome_exe = chrome_exe;
-                                        c.protect_install_dirs = protect;
-                                    },
-                                    "路径与运行保护设置已保存到 config.json（若改动了只读保护，请再点一次「一键同步托管配置」）。"
-                                        .to_string(),
-                                    Some(true),
-                                );
-                                if ok {
-                                    self.resolved_target_exes =
-                                        collect_resolved_target_exes(&self.cfg);
-                                }
-                            }
-
-                            ui.add_space(8.0);
-                            if styled_btn_enabled(
-                                ui,
-                                "修复宿主机链接用 Chrome 打开 (HKCU)",
-                                BG_BTN_SUBTLE,
-                                !self.in_sandbox,
-                            )
-                            .on_hover_text(
-                                "写入当前登录用户的 HKCU\\Software\\Classes\\http(s)\\shell\\open\\command。\n默认同步绝不自动改写宿主机注册表，仅在你手动点击并确认后执行。",
-                            )
-                            .on_disabled_hover_text("当前 AgentBox 运行在沙盒内，请从宿主机运行后再修改。")
-                            .clicked()
-                            {
-                                self.modal = ModalState::ConfirmFixChromeRegistry;
-                            }
-
-                            let proto_label = if self.antigravity_protocol_blocked {
-                                "恢复宿主机 antigravity:// 协议 (已屏蔽)"
-                            } else {
-                                "屏蔽宿主机 antigravity:// 自动唤起"
-                            };
-                            let proto_fill = if self.antigravity_protocol_blocked {
-                                ACCENT_GREEN
-                            } else {
-                                BG_BTN_SUBTLE
-                            };
-                            if styled_btn_enabled(ui, proto_label, proto_fill, !self.in_sandbox)
-                                .on_hover_text("防止宿主机 Chrome 在 OAuth 登录完成后通过 antigravity://oauth-success/ 自动在沙盒外唤起宿主机反重力。\n开启前会备份原 HKCU 命令，可随时一键恢复；默认同步绝不自动改写宿主机。")
-                                .on_disabled_hover_text("当前 AgentBox 运行在沙盒内，请从宿主机运行后再修改。")
-                                .clicked()
-                            {
-                                self.modal = ModalState::ConfirmToggleAntigravityProtocol {
-                                    currently_blocked: self.antigravity_protocol_blocked,
-                                };
-                            }
-                        });
-                    });
-                });
-            });
-    }
-
     fn ui_tab_manage(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
-            .id_salt("manage_tab_scroll")
-            .show(ui, |ui| {
-                // Card 1: Edit Existing Sandbox (Identity bindings now live in Workbench & Auth Center!)
-                card_frame(ui, |ui| {
-                    section_title(
-                        ui,
-                        "修改已有托管沙盒",
-                        "修改名称（自动停止进程并同步迁移目录，失败自动回滚）、调整边框颜色、移出托管或删除沙盒；Chrome / Codex 身份组合请在「工作台」或「账号与认证」热切换",
-                    );
-                    ui.add_space(8.0);
-
-                    ui.add_enabled_ui(!self.is_config_locked(), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("选择沙盒:");
-                            let prev_target = self.edit_target_box.clone();
-                            egui::ComboBox::from_id_salt("edit_box_combo")
-                                .width(160.0)
-                                .selected_text(if self.edit_target_box.is_empty() {
-                                    "(无)"
-                                } else {
-                                    &self.edit_target_box
-                                })
-                                .show_ui(ui, |ui| {
-                                    let names: Vec<String> =
-                                        self.sandboxes.iter().map(|s| s.name.clone()).collect();
-                                    for n in names {
-                                        let label = if self.login_occupies(&n) {
-                                            format!("{n} · 登录占用中")
-                                        } else {
-                                            n.clone()
-                                        };
-                                        ui.selectable_value(
-                                            &mut self.edit_target_box,
-                                            n,
-                                            label,
-                                        );
-                                    }
-                                });
-                            if self.edit_target_box != prev_target {
-                                let sel = self.edit_target_box.clone();
-                                self.load_box_into_editor(&sel);
-                            }
-                            if self.login_occupies(&self.edit_target_box) {
-                                ui.colored_label(ACCENT_RED, "登录占用中");
-                                return;
-                            }
-
-                            ui.add_space(10.0);
-                            ui.label("新名称:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.edit_new_name)
-                                    .desired_width(150.0),
-                            );
-
-                            ui.add_space(10.0);
-                            ui.label("边框颜色:");
-                            let preview_col = parse_hex_color32(&self.edit_color_hex);
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(20.0, 20.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(rect, 4.0, preview_col);
-
-                            egui::ComboBox::from_id_salt("edit_color_combo")
-                                .width(120.0)
-                                .selected_text(color_label(&self.edit_color_hex))
-                                .show_ui(ui, |ui| {
-                                    for (hex, label) in COLOR_PRESETS {
-                                        let text = format!("{hex} {label}");
-                                        if ui
-                                            .selectable_label(
-                                                self.edit_color_hex.eq_ignore_ascii_case(hex),
-                                                text,
-                                            )
-                                            .clicked()
-                                        {
-                                            self.edit_color_hex = (*hex).to_string();
-                                        }
-                                    }
-                                });
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.edit_color_hex)
-                                    .desired_width(74.0),
-                            );
-                        });
-
-                        if self.login_occupies(&self.edit_target_box) {
-                            return;
+        egui::ScrollArea::vertical().id_salt("manage").show(ui, |ui| {
+            card_frame(ui, |ui| self.manage_boxes(ctx, ui));
+            let unlocked = !self.in_sandbox && !self.is_config_locked() && self.cfg.load_error.is_none();
+            card_frame(ui, |ui| {
+                ui.heading("Agent 预设");
+                ui.add_enabled_ui(unlocked, |ui| self.agent_presets(ctx, ui));
+            });
+            for shared in [true, false] {
+                let (title, dirs) = if shared {
+                    ("共享目录", &self.cfg.project_dirs)
+                } else {
+                    ("冲突目录", &self.cfg.conflict_dll_dirs)
+                };
+                let unsafe_dirs: Vec<_> = dirs.iter()
+                    .filter(|d| shared && !sandboxie::is_safe_user_dir_for_ini_rule(d, &self.cfg, true))
+                    .cloned().collect();
+                let warn = !unsafe_dirs.is_empty();
+                let title = format!("{title} ({})", dirs.len());
+                let heading = if warn {
+                    egui::RichText::new(format!("{title} · 存在不安全目录")).color(WARNING_TEXT).strong()
+                } else {
+                    egui::RichText::new(title)
+                };
+                egui::CollapsingHeader::new(heading).id_salt(("dirs", shared, warn)).default_open(warn)
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(unlocked, |ui| self.directory_rules(ctx, ui, shared, &unsafe_dirs));
+                    });
+            }
+            egui::CollapsingHeader::new("运行选项").show(ui, |ui| {
+                ui.add_enabled_ui(unlocked, |ui| {
+                    if self.cfg.is_agent_enabled("antigravity") {
+                        let mut cdp = self.cfg.enable_cdp_theme_daemon;
+                        if ui.checkbox(&mut cdp, "Antigravity 主题 / 汉化 CDP 守护")
+                            .on_hover_text("启动时传入 --remote-debugging-port=0（本机无鉴权，按需开启）").changed() {
+                            self.mutate_and_save_cfg(ctx, |c| c.enable_cdp_theme_daemon = cdp,
+                                "已保存 Antigravity 主题守护设置。".into(), None);
                         }
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if styled_btn(ui, "保存修改并同步", ACCENT_BLUE).clicked() {
-                                let target = self.edit_target_box.clone();
-                                let new_n = self.edit_new_name.trim().to_string();
-                                let hex = self.edit_color_hex.trim().to_string();
-                                if target.is_empty() {
-                                    return;
-                                }
-                                if let Err(msg) = sandboxie::validate_box_name_for_manage(&new_n) {
-                                    self.modal = ModalState::Alert {
-                                        title: "名称格式提示".to_string(),
-                                        message: msg,
-                                    };
-                                } else if !sandboxie::is_valid_hex_color(&hex) {
-                                    self.modal = ModalState::Alert {
-                                        title: "颜色格式提示".to_string(),
-                                        message: "颜色格式应为 6 位 Hex 码，例如 #00cc66。"
-                                            .to_string(),
-                                    };
-                                } else {
-                                    self.run_privileged_action(
-                                        ctx,
-                                        PrivilegedActionReq {
-                                            action: "edit-box",
-                                            box_name: Some(&target),
-                                            new_name: Some(&new_n),
-                                            border_color: Some(&hex),
-                                            delete_files: false,
-                                            close_running: false,
-                                        },
-                                    );
-                                }
-                            }
-
-                            if styled_btn(ui, "打开沙盒目录", BG_BTN_SUBTLE).clicked() {
-                                if !self.edit_target_box.is_empty() {
-                                    let dir = sandboxie::resolve_box_data_dir_best_effort(
-                                        &self.cfg,
-                                        &self.edit_target_box,
-                                    );
-                                    if dir.exists() {
-                                        let _ = Command::new("explorer.exe").arg(&dir).spawn();
-                                    } else {
-                                        self.status_text = format!(
-                                            "目录尚不存在（首次启动沙盒后自动创建）：{}",
-                                            dir.display()
-                                        );
-                                    }
-                                }
-                            }
-
-                            if styled_btn(ui, "移出托管名单", BG_BTN_SUBTLE)
-                                .on_hover_text("不再由 AgentBox 同步或清理，但不删除 Sandboxie.ini 中的沙盒")
-                                .clicked()
-                            {
-                                let target = self.edit_target_box.clone();
-                                if !target.is_empty()
-                                    && self.mutate_and_save_cfg(
-                                        ctx,
-                                        |c| c.remove_managed_box(&target),
-                                        format!(
-                                            "已将 [{target}] 移出托管白名单（沙盒本身已保留）。"
-                                        ),
-                                        Some(true),
-                                    )
-                                {
-                                    self.edit_target_box.clear();
-                                }
-                            }
-
-                            if styled_btn(ui, "删除此沙盒", ACCENT_RED).clicked() {
-                                if !self.edit_target_box.is_empty() {
-                                    self.modal = ModalState::ConfirmDeleteBox {
-                                        target: self.edit_target_box.clone(),
-                                    };
-                                }
-                            }
-                        });
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // Card 2: Create New Sandbox & Adopt Unmanaged Sandboxes
-                card_frame(ui, |ui| {
-                    section_title(
-                        ui,
-                        "新建托管账号沙盒 & 纳管未托管沙盒",
-                        "新建后自动加入托管白名单并继承全部已启用 Agent 预设的隔离与共享规则",
-                    );
-                    ui.add_space(8.0);
-                    ui.add_enabled_ui(!self.is_config_locked(), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("沙盒名称(2-32位字母/数字/下划线):");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.create_box_name)
-                                    .hint_text("如 work_box2")
-                                    .desired_width(160.0),
-                            );
-                            ui.add_space(8.0);
-                            ui.label("边框颜色:");
-                            let create_col = parse_hex_color32(&self.create_box_color);
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(20.0, 20.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(rect, 4.0, create_col);
-                            egui::ComboBox::from_id_salt("create_color_combo")
-                                .width(125.0)
-                                .selected_text(color_label(&self.create_box_color))
-                                .show_ui(ui, |ui| {
-                                    for (hex, label) in COLOR_PRESETS {
-                                        let text = format!("{hex} {label}");
-                                        if ui
-                                            .selectable_label(
-                                                self.create_box_color.eq_ignore_ascii_case(hex),
-                                                text,
-                                            )
-                                            .clicked()
-                                        {
-                                            self.create_box_color = (*hex).to_string();
-                                        }
-                                    }
-                                });
-                            ui.add_space(8.0);
-                            if styled_btn(ui, "+ 创建并同步", ACCENT_GREEN).clicked() {
-                                let name = self.create_box_name.trim().to_string();
-                                if let Err(msg) = sandboxie::validate_box_name_for_manage(&name) {
-                                    self.modal = ModalState::Alert {
-                                        title: "名称格式提示".to_string(),
-                                        message: msg,
-                                    };
-                                } else {
-                                    let col = self.create_box_color.clone();
-                                    self.run_privileged_action(
-                                        ctx,
-                                        PrivilegedActionReq {
-                                            action: "create-box",
-                                            box_name: Some(&name),
-                                            new_name: None,
-                                            border_color: Some(&col),
-                                            delete_files: false,
-                                            close_running: false,
-                                        },
-                                    );
-                                }
-                            }
-                        });
-                    });
-
-                    if !self.unmanaged_boxes.is_empty() {
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new("Sandboxie.ini 中未纳管的其他沙盒（默认逐字保留不触碰，如需纳管可点下方加入）：")
-                                .size(12.0)
-                                .color(TEXT_MUTED),
-                        );
-                        ui.add_space(4.0);
-                        let unmanaged_clone = self.unmanaged_boxes.clone();
-                        ui.add_enabled_ui(!self.is_config_locked(), |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                for ub in unmanaged_clone {
-                                    if ui.button(format!("+ 纳入管理: {ub}")).clicked() {
-                                        self.mutate_and_save_cfg(
-                                            ctx,
-                                            |c| c.add_managed_box(&ub),
-                                            format!(
-                                                "已将 [{ub}] 加入托管名单，请点右上角「一键同步托管配置」为其应用规则。"
-                                            ),
-                                            Some(true),
-                                        );
-                                    }
-                                }
-                            });
-                        });
+                    }
+                    let mut protect = self.cfg.protect_install_dirs;
+                    if ui.checkbox(&mut protect, "GUI 安装目录只读保护")
+                        .on_hover_text("防止自动更新生成沙盒私有副本，不影响 Node / CLI。更改后请同步配置。").changed() {
+                        self.mutate_and_save_cfg(ctx, |c| c.protect_install_dirs = protect,
+                            "已保存只读保护设置，请同步配置。".into(), Some(false));
                     }
                 });
-
-                ui.add_space(10.0);
-
-                // Card 3: Shared Project Directories (with unsafe legacy rule warning + 1-click clean)
-                card_frame(ui, |ui| {
-                    section_title(
-                        ui,
-                        "共享的代码 / 项目根目录 (OpenFilePath)",
-                        "改动后请点击右上角「一键同步托管配置」下发到所有托管沙盒",
-                    );
-                    ui.add_space(8.0);
-
-                    let unsafe_dirs: Vec<String> = self
-                        .cfg
-                        .project_dirs
-                        .iter()
-                        .filter(|d| !sandboxie::is_safe_user_dir_for_ini_rule(d, &self.cfg, true))
-                        .cloned()
-                        .collect();
-
-                    if !unsafe_dirs.is_empty() {
-                        warning_banner(
-                            ui,
-                            egui::Color32::from_rgb(113, 63, 18),
-                            egui::Color32::from_rgb(245, 158, 11),
-                            egui::Color32::from_rgb(254, 243, 199),
-                            &format!(
-                                "检测到不安全的遗留共享目录 [{}]（例如整个用户主目录，会破坏账号隔离）。建议点下方「清理不安全目录」并执行一次同步。",
-                                unsafe_dirs.join(", ")
-                            ),
-                        );
-                        ui.add_space(6.0);
-                    }
-
-                    sub_panel(ui, |ui| {
-                        ui.set_min_height(84.0);
-                        if self.cfg.project_dirs.is_empty() {
-                            ui.label(
-                                egui::RichText::new("(暂无共享代码目录，点击下方「+ 添加代码目录」)")
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
-                            );
-                        }
-                        for (idx, dir) in self.cfg.project_dirs.iter().enumerate() {
-                            let sel = self.selected_proj_dir == Some(idx);
-                            let is_safe =
-                                sandboxie::is_safe_user_dir_for_ini_rule(dir, &self.cfg, true);
-                            ui.horizontal(|ui| {
-                                if ui.selectable_label(sel, dir).clicked() {
-                                    self.selected_proj_dir = Some(idx);
-                                }
-                                if !is_safe {
-                                    pill_badge(
-                                        ui,
-                                        "不安全规则 · 建议移除",
-                                        egui::Color32::from_rgb(120, 53, 15),
-                                        egui::Color32::from_rgb(253, 230, 138),
-                                    );
-                                }
-                            });
-                        }
-                    });
-
-                    ui.add_space(8.0);
-                    ui.add_enabled_ui(!self.is_config_locked(), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if styled_btn(ui, "+ 添加代码目录", BG_BTN_SUBTLE).clicked() {
-                                if let Some(folder) = rfd::FileDialog::new()
-                                    .set_title("选择要与托管沙盒共享的代码/项目根目录")
-                                    .pick_folder()
-                                {
-                                    let chosen = sandboxie::normalize_windows_dir_path(
-                                        &folder.to_string_lossy(),
-                                    );
-                                    if !sandboxie::is_safe_user_dir_for_ini_rule(
-                                        &chosen, &self.cfg, true,
-                                    ) {
-                                        self.modal = ModalState::Alert {
-                                            title: "目录安全拦截".to_string(),
-                                            message: format!(
-                                                "拒绝将 [{chosen}] 加入共享代码目录：不能包含通配符/控制字符，且不能共享整个用户主目录、系统目录或 Sandboxie 目录。"
-                                            ),
-                                        };
-                                    } else if !self
-                                        .cfg
-                                        .project_dirs
-                                        .iter()
-                                        .any(|d| d.eq_ignore_ascii_case(&chosen))
-                                    {
-                                        self.mutate_and_save_cfg(
-                                            ctx,
-                                            |c| {
-                                                c.project_dirs.push(chosen.clone());
-                                                c.removed_project_dirs
-                                                    .retain(|d| !d.eq_ignore_ascii_case(&chosen));
-                                            },
-                                            format!(
-                                                "已添加目录 [{chosen}]，请点击右上角「一键同步托管配置」使其生效。"
-                                            ),
-                                            Some(false),
-                                        );
-                                    }
-                                }
-                            }
-
-                            if styled_btn(ui, "移除选中目录", BG_BTN_SUBTLE).clicked() {
-                                if let Some(idx) = self.selected_proj_dir {
-                                    if idx < self.cfg.project_dirs.len() {
-                                        let removed = self.cfg.project_dirs[idx].clone();
-                                        let ok = self.mutate_and_save_cfg(
-                                            ctx,
-                                            |c| {
-                                                let rem = c.project_dirs.remove(idx);
-                                                if !c
-                                                    .removed_project_dirs
-                                                    .iter()
-                                                    .any(|d| d.eq_ignore_ascii_case(&rem))
-                                                {
-                                                    c.removed_project_dirs.push(rem);
-                                                }
-                                            },
-                                            format!(
-                                                "已标记移除 [{removed}]，请点击右上角「一键同步托管配置」从所有托管沙盒中清理。"
-                                            ),
-                                            Some(false),
-                                        );
-                                        if ok {
-                                            self.selected_proj_dir = None;
-                                        }
-                                    }
-                                }
-                            }
-
-                            if !unsafe_dirs.is_empty()
-                                && styled_btn(ui, "一键清理不安全目录", ACCENT_AMBER).clicked()
-                            {
-                                let count = unsafe_dirs.len();
-                                let ok = self.mutate_and_save_cfg(
-                                    ctx,
-                                    |c| {
-                                        let cfg_snapshot = c.clone();
-                                        let mut kept = Vec::new();
-                                        for d in c.project_dirs.drain(..) {
-                                            if sandboxie::is_safe_user_dir_for_ini_rule(
-                                                &d,
-                                                &cfg_snapshot,
-                                                true,
-                                            ) {
-                                                kept.push(d);
-                                            } else if !c
-                                                .removed_project_dirs
-                                                .iter()
-                                                .any(|x| x.eq_ignore_ascii_case(&d))
-                                            {
-                                                c.removed_project_dirs.push(d);
-                                            }
-                                        }
-                                        c.project_dirs = kept;
-                                    },
-                                    format!(
-                                        "已移出 {count} 项不安全共享目录，请点击右上角「一键同步托管配置」从 Sandboxie.ini 彻底清除。"
-                                    ),
-                                    Some(false),
-                                );
-                                if ok {
-                                    self.selected_proj_dir = None;
-                                }
-                            }
-                        });
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // Card 4: Conflict DLL & Vault ClosedFilePath Rules (unified under 沙盒与规则!)
-                card_frame(ui, |ui| {
-                    section_title(
-                        ui,
-                        "沙盒屏蔽目录 (ClosedFilePath)",
-                        "阻断冲突钩子 DLL（如 MacType）；AgentBox 亦自动将 Codex 认证档案库加入只读屏蔽，改动后请同步托管配置",
-                    );
-                    ui.add_space(6.0);
+            });
+            egui::CollapsingHeader::new("基础路径").show(ui, |ui| {
+                ui.add_enabled_ui(unlocked, |ui| self.basic_paths(ctx, ui));
+            });
+            egui::CollapsingHeader::new("宿主机协议辅助").show(ui, |ui| {
+                ui.add_enabled_ui(!self.is_config_locked() && !self.in_sandbox, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        pill_badge(
-                            ui,
-                            "内置自动保护",
-                            egui::Color32::from_rgb(20, 83, 45),
-                            egui::Color32::from_rgb(134, 239, 172),
-                        );
-                        ui.label(
-                            egui::RichText::new(sandboxie::CODEX_AUTH_VAULT_CLOSED_RULE)
-                                .size(11.5)
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                    ui.add_space(6.0);
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgb(17, 19, 24))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 48, 60)))
-                        .corner_radius(6.0)
-                        .inner_margin(8.0)
-                        .show(ui, |ui| {
-                            ui.set_min_height(64.0);
-                            ui.set_width(ui.available_width());
-                            if self.cfg.conflict_dll_dirs.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("(无)")
-                                        .color(egui::Color32::from_rgb(107, 114, 128)),
-                                );
-                            }
-                            for (idx, dir) in self.cfg.conflict_dll_dirs.iter().enumerate() {
-                                let sel = self.selected_conflict_dir == Some(idx);
-                                if ui.selectable_label(sel, dir).clicked() {
-                                    self.selected_conflict_dir = Some(idx);
-                                }
-                            }
-                        });
-                    ui.add_space(8.0);
-                    ui.add_enabled_ui(!self.is_config_locked(), |ui| {
-                        ui.horizontal(|ui| {
-                            if styled_btn(ui, "+ 添加冲突目录", BG_BTN_SUBTLE).clicked() {
-                                if let Some(folder) = rfd::FileDialog::new()
-                                    .set_title("选择要在沙盒内屏蔽的冲突 DLL 目录（例如 MacType）")
-                                    .pick_folder()
-                                {
-                                    let chosen = sandboxie::normalize_windows_dir_path(
-                                        &folder.to_string_lossy(),
-                                    );
-                                    if !sandboxie::is_safe_user_dir_for_ini_rule(
-                                        &chosen, &self.cfg, false,
-                                    ) {
-                                        self.modal = ModalState::Alert {
-                                            title: "目录格式提示".to_string(),
-                                            message: format!(
-                                                "目录 [{chosen}] 包含非法控制字符或通配符，已拒绝添加。"
-                                            ),
-                                        };
-                                    } else if !self
-                                        .cfg
-                                        .conflict_dll_dirs
-                                        .iter()
-                                        .any(|d| d.eq_ignore_ascii_case(&chosen))
-                                    {
-                                        self.mutate_and_save_cfg(
-                                            ctx,
-                                            |c| {
-                                                c.conflict_dll_dirs.push(chosen.clone());
-                                                c.removed_conflict_dll_dirs
-                                                    .retain(|d| !d.eq_ignore_ascii_case(&chosen));
-                                            },
-                                            format!(
-                                                "已添加冲突屏蔽目录 [{chosen}]，请点击「一键同步托管配置」生效。"
-                                            ),
-                                            Some(false),
-                                        );
-                                    }
-                                }
-                            }
-                            if styled_btn(ui, "移除选中目录", BG_BTN_SUBTLE).clicked() {
-                                if let Some(idx) = self.selected_conflict_dir {
-                                    if idx < self.cfg.conflict_dll_dirs.len() {
-                                        let removed = self.cfg.conflict_dll_dirs[idx].clone();
-                                        let ok = self.mutate_and_save_cfg(
-                                            ctx,
-                                            |c| {
-                                                let rem = c.conflict_dll_dirs.remove(idx);
-                                                if !c
-                                                    .removed_conflict_dll_dirs
-                                                    .iter()
-                                                    .any(|d| d.eq_ignore_ascii_case(&rem))
-                                                {
-                                                    c.removed_conflict_dll_dirs.push(rem);
-                                                }
-                                            },
-                                            format!(
-                                                "已标记移除冲突屏蔽目录 [{removed}]，请点击「一键同步托管配置」从托管沙盒中清理。"
-                                            ),
-                                            Some(false),
-                                        );
-                                        if ok {
-                                            self.selected_conflict_dir = None;
-                                        }
-                                    }
-                                }
-                            }
-                        });
+                        if ui.button("修复宿主机链接用 Chrome 打开")
+                            .on_hover_text("确认后修改当前用户的 HTTP / HTTPS 打开命令").clicked() {
+                            self.modal = ModalState::ConfirmFixChromeRegistry;
+                        }
+                        let blocked = self.antigravity_protocol_blocked;
+                        let label = if blocked { "恢复 antigravity:// 自动唤起" } else { "屏蔽 antigravity:// 自动唤起" };
+                        if ui.button(label).on_hover_text("防止浏览器授权后唤起宿主机应用，屏蔽前备份原命令").clicked() {
+                            self.modal = ModalState::ConfirmToggleAntigravityProtocol { currently_blocked: blocked };
+                        }
                     });
                 });
             });
+            if styled_btn_enabled(ui, "打开 Sandboxie", BG_BTN_SUBTLE, !self.is_busy && !self.in_sandbox).clicked() {
+                self.launch_sandman();
+            }
+        });
     }
+
+    fn manage_boxes(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let enabled = self.can_manage_boxes();
+        ui.horizontal(|ui| {
+            ui.heading("沙盒管理");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if styled_btn_enabled(ui, "+ 新建沙盒", ACCENT_BLUE, enabled).clicked() {
+                    self.show_create = !self.show_create;
+                    self.show_adopt = false;
+                }
+                let count = self.unmanaged_boxes.len();
+                let (label, fill) = if count == 0 {
+                    ("纳管已有沙盒".into(), BG_BTN_SUBTLE)
+                } else {
+                    (format!("纳管已有沙盒 ({count})"), ACCENT_TEAL)
+                };
+                if styled_btn_enabled(ui, &label, fill, enabled).clicked() {
+                    self.show_adopt = !self.show_adopt;
+                    self.show_create = false;
+                }
+            });
+        });
+        if self.pending_vault_codex_login.is_some() {
+            ui.colored_label(WARNING_TEXT, "登录期间暂停沙盒管理和全量同步。");
+        }
+        if enabled && self.show_create {
+            ui.horizontal_wrapped(|ui| {
+                box_fields(
+                    ui,
+                    "create",
+                    &mut self.create_box_name,
+                    &mut self.create_box_color,
+                );
+                if styled_btn(ui, "确定", ACCENT_BLUE)
+                    .on_hover_text("创建后自动同步规则")
+                    .clicked()
+                {
+                    self.save_box(ctx, None);
+                }
+                if ui.button("取消").clicked() {
+                    self.show_create = false;
+                    self.create_box_name.clear();
+                }
+            });
+        }
+        if enabled && self.show_adopt {
+            if self.unmanaged_boxes.is_empty() {
+                ui.weak("没有可纳管的沙盒");
+            }
+            ui.horizontal_wrapped(|ui| {
+                for name in self.unmanaged_boxes.clone() {
+                    if ui.button(format!("纳管 {name}")).clicked() {
+                        self.mutate_and_save_cfg(
+                            ctx,
+                            |c| c.add_managed_box(&name),
+                            format!("已纳管 [{name}]，请同步配置。"),
+                            Some(true),
+                        );
+                    }
+                }
+            });
+        }
+        for i in 0..self.sandboxes.len() {
+            let info = &self.sandboxes[i];
+            let name = info.name.clone();
+            let editing = self.edit_target_box == name;
+            let edit = ui
+                .horizontal(|ui| {
+                    color_dot(ui, &info.border_color);
+                    ui.strong(&name);
+                    ui.label(self.box_status(info));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_enabled(
+                            enabled,
+                            egui::Button::new(if editing { "收起" } else { "编辑" }),
+                        )
+                        .clicked()
+                    })
+                    .inner
+                })
+                .inner;
+            if edit {
+                if editing {
+                    self.edit_target_box.clear();
+                } else {
+                    self.load_box_into_editor(&name);
+                }
+            }
+            if enabled && self.edit_target_box == name {
+                ui.push_id(&name, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        box_fields(
+                            ui,
+                            "edit",
+                            &mut self.edit_new_name,
+                            &mut self.edit_color_hex,
+                        );
+                        if styled_btn(ui, "保存并同步", ACCENT_BLUE)
+                            .on_hover_text("改名时自动停止进程并迁移目录")
+                            .clicked()
+                        {
+                            self.save_box(ctx, Some(&name));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("移出托管名单")
+                            .on_hover_text("保留 Sandboxie 中的沙盒和数据")
+                            .clicked()
+                            && self.mutate_and_save_cfg(
+                                ctx,
+                                |c| c.remove_managed_box(&name),
+                                format!("已移出托管名单，保留沙盒 [{name}]。"),
+                                Some(true),
+                            )
+                        {
+                            self.edit_target_box.clear();
+                        }
+                        if styled_btn(ui, "删除沙盒…", ACCENT_RED).clicked() {
+                            self.modal = ModalState::ConfirmDeleteBox {
+                                target: name.clone(),
+                            };
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    fn save_box(&mut self, ctx: &egui::Context, target: Option<&str>) {
+        let (name, color) = if target.is_some() {
+            (&self.edit_new_name, &self.edit_color_hex)
+        } else {
+            (&self.create_box_name, &self.create_box_color)
+        };
+        let name = name.trim().to_string();
+        let color = color.trim().to_string();
+        if let Err(message) = sandboxie::validate_box_name_for_manage(&name) {
+            self.modal = ModalState::Alert {
+                title: "名称格式提示".into(),
+                message,
+            };
+        } else if !sandboxie::is_valid_hex_color(&color) {
+            self.modal = ModalState::Alert {
+                title: "颜色格式提示".into(),
+                message: "请输入 6 位 Hex 颜色，例如 #00cc66。".into(),
+            };
+        } else {
+            self.run_privileged_action(
+                ctx,
+                PrivilegedActionReq {
+                    action: if target.is_some() {
+                        "edit-box"
+                    } else {
+                        "create-box"
+                    },
+                    box_name: Some(target.unwrap_or(&name)),
+                    new_name: target.map(|_| name.as_str()),
+                    border_color: Some(&color),
+                    delete_files: false,
+                    close_running: false,
+                },
+            );
+        }
+    }
+
+    fn agent_presets(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        for preset in BUILTIN_PRESETS {
+            let mut paths = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ctx,
+                ui.make_persistent_id(("paths", preset.id)),
+                false,
+            );
+            ui.horizontal(|ui| {
+                let mut enabled = self.cfg.is_agent_enabled(preset.id);
+                if ui
+                    .checkbox(&mut enabled, preset.name)
+                    .on_hover_text(preset.summary)
+                    .changed()
+                {
+                    if !enabled && self.cfg.enabled_agents.len() <= 1 {
+                        self.status_text = "至少保留启用 1 个 Agent 预设。".into();
+                    } else {
+                        self.mutate_and_save_cfg(
+                            ctx,
+                            |c| c.set_agent_enabled(preset.id, enabled),
+                            format!("已更新 {}，请同步配置。", preset.name),
+                            Some(false),
+                        );
+                    }
+                }
+                if self.cfg.is_agent_enabled(preset.id) {
+                    let found = preset
+                        .targets
+                        .iter()
+                        .filter(|t| self.target_detected(t.id))
+                        .count();
+                    if found == preset.targets.len() {
+                        ui.weak("已检测");
+                    } else {
+                        ui.colored_label(
+                            WARNING_TEXT,
+                            format!("已检测 {found}/{}", preset.targets.len()),
+                        );
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(if paths.is_open() {
+                            "路径 ▴"
+                        } else {
+                            "路径 ▾"
+                        })
+                        .clicked()
+                    {
+                        paths.toggle(ui);
+                    }
+                });
+            });
+            paths.show_body_unindented(ui, |ui| {
+                for target in preset.targets {
+                    ui.horizontal_wrapped(|ui| {
+                        let label = ui.label(target.label);
+                        if target.id == "gpt_desktop" {
+                            label.on_hover_text("桌面端与 CLI 共用沙盒账号。若 MSIX 受 AppContainer 限制，可指定解包版 ChatGPT.exe 或使用 Codex CLI。");
+                        }
+                        let path = self.resolved_target_exes.get(target.id).and_then(Option::as_ref);
+                        let custom = self.cfg.custom_tool_paths.get(target.id);
+                        if let Some(p) = path {
+                            ui.weak(p.display().to_string());
+                        } else {
+                            ui.colored_label(WARNING_TEXT, "未检测到路径");
+                        }
+                        if ui.button("浏览…").clicked() {
+                            let dialog = rfd::FileDialog::new().set_title(format!("选择 {}", target.label));
+                            let dialog = match target.kind {
+                                TargetKind::ElectronGui { .. } => dialog.add_filter("Executable", &["exe"]),
+                                TargetKind::TerminalCli => dialog.add_filter("CLI", &["exe", "cmd", "bat"]),
+                            };
+                            if let Some(file) = dialog.pick_file() {
+                                self.set_tool_path(ctx, target.id, Some(file.to_string_lossy().into_owned()));
+                            }
+                        } else if custom.is_some() && ui.button("恢复自动探测").clicked() {
+                            self.set_tool_path(ctx, target.id, None);
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    fn set_tool_path(&mut self, ctx: &egui::Context, id: &str, path: Option<String>) {
+        if self.mutate_and_save_cfg(
+            ctx,
+            |cfg| {
+                // Remove only the matching legacy override, keeping other candidates intact.
+                if let Some(old) = cfg.custom_tool_paths.remove(id) {
+                    if id == "ag_agent" {
+                        cfg.agent_candidates
+                            .retain(|p| !p.eq_ignore_ascii_case(&old));
+                    } else if id == "ag_ide" && cfg.ide_exe.eq_ignore_ascii_case(&old) {
+                        cfg.ide_exe.clear();
+                    }
+                }
+                if let Some(path) = path {
+                    if id == "ag_ide" {
+                        cfg.ide_exe = path.clone();
+                    } else if id == "ag_agent" {
+                        cfg.agent_candidates
+                            .retain(|p| !p.eq_ignore_ascii_case(&path));
+                        cfg.agent_candidates.insert(0, path.clone());
+                    }
+                    cfg.custom_tool_paths.insert(id.into(), path);
+                }
+            },
+            "已更新工具路径。".into(),
+            Some(false),
+        ) {
+            self.resolved_target_exes
+                .insert(id.into(), self.cfg.resolve_target_exe(id));
+        }
+    }
+
+    fn directory_rules(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        shared: bool,
+        unsafe_dirs: &[String],
+    ) {
+        if !shared {
+            ui.label(format!(
+                "Codex 认证档案库自动保护  {}",
+                sandboxie::CODEX_AUTH_VAULT_CLOSED_RULE
+            ));
+        }
+        if !unsafe_dirs.is_empty() {
+            ui.colored_label(
+                WARNING_TEXT,
+                "历史共享目录可能破坏账号隔离。清理后请同步配置。",
+            );
+            if styled_btn(ui, "一键清理不安全目录", ACCENT_AMBER).clicked() {
+                self.remove_dirs(ctx, true, unsafe_dirs);
+            }
+        }
+        let dirs = if shared {
+            &self.cfg.project_dirs
+        } else {
+            &self.cfg.conflict_dll_dirs
+        };
+        let mut remove = None;
+        for dir in dirs {
+            ui.horizontal_wrapped(|ui| {
+                if unsafe_dirs.contains(dir) {
+                    ui.colored_label(WARNING_TEXT, dir);
+                } else {
+                    ui.label(dir);
+                }
+                if ui.small_button("移除").clicked() {
+                    remove = Some(dir.clone());
+                }
+            });
+        }
+        if let Some(dir) = remove {
+            self.remove_dirs(ctx, shared, &[dir]);
+        }
+        if ui.button("+ 添加目录").clicked()
+            && let Some(folder) = rfd::FileDialog::new()
+                .set_title(if shared {
+                    "选择共享项目目录"
+                } else {
+                    "选择要屏蔽的冲突 DLL 目录"
+                })
+                .pick_folder()
+        {
+            let chosen = sandboxie::normalize_windows_dir_path(&folder.to_string_lossy());
+            if !sandboxie::is_safe_user_dir_for_ini_rule(&chosen, &self.cfg, shared) {
+                self.modal = ModalState::Alert {
+                    title: "目录安全拦截".into(),
+                    message: format!(
+                        "目录 [{chosen}] 不符合规则。不能包含通配符或控制字符，禁止共享整个用户主目录、系统目录或 Sandboxie 目录。"
+                    ),
+                };
+                return;
+            }
+            self.mutate_and_save_cfg(
+                ctx,
+                |cfg| {
+                    let (dirs, removed) = rule_dirs(cfg, shared);
+                    if !dirs.iter().any(|d| d.eq_ignore_ascii_case(&chosen)) {
+                        dirs.push(chosen.clone());
+                    }
+                    removed.retain(|d| !d.eq_ignore_ascii_case(&chosen));
+                },
+                format!("已添加 [{chosen}]，请同步配置。"),
+                Some(false),
+            );
+        }
+    }
+
+    fn remove_dirs(&mut self, ctx: &egui::Context, shared: bool, selected: &[String]) {
+        self.mutate_and_save_cfg(
+            ctx,
+            |cfg| {
+                let (dirs, removed) = rule_dirs(cfg, shared);
+                dirs.retain(|dir| {
+                    if !selected.contains(dir) {
+                        return true;
+                    }
+                    if !removed.iter().any(|d| d.eq_ignore_ascii_case(dir)) {
+                        removed.push(dir.clone());
+                    }
+                    false
+                });
+            },
+            format!("已移除 {} 项目录，请同步配置。", selected.len()),
+            Some(false),
+        );
+    }
+
+    fn basic_paths(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let pending = self.pending_vault_codex_login.is_some();
+        egui::Grid::new("paths_grid").show(ui, |ui| {
+            for (label, value, file) in [
+                ("Sandboxie-Plus 目录", &mut self.path_sbie_dir, false),
+                ("兜底沙盒根目录", &mut self.path_root_dir, false),
+                ("Chrome 路径", &mut self.path_chrome_exe, true),
+            ] {
+                ui.label(label);
+                let enabled = file || !pending;
+                ui.add_enabled(
+                    enabled,
+                    egui::TextEdit::singleline(value).desired_width(470.0),
+                );
+                if ui
+                    .add_enabled(enabled, egui::Button::new("浏览…"))
+                    .clicked()
+                {
+                    let dialog = rfd::FileDialog::new().set_title(label);
+                    if file {
+                        if let Some(p) = dialog.add_filter("Executable", &["exe"]).pick_file() {
+                            *value = p.to_string_lossy().into_owned();
+                        }
+                    } else if let Some(p) = dialog.pick_folder() {
+                        *value = sandboxie::normalize_windows_dir_path(&p.to_string_lossy());
+                    }
+                }
+                ui.end_row();
+            }
+        });
+        if styled_btn(ui, "保存路径", ACCENT_BLUE).clicked() {
+            let sbie = sandboxie::normalize_windows_dir_path(&self.path_sbie_dir);
+            let root = sandboxie::normalize_windows_dir_path(&self.path_root_dir);
+            if pending
+                && (!sbie.eq_ignore_ascii_case(&self.cfg.sandboxie_dir)
+                    || !root.eq_ignore_ascii_case(&self.cfg.sandbox_root_dir))
+            {
+                self.status_text = "登录期间禁止修改 Sandboxie 或沙盒根目录。".into();
+                return;
+            }
+            let chrome = self.path_chrome_exe.trim().to_string();
+            self.mutate_and_save_cfg(
+                ctx,
+                |cfg| {
+                    cfg.sandboxie_dir = sbie;
+                    cfg.sandbox_root_dir = root;
+                    cfg.chrome_exe = chrome;
+                },
+                "已保存基础路径。".into(),
+                Some(true),
+            );
+        }
+    }
+}
+
+fn rule_dirs(cfg: &mut AppConfig, shared: bool) -> (&mut Vec<String>, &mut Vec<String>) {
+    if shared {
+        (&mut cfg.project_dirs, &mut cfg.removed_project_dirs)
+    } else {
+        (
+            &mut cfg.conflict_dll_dirs,
+            &mut cfg.removed_conflict_dll_dirs,
+        )
+    }
+}
+
+fn nonempty(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| value.into())
+}
+
+fn color_dot(ui: &mut egui::Ui, hex: &str) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 12.0), egui::Sense::hover());
+    ui.painter()
+        .circle_filled(r.center(), 4.5, parse_hex_color32(hex));
+}
+
+fn box_fields(ui: &mut egui::Ui, id: &str, name: &mut String, color: &mut String) {
+    ui.label("名称");
+    ui.add(
+        egui::TextEdit::singleline(name)
+            .desired_width(150.0)
+            .hint_text("例如 work_box"),
+    );
+    ui.label("颜色");
+    color_dot(ui, color);
+    egui::ComboBox::from_id_salt(id)
+        .width(128.0)
+        .truncate()
+        .selected_text(color_label(color))
+        .show_ui(ui, |ui| {
+            for &(hex, label) in COLOR_PRESETS {
+                ui.selectable_value(color, hex.into(), format!("{hex} {label}"));
+            }
+        });
+    ui.add(egui::TextEdit::singleline(color).desired_width(74.0));
+}
+
+fn profile_combo(ui: &mut egui::Ui, id: &str, label: String, list: impl FnOnce(&mut egui::Ui)) {
+    // ComboBox::width is a minimum. Bound the child so a long label cannot push Apply off-screen.
+    ui.allocate_ui(egui::vec2(350.0, 24.0), |ui| {
+        egui::ComboBox::from_id_salt(id)
+            .width(350.0)
+            .truncate()
+            .selected_text(&label)
+            .show_ui(ui, list)
+            .response
+            .on_hover_text(label);
+    });
+}
+
+fn chrome_combo(
+    ui: &mut egui::Ui,
+    profiles: &[ChromeProfileInfo],
+    selected: &mut String,
+    default: &str,
+) {
+    let label = if selected.is_empty() {
+        default.to_string()
+    } else {
+        profiles
+            .iter()
+            .find(|p| p.dir_name == *selected)
+            .map(ChromeProfileInfo::label)
+            .unwrap_or_else(|| selected.clone())
+    };
+    profile_combo(ui, default, label, |ui| {
+        ui.selectable_value(selected, String::new(), default);
+        for p in profiles {
+            ui.selectable_value(selected, p.dir_name.clone(), p.label());
+        }
+    });
+}
+
+impl BoxManagerApp {
 
     fn ui_modals(&mut self, ctx: &egui::Context) {
         let modal = self.modal.clone();
@@ -5607,18 +4451,6 @@ fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
-fn sub_panel(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE
-        .fill(BG_BASE)
-        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(35, 42, 56)))
-        .corner_radius(7.0)
-        .inner_margin(egui::Margin::symmetric(10, 7))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add_contents(ui);
-        });
-}
-
 fn section_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     ui.label(
         egui::RichText::new(title)
@@ -5671,41 +4503,6 @@ fn styled_btn_enabled(
             .corner_radius(6.0)
             .min_size(egui::vec2(0.0, 29.0)),
     )
-}
-
-fn tab_btn_badge(
-    ui: &mut egui::Ui,
-    current: &mut ActiveTab,
-    target: ActiveTab,
-    label: &str,
-    badge: Option<String>,
-) {
-    let active = *current == target;
-    let fill = if active { ACCENT_BLUE } else { BG_SURFACE };
-    let text_col = if active {
-        egui::Color32::WHITE
-    } else {
-        TEXT_SECONDARY
-    };
-    let display = match badge {
-        Some(b) => format!("{label}  [{b}]"),
-        None => label.to_string(),
-    };
-    let btn = egui::Button::new(egui::RichText::new(display).size(12.5).color(text_col))
-        .fill(fill)
-        .stroke(egui::Stroke::new(
-            1.0,
-            if active {
-                egui::Color32::from_rgb(96, 165, 250)
-            } else {
-                BORDER_SUBTLE
-            },
-        ))
-        .corner_radius(7.0)
-        .min_size(egui::vec2(0.0, 30.0));
-    if ui.add(btn).clicked() {
-        *current = target;
-    }
 }
 
 fn parse_hex_color32(hex: &str) -> egui::Color32 {
@@ -5764,4 +4561,301 @@ fn setup_dark_style(ctx: &egui::Context) {
     visuals.widgets.active.bg_fill = egui::Color32::from_rgb(51, 65, 85);
     visuals.selection.bg_fill = ACCENT_BLUE;
     ctx.set_visuals(visuals);
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    fn app() -> BoxManagerApp {
+        let cfg = AppConfig {
+            enabled_agents: BUILTIN_PRESETS.iter().map(|p| p.id.into()).collect(),
+            managed_boxes: Some(vec!["Work".into()]),
+            ..AppConfig::default()
+        };
+        let mut app = BoxManagerApp::initial(cfg, PathBuf::new(), false, false);
+        app.sandboxes.push(SandboxInfo {
+            name: "Work".into(),
+            border_color: "#00cc66".into(),
+            account_summary: "GPT: test@example.com (Plus)".into(),
+            preset_accounts: HashMap::new(),
+            account_warning: None,
+            running_pids: 0,
+            probe_error: None,
+            target_states: HashMap::new(),
+            shadow_count: 0,
+            missing_count: 0,
+            trailing_slash_count: 0,
+            stale_removed_count: 0,
+            quarantine_dir: None,
+            chrome_profile: None,
+            codex_auth_profile: None,
+        });
+        app.login_ready_boxes.push("Work".into());
+        app.selected_box = Some("Work".into());
+        app.import_codex_from_box = "Work".into();
+        app.resolved_target_exes
+            .insert("codex_cli".into(), Some("codex.exe".into()));
+        app
+    }
+
+    fn session() -> sandboxie::VaultCodexLoginSession {
+        sandboxie::VaultCodexLoginSession {
+            runner_box: "WORK".into(),
+            login_chrome_profile: None,
+            box_user_dir: PathBuf::new(),
+            auth_file_path: PathBuf::new(),
+            prev_auth_backup_path: None,
+            started_at: sandboxie::login_timestamp(),
+            status_note: String::new(),
+            isolation_failed: false,
+        }
+    }
+
+    #[test]
+    fn account_modes_validate_only_the_current_source() {
+        use AddAccountMode::*;
+        let mut app = app();
+        assert!(app.add_account_blocker(Login).is_none());
+        app.new_codex_profile_id = "bad/name".into();
+        for mode in [Host, File, Box] {
+            assert!(app.add_account_blocker(mode).is_some());
+        }
+        assert!(app.add_account_blocker(Login).is_none());
+        app.new_codex_profile_id.clear();
+        app.sandboxes[0].probe_error = Some("unknown".into());
+        assert!(app.add_account_blocker(Login).is_some());
+        app.sandboxes[0].probe_error = None;
+        app.login_state = LoginState::Invalid("invalid".into());
+        assert!(app.add_account_blocker(Login).is_some());
+        app.login_state = LoginState::Waiting;
+        app.pending_vault_codex_login = Some(session());
+        assert!(app.add_account_blocker(Login).is_some());
+        assert!(app.add_account_blocker(Box).is_some());
+        assert!(app.add_account_blocker(Host).is_none());
+        assert!(app.add_account_blocker(File).is_none());
+        app.pending_vault_codex_login = None;
+        assert!(app.add_account_blocker(Box).is_none());
+        app.pending_config_reload = true;
+        for mode in [Login, Host, File, Box] {
+            assert!(app.add_account_blocker(mode).is_some());
+        }
+    }
+
+    #[test]
+    fn bindings_and_global_sync_respect_login_ownership() {
+        let mut app = app();
+        assert!(app.can_manage_boxes());
+        assert!(!app.can_apply_binding("Work", None, ""));
+        assert!(!app.can_apply_binding("Work", Some("Default"), "Default"));
+        assert!(app.can_apply_binding("Work", Some("@host"), ""));
+        app.is_busy = true;
+        assert!(!app.can_apply_binding("Work", None, "@host"));
+        app.is_busy = false;
+        app.pending_vault_codex_login = Some(session());
+        assert!(!app.can_manage_boxes());
+        assert!(!app.can_apply_binding("Work", None, "@host"));
+        assert!(app.can_apply_binding("Other", None, "@host"));
+    }
+
+    fn labels(app: &mut BoxManagerApp, size: egui::Vec2) -> Vec<(String, egui::Rect, egui::Rect)> {
+        let ctx = egui::Context::default();
+        setup_chinese_fonts(&ctx);
+        setup_dark_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let _ = ctx.run(input.clone(), |ctx| app.render(ctx));
+        ctx.run(input, |ctx| app.render(ctx))
+            .shapes
+            .into_iter()
+            .filter_map(|s| {
+                if let egui::Shape::Text(t) = s.shape {
+                    Some((
+                        t.galley.text().into(),
+                        t.galley.rect.translate(t.pos.to_vec2()),
+                        s.clip_rect,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn workbench_controls_fit_both_window_sizes() {
+        let mut app = app();
+        let name = "W".repeat(32);
+        app.sandboxes[0].name = name.clone();
+        app.selected_box = Some(name);
+        app.cfg
+            .set_box_chrome_profile(app.selected_box.as_ref().unwrap(), Some(&"P".repeat(80)));
+        for i in 0..30 {
+            let mut other = app.sandboxes[0].clone();
+            other.name = format!("Box{i}");
+            app.sandboxes.push(other);
+        }
+        for size in [egui::vec2(960.0, 650.0), egui::vec2(1140.0, 760.0)] {
+            let rows = labels(&mut app, size);
+            let mut controls = vec!["更多 ▾", "Chrome", "Codex", "应用", "GUI", "CLI"];
+            controls.extend(
+                BUILTIN_PRESETS
+                    .iter()
+                    .flat_map(|p| p.targets)
+                    .map(|t| t.label),
+            );
+            assert_eq!(rows.iter().filter(|(t, _, _)| t == "应用").count(), 2);
+            let mut seen = Vec::new();
+            for label in controls {
+                let mut found = false;
+                for (text, rect, clip) in rows.iter().filter(|(t, _, _)| t == label) {
+                    found = true;
+                    assert!(
+                        clip.expand(1.0).contains_rect(*rect)
+                            && rect.left() > 235.0
+                            && rect.right() <= size.x
+                            && rect.bottom() < size.y - 28.0,
+                        "{text} {rect:?} {clip:?} {size:?}"
+                    );
+                    assert!(
+                        seen.iter().all(|r: &egui::Rect| !r.intersects(*rect)),
+                        "overlap at {text}"
+                    );
+                    seen.push(*rect);
+                }
+                assert!(found, "missing {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_confirmed_empty_list_offers_creation() {
+        let mut app = app();
+        app.sandboxes.clear();
+        let empty = |app: &mut BoxManagerApp| {
+            labels(app, egui::vec2(960.0, 650.0))
+                .iter()
+                .any(|(s, _, _)| s == "新建或纳管沙盒")
+        };
+        assert!(!empty(&mut app));
+        app.cfg.managed_boxes = Some(vec![]);
+        assert!(empty(&mut app));
+        app.refresh_in_flight = true;
+        assert!(!empty(&mut app));
+        app.refresh_in_flight = false;
+        app.ini_read_error = Some("ini".into());
+        assert!(!empty(&mut app));
+        app.ini_read_error = None;
+        app.last_reload_error = Some("reload".into());
+        assert!(!empty(&mut app));
+    }
+
+    #[test]
+    fn login_start_collapses_inline_form_and_keeps_recovery_global() {
+        let mut app = app();
+        app.add_account_mode = Some(AddAccountMode::Login);
+        app.tx
+            .send(WorkerEvent::VaultCodexLoginStarted {
+                session: Box::new(session()),
+            })
+            .unwrap();
+        app.drain_worker_events(&egui::Context::default());
+        assert_eq!(app.add_account_mode, None);
+        assert!(matches!(app.modal, ModalState::None));
+        for tab in [
+            ActiveTab::Launch,
+            ActiveTab::AuthCenter,
+            ActiveTab::ManageBoxes,
+        ] {
+            app.active_tab = tab;
+            let rows = labels(&mut app, egui::vec2(960.0, 650.0));
+            assert!(rows.iter().any(|(s, _, _)| s == "取消并还原"));
+            if tab == ActiveTab::Launch {
+                assert!(
+                    !rows
+                        .iter()
+                        .any(|(s, _, _)| matches!(s.as_str(), "应用" | "更多 ▾" | "CLI"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn add_account_panel_is_inline_and_shows_only_selected_inputs() {
+        use AddAccountMode::*;
+        let mut app = app();
+        app.active_tab = ActiveTab::AuthCenter;
+        for mode in [Login, Host, File, Box] {
+            app.add_account_mode = Some(mode);
+            let rows = labels(&mut app, egui::vec2(960.0, 650.0));
+            let visible = |label: &str| rows.iter().any(|(s, _, _)| s == label);
+            assert!(matches!(app.modal, ModalState::None));
+            assert!(visible("取消"));
+            assert_eq!(visible("登录浏览器"), mode == Login);
+            assert_eq!(visible("开始登录"), mode == Login);
+            assert_eq!(visible("档案名（可选）"), mode != Login);
+            assert_eq!(visible("选择文件并导入..."), mode == File);
+            assert_eq!(visible("导入"), matches!(mode, Host | Box));
+            assert_eq!(visible("Work"), mode == Box);
+        }
+    }
+
+    #[test]
+    fn alerts_coexist_and_unsafe_directories_open_by_default() {
+        let mut app = app();
+        app.active_tab = ActiveTab::ManageBoxes;
+        app.cfg.project_dirs.push("bad*path".into());
+        app.ini_read_error = Some("read_failed".into());
+        app.last_reload_error = Some("reload_failed".into());
+        app.cfg.load_error = Some("config_failed".into());
+        app.login_state = LoginState::Invalid("login_failed".into());
+        app.in_sandbox = true;
+        app.is_admin = true;
+        let rows = labels(&mut app, egui::vec2(1140.0, 760.0));
+        for alert in [
+            "沙盒内运行",
+            "管理员权限",
+            "read_failed",
+            "reload_failed",
+            "config_failed",
+            "重置为默认配置",
+            "重新同步并重载",
+            "login_failed",
+            "清理无效记录",
+            "一键清理不安全目录",
+        ] {
+            assert!(
+                rows.iter().any(|(s, _, _)| s.contains(alert)),
+                "missing {alert}"
+            );
+        }
+    }
+
+    #[test]
+    fn changing_one_binding_preserves_the_other_draft_and_reset_clears_codex() {
+        let mut app = app();
+        app.cfg.set_box_codex_auth_profile("Work", Some("old"));
+        app.launch_synced_box = app.selected_box.clone();
+        app.launch_chrome_profile_sel = "Profile 1".into();
+        app.launch_codex_profile_sel = "old".into();
+        let mut next = app.cfg.clone();
+        next.set_box_codex_auth_profile("Work", None);
+        app.tx
+            .send(WorkerEvent::ActionFinished {
+                status: String::new(),
+                alert: None,
+                trigger_refresh: false,
+                require_config_reload: false,
+                updated_cfg: Some(Box::new(next)),
+                select_box: None,
+                clear_create_name: false,
+                sync_path_fields: false,
+            })
+            .unwrap();
+        app.drain_worker_events(&egui::Context::default());
+        assert_eq!(app.launch_chrome_profile_sel, "Profile 1");
+        assert!(app.launch_codex_profile_sel.is_empty());
+    }
 }

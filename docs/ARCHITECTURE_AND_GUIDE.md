@@ -7,10 +7,13 @@
 ## 1. 模块结构
 
 - `src/agents.rs`：声明式多 Agent 预设注册表（`BUILTIN_PRESETS`），统一定义 **Google Antigravity、Cursor、Windsurf、Claude Code、OpenAI GPT / Codex (桌面端 + CLI)、Gemini CLI** 的共享路径、隔离路径、驻留回收进程、路径自动探测（含 `WindowsApps` 重解析点别名与 AppModel 注册表识别）与只读账号识别探针（含 Codex JWT 载荷只读提取邮箱与套餐计划）。
-- `src/config.rs`：`config.json` 原子读写、损坏备份保护（`config.json.corrupt-*`）、v1 → v2 无损向后兼容升级（旧配置自动保持 `enabledAgents: ["antigravity"]` 不破坏现有沙盒）、Chrome `Local State` Profile 枚举。
-- `src/sandboxie.rs`：Sandboxie-Plus 核心引擎——按已启用预设汇总去重 `OpenFilePath` / `WriteFilePath` / `ReadFilePath` / `ClosedFilePath` / `LingerProcess`；托管白名单过滤；时间戳轮转备份与原子写；无损隔离区影子迁移（`_agbm_quarantine`）；多目标进程与窗口可见性探测；原生 Win32 沙盒内 Chrome Profile 绑定与启动自愈；GUI 防双开与 CLI 隔离 PowerShell 终端启动。
+- `src/config.rs`：`config.json` 原子读写、损坏备份保护（`config.json.corrupt-*`）、v1 → v2 无损向后兼容升级（旧配置自动保持 `enabledAgents: ["antigravity"]` 不破坏现有沙盒；遗留的 `enableLocalRelay` / `localRelayPort` 字段读取时自动忽略、保存时不再写回）、Chrome `Local State` Profile 枚举。
+- `src/sandboxie.rs`：Sandboxie-Plus 核心引擎——按已启用预设汇总去重 `OpenFilePath` / `WriteFilePath` / `ReadFilePath` / `ClosedFilePath` / `LingerProcess`；托管白名单过滤；时间戳轮转备份与原子写；无损隔离区影子迁移（`_agbm_quarantine`）；多目标进程与窗口可见性探测；原生 Win32 沙盒内 Chrome Profile 绑定与启动自愈；GUI 防双开与 CLI 隔离 PowerShell 终端启动（全链路不探测、不注入任何代理配置）。
 - `src/winapi.rs`：Win32 封装（UAC 提权、`MoveFileExW` 原子替换、`GetLocalTime`、SCM `SbieSvc` 状态、`OpenProcess`+`QueryFullProcessImageNameW`、`EnumWindows` 可见性检测与窗口唤起、Chrome 与系统 `UserChoice` ProgId 注册表探测、`HKCR`/`HKCU` 写入）。
-- `src/ui.rs`：4 标签页高内聚异步暗色界面（1.5 秒后台轮询、精简「工作台」、带一键隔离自动入库 Codex 登录与 Chrome 扩展同步的「账号与认证」、统一 `Sandboxie.ini` 规则的「沙盒与规则」、合并 Agent 预设/网络中继/系统路径的「工具与系统」）。
+- `src/ui.rs`：3 标签页极简异步暗色界面（Less is More，1.5 秒后台轮询）：
+  - **「工作台」**：左栏沙盒列表 + 右栏当前沙盒控制区（实际登录态、`更多 ▾` 次级动作菜单、Chrome / Codex 身份绑定与变更才启用的 `应用` 按钮、GUI / CLI 启动行）；
+  - **「账号」**：统一内联 `+ 添加账号` 面板（浏览器登录 / 从宿主机导入 / 从本地 JSON 导入 / 从已有沙盒导入单选切换，不阻塞后台 1.5s 登录轮询）、Codex 账号列表、宿主机 Codex 切换、默认折叠的 `Chrome Profiles` 与 `Chrome 扩展同步`；
+  - **「管理」**：统一收纳沙盒新建/纳管/编辑、单行 `Agent 预设`（展开查看/修改可执行路径）、支持行内移除的共享/冲突目录（发现不安全目录自动展开）、默认折叠的运行选项 / 基础路径 / 宿主机协议辅助与 `打开 Sandboxie` 入口；顶部全局栏集中展示「刷新」「同步配置」与独立异常/登录恢复条。
 
 ---
 
@@ -32,7 +35,7 @@
      - 独立档案库位于 `%LocalAppData%\AgentBox\codex_auth_profiles\<profile_id>.json`（由 `ClosedFilePath=%LocalAppData%\AgentBox\codex_auth_profiles\*` 严格禁止所有托管沙盒读取，避免跨档案凭据泄露），支持从宿主机、本地 JSON 文件或任意沙盒提取保存；
      - 每个托管沙盒的 `boxCodexAuthProfiles` 与 `boxChromeProfiles` 完全正交，可在启动页或管理页自由组合（沙盒独立 / 同步宿主机快照 `@host` / 指定档案），原子写入 `<box>\user\current\.codex\auth.json` 实现运行中热切换（解决沙盒内 Agent 指挥 Codex 时因 `WriteFilePath` 隐藏宿主机 `auth.json` 导致未授权的问题），且每次从 AgentBox 启动任意目标（Antigravity / IDE / Claude / Codex 等）前自动自愈；
      - 宿主机本身同样支持从档案库选择任意认证档案一键切换（`hostCodexAuthProfile`，首次切换前自动备份未纳管的原宿主机 `auth.json`）；切换走原绑定档案前或把某档案分配给新目标前，均自动扫描已跟踪该档案的沙盒/宿主机，将更新的 `last_refresh` Token 回写档案库；若多个沙盒或沙盒与宿主机共用同一 Codex 档案 / `@host`，会在快照、分配与启动反馈中显式提示 OAuth Refresh Token 并发轮换互踢风险。
-   - **自动登录独占**：只选择确认已停止、无 Codex 账号且隔离规则合格的托管沙盒。登录占用期间暂停该沙盒的启动、身份切换、重置与管理操作。没有可用沙盒时在「沙盒与规则」新建登录专用沙盒并同步。
+   - **自动登录独占**：只选择确认已停止、无 Codex 账号且隔离规则合格的托管沙盒。登录占用期间暂停该沙盒的启动、身份切换、重置与管理操作。没有可用沙盒时在「管理」页新建登录专用沙盒并点击「同步配置」。
    - **中断恢复**：本地 AgentBox 目录下的 `pending_vault_codex_login.json` 只存路径、沙盒、Profile 与时间，备份另存于受保护的档案目录。重启后可选择还原清理或重新接管检测，等待 10 分钟后可继续或取消。入库后还原失败时通过顶部提示重试，无需重复入库。
    - **身份切换与重置**：后台先应用或校验，再保存绑定。Chrome 运行状态未知时暂停切换。磁盘操作完成后若保存失败，请重试，重启仍可能按旧配置应用。
    - **配置状态**：INI 读取失败、规则差异和上次重载失败单独显示。普通刷新不会消除重载告警，重新同步并成功重载后才清除。管理子进程退出码 0 表示成功，1 表示操作失败，2 表示已写入但重载失败。启动时凭据隔断失败会弹窗提示。
@@ -42,15 +45,14 @@
      1. 严格白名单复制勾选扩展的数据目录（`Local Extension Settings\<id>`、`Sync Extension Settings\<id>`、`IndexedDB\chrome-extension_<id>_0.indexeddb.{leveldb,blob}`，跳过 `LOCK`、全路径拦截重解析点/联接点、覆盖目标旧数据前自动备份至 `AgentBoxExtSyncBackup` 并轮转保留最近 3 份）。不复制浏览器 Cookie、密码或账号配置。扩展自身可能保存会话，请按需勾选。
      2. 仅为已勾选的商店扩展追加当前 Windows 用户的外部安装注册。非商店扩展只复制数据。
    - 切换源时剔除新源不存在的勾选项。单一目标失效后必须重新选择。复制失败时还原当前子目录，保留已完成的目录，后续目标不执行。检查结果弹窗中的还原状态和备份路径。
+10. **零代理干预边界（Zero Proxy Config）**：AgentBox 完全不关注也不管理任何代理设置——不提供本地中继配置，不读取宿主机 WinINET `ProxyEnable` / `ProxyServer`，不向沙盒 RegHive、环境变量（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`）或浏览器/CLI 启动参数注入任何代理信息，全部网络接管交由操作系统或外部网络工具（如透明接管/分流软件）统一处理。旧版 `config.json` 中遗留的 `enableLocalRelay` / `localRelayPort` 字段会在反序列化时静默忽略，再次保存配置后自动去除。
 
 ---
 
 ## 3. 宿主机验收清单
 
-1. 关闭旧版 `AntigravityBoxManager.exe`，从宿主机直接双击根目录 **`AgentBox.exe`**。
-2. 确认原有 4 个托管沙盒（`runaanis06`、`maquisnoeleen`、`wwcc671`、`AG_PRO4`）、登录账号、Chrome Profile 绑定均原样继承且保持绿色同步状态。
-3. 切到 **「适配 Agent 预设」**，确认自动探测到了本机的 `Claude Code`、`Codex`、`Gemini CLI` 路径；按需勾选启用的预设并点一次 **「一键同步托管配置」**。
-4. 回到 **「账号沙箱启动」**，验证：
-   - GUI 工具（Antigravity Agent / IDE / Cursor / Windsurf）前台运行时灰显防双开、后台隐藏时可一键唤起；
-   - CLI 工具（Claude Code / Codex / Gemini CLI）点击后弹出带彩色沙盒边框的隔离 PowerShell 终端且工作目录在你的项目目录下。
-5. 验收完成后即可把外层文件夹名手动改为 `E:\Projects\AgentBox`（并同步更新反重力项目设置里的工作区路径）。
+1. 关闭旧版 `AgentBox.exe`，从宿主机直接双击根目录 **`AgentBox.exe`**。
+2. 确认界面已收敛为 **「工作台 / 账号 / 管理」** 3 个顶层标签页，且不再出现任何代理/中继配置项；原有托管沙盒、登录账号与 Chrome / Codex 绑定均原样继承（旧 `config.json` 若含 `enableLocalRelay` / `localRelayPort` 不报错且不丢失数据）。
+3. 切到 **「管理」**，确认沙盒列表、单行 `Agent 预设`（含展开路径检查）、默认折叠的共享/冲突目录与系统选项均可正常展开保存，并点一次右上角 **「同步配置」**。
+4. 切到 **「账号」**，点击 **「+ 添加账号」** 确认内联面板的 4 种添加模式（浏览器登录 / 从宿主机导入 / 从本地 JSON 导入 / 从已有沙盒导入）切换流畅，宿主机 Codex 切换与默认折叠的 `Chrome Profiles` / `Chrome 扩展同步` 正常可用。
+5. 回到 **「工作台」**，验证左栏选盒、右栏身份绑定（变更后 `应用` 按钮高亮可用）、`更多 ▾` 次级动作菜单，以及 GUI 防双开/后台唤起与 CLI 隔离 PowerShell 终端启动（且终端内无 `AgentBox` 注入的 `HTTP_PROXY` 等代理变量）。

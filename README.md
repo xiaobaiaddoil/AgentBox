@@ -60,9 +60,9 @@ Copy-Item target\release\AgentBox.exe .\AgentBox.exe -Force
 
 ### 使用方式
 1. 参考 [config.example.json](./config.example.json) 配置，或直接从宿主机双击运行 `AgentBox.exe`（从旧版 `AntigravityBoxManager` 升级会自动无损继承原有 `config.json` 与全部已登录沙盒）。
-2. 在 **「适配 Agent 预设」** 中勾选你本机需要多账号隔离的 AI Agent 工具。
-3. 点击右上角 **「一键同步托管配置」**（自动按需 UAC 提权写入 `Sandboxie.ini` 并重载）。
-4. 回到 **「账号沙箱启动」**，选中对应沙盒即可一键启动 GUI 或隔离终端。
+2. 在 **「管理」** 页的 **「Agent 预设」** 中勾选你本机需要多账号隔离的 AI Agent 工具。
+3. 点击右上角 **「同步配置」**（自动按需 UAC 提权写入 `Sandboxie.ini` 并重载）。
+4. 回到 **「工作台」**，选中对应沙盒即可配置 Chrome / Codex 身份绑定并一键启动 GUI 或隔离终端（多账号入库与宿主机切换统一在 **「账号」** 页完成）。
 
 详细架构与隔离边界说明请参阅 [docs/ARCHITECTURE_AND_GUIDE.md](./docs/ARCHITECTURE_AND_GUIDE.md)。
 

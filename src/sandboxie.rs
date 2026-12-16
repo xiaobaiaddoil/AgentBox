@@ -1461,14 +1461,14 @@ pub fn check_open_credentials_error(cfg: &AppConfig, box_name: &str) -> Option<S
     }
     match (in_global, in_box) {
         (true, true) => Some(format!(
-            "安全保护：[GlobalSettings] 与沙盒 [{box_name}] 均配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请手动从 Sandboxie.ini 的 [GlobalSettings] 移除该规则，并点击「一键同步托管配置」清理 [{box_name}] 后重试。"
+            "安全保护：[GlobalSettings] 与沙盒 [{box_name}] 均配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请手动从 Sandboxie.ini 的 [GlobalSettings] 移除该规则，并点击右上角「同步配置」清理 [{box_name}] 后重试。"
         )),
         (true, false) => Some(
             "安全保护：[GlobalSettings] 配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请手动从 Sandboxie.ini 的 [GlobalSettings] 移除该规则并重载后重试。"
                 .to_string(),
         ),
         (false, true) => Some(format!(
-            "安全保护：沙盒 [{box_name}] 配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请先点击「一键同步托管配置」清理该规则后重试。"
+            "安全保护：沙盒 [{box_name}] 配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请先点击右上角「同步配置」清理该规则后重试。"
         )),
         (false, false) => None,
     }
@@ -1665,7 +1665,7 @@ pub fn check_gpt_auth_isolation_error(cfg: &AppConfig, box_name: &str) -> Option
         .collect();
     if !missing.is_empty() {
         return Some(format!(
-            "安全保护：沙盒 [{box_name}] 尚未同步完整的 GPT/Codex 桌面端+CLI 隔离规则（缺少 {} 项，例如 {}）。为防止读写宿主机账号造成串号，请先在「适配 Agent 预设」勾选 OpenAI GPT / Codex 并点击右上角「一键同步托管配置」。",
+            "安全保护：沙盒 [{box_name}] 尚未同步完整的 GPT/Codex 桌面端+CLI 隔离规则（缺少 {} 项，例如 {}）。为防止读写宿主机账号造成串号，请先在「管理」页启用 OpenAI GPT / Codex 并点击右上角「同步配置」。",
             missing.len(),
             missing[0]
         ));
@@ -4439,7 +4439,7 @@ pub fn apply_codex_auth_profile_to_box(
         write_file_atomic_checked(&box_user, &box_auth, &bytes)?;
         write_codex_auth_binding_marker(&box_user, CODEX_AUTH_BIND_HOST)?;
         if !box_has_codex_auth_write_isolation_rule(cfg, box_name) {
-            notes.push("提示：请先点一次「一键同步托管配置」补齐 WriteFilePath 隔离规则".to_string());
+            notes.push("提示：请先点一次右上角「同步配置」补齐 WriteFilePath 隔离规则".to_string());
         }
         let shared_peers = find_codex_profile_shared_peers(cfg, CODEX_AUTH_BIND_HOST, Some(box_name), false);
         if !shared_peers.is_empty() {
@@ -4504,7 +4504,7 @@ pub fn apply_codex_auth_profile_to_box(
         write_file_atomic_checked(&box_user, &box_auth, &bytes)?;
         write_codex_auth_binding_marker(&box_user, target_binding)?;
         if !box_has_codex_auth_write_isolation_rule(cfg, box_name) {
-            notes.push("提示：请先点一次「一键同步托管配置」补齐 WriteFilePath 隔离规则".to_string());
+            notes.push("提示：请先点一次右上角「同步配置」补齐 WriteFilePath 隔离规则".to_string());
         }
         let note_suffix = if notes.is_empty() {
             String::new()
@@ -5145,7 +5145,7 @@ pub fn launch_target_in_box(
         .ok_or_else(|| format!("未知启动目标: {target_id}"))?;
     let exe_path = cfg.resolve_target_exe(target_id).ok_or_else(|| {
         format!(
-            "未在本机检测到 {} 的可执行文件，请切换到「适配 Agent 预设」手动指定路径。",
+            "未在本机检测到 {} 的可执行文件，请前往「管理」页手动指定路径。",
             spec.label
         )
     })?;
@@ -5605,7 +5605,7 @@ pub fn start_vault_codex_login(
             && matches!(probe_box_pids(cfg, bn), BoxPidProbe::Stopped)
     })
     .ok_or_else(|| {
-        "没有确认已停止、无 Codex 账号且隔离规则合格的托管沙盒。请在「沙盒与规则」新建空闲或登录专用沙盒，启用 Codex 并同步规则。不会借用运行中、状态未知或已有账号的沙盒。".to_string()
+        "没有确认已停止、无 Codex 账号且隔离规则合格的托管沙盒。请在「管理」页新建空闲或登录专用沙盒，启用 Codex 并点击右上角「同步配置」。不会借用运行中、状态未知或已有账号的沙盒。".to_string()
     })?;
 
     if !cfg.start_exe().is_file() {
@@ -5613,7 +5613,7 @@ pub fn start_vault_codex_login(
     }
     if cfg.resolve_target_exe("codex_cli").is_none() {
         return Err(
-            "未在本机检测到 Codex CLI (codex.exe / codex.cmd)，请先在「工具与系统」手动指定路径。"
+            "未在本机检测到 Codex CLI (codex.exe / codex.cmd)，请先在「管理」页手动指定路径。"
                 .to_string(),
         );
     }
@@ -5680,7 +5680,7 @@ fn launch_codex_login_in_box_with_override(
         return Err(format!("找不到 Start.exe: {}", start_exe.display()));
     }
     let cli_exe = cfg.resolve_target_exe("codex_cli").ok_or_else(|| {
-        "未在本机检测到 Codex CLI (codex.exe / codex.cmd)，请先在「工具与系统」手动指定路径。"
+        "未在本机检测到 Codex CLI (codex.exe / codex.cmd)，请先在「管理」页手动指定路径。"
             .to_string()
     })?;
 
@@ -7544,7 +7544,7 @@ mod tests {
         )
         .unwrap();
         let err_box_only = check_open_credentials_error(&cfg, "box1").unwrap();
-        assert!(err_box_only.contains("一键同步托管配置"));
+        assert!(err_box_only.contains("同步配置"));
         assert!(!err_box_only.contains("[GlobalSettings]"));
 
         sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
