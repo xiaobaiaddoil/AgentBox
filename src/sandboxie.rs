@@ -1,11 +1,202 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const START_EXE_TIMEOUT_MS: u64 = 4000;
+
+pub fn is_reparse_point_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+/// Checks whether `base` itself or any intermediate/leaf path component between `base` and `target`
+/// is a symlink or NTFS reparse point (junction/mount point).
+pub fn path_has_reparse_point_between(base: &Path, target: &Path) -> Result<bool, String> {
+    if let Ok(meta) = fs::symlink_metadata(base) {
+        if is_reparse_point_or_symlink(&meta) {
+            return Ok(true);
+        }
+    }
+    let rel = target.strip_prefix(base).map_err(|_| {
+        format!(
+            "路径越界：{} 不位于基准目录 {} 之下",
+            target.display(),
+            base.display()
+        )
+    })?;
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if is_reparse_point_or_symlink(&meta) {
+                            return Ok(true);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    Err(e) => {
+                        return Err(format!("检查路径重解析点失败 ({}): {e}", cur.display()));
+                    }
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(format!("检测到非法相对路径组件: {}", target.display()));
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn path_has_any_reparse_point_from_root(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return true;
+    }
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        if matches!(comp, Component::CurDir | Component::ParentDir) {
+            return true;
+        }
+        cur.push(comp);
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_reparse_point_or_symlink(&meta) {
+                    return true;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+fn run_command_output_with_timeout(
+    cmd: &mut Command,
+    timeout_ms: u64,
+    label: &str,
+) -> Result<Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 {label} 失败: {e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // Detach reader threads on timeout so an inherited pipe handle in a grandchild
+                    // process cannot block timeout return indefinitely.
+                    drop(out_thread);
+                    drop(err_thread);
+                    return Err(format!("执行 {label} 超时（超过 {timeout_ms}ms）"));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(out_thread);
+                drop(err_thread);
+                return Err(format!("等待 {label} 退出失败: {e}"));
+            }
+        }
+    };
+
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoxPidProbe {
+    Stopped,
+    Running { total_pids: usize, pids: Vec<u32> },
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopBoxOutcome {
+    Stopped,
+    StillRunning,
+    ProbeFailed(String),
+}
+
+pub(crate) trait BoxRuntimeOps {
+    fn probe_pids(&self, cfg: &AppConfig, box_name: &str) -> BoxPidProbe;
+    fn terminate_box(&self, cfg: &AppConfig, box_name: &str) -> Result<(), String>;
+    fn reload(&self, cfg: &AppConfig) -> Result<(), String>;
+}
+
+struct RealStartExeOps;
+
+impl BoxRuntimeOps for RealStartExeOps {
+    fn probe_pids(&self, cfg: &AppConfig, box_name: &str) -> BoxPidProbe {
+        probe_box_pids(cfg, box_name)
+    }
+
+    fn terminate_box(&self, cfg: &AppConfig, box_name: &str) -> Result<(), String> {
+        if !is_valid_box_name(box_name) {
+            return Err(format!("非法沙盒名称: {box_name}"));
+        }
+        let start_exe = cfg.start_exe();
+        if !start_exe.is_file() {
+            return Err(format!("找不到 Start.exe: {}", start_exe.display()));
+        }
+        let mut cmd = Command::new(&start_exe);
+        cmd.args([format!("/box:{box_name}"), "/terminate".to_string()])
+            .creation_flags(CREATE_NO_WINDOW);
+        let out = run_command_output_with_timeout(&mut cmd, START_EXE_TIMEOUT_MS, "Start.exe /terminate")?;
+        if !out.status.success() {
+            return Err(format!(
+                "Start.exe /terminate 返回非零退出码: {:?}",
+                out.status.code()
+            ));
+        }
+        Ok(())
+    }
+
+    fn reload(&self, cfg: &AppConfig) -> Result<(), String> {
+        reload_sandboxie(cfg)
+    }
+}
 
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
@@ -24,6 +215,7 @@ pub struct TargetRunState {
 pub struct BoxRunningState {
     pub total_pids: usize,
     pub targets: HashMap<String, TargetRunState>,
+    pub probe_error: Option<String>,
 }
 
 impl BoxRunningState {
@@ -40,6 +232,7 @@ pub struct SandboxInfo {
     pub preset_accounts: HashMap<String, String>,
     pub account_warning: Option<String>,
     pub running_pids: usize,
+    pub probe_error: Option<String>,
     pub target_states: HashMap<String, TargetRunState>,
     pub shadow_count: usize,
     pub missing_count: usize,
@@ -47,6 +240,7 @@ pub struct SandboxInfo {
     pub stale_removed_count: usize,
     pub quarantine_dir: Option<PathBuf>,
     pub chrome_profile: Option<String>,
+    pub codex_auth_profile: Option<String>,
 }
 
 impl SandboxInfo {
@@ -80,6 +274,9 @@ impl SandboxInfo {
     }
 
     pub fn run_status_text(&self) -> String {
+        if self.probe_error.is_some() {
+            return "状态未知 (探测失败)".to_string();
+        }
         if self.running_pids == 0 {
             return "未启动".to_string();
         }
@@ -107,6 +304,7 @@ impl SandboxInfo {
 
 #[derive(Debug, Clone, Default)]
 pub struct SandboxSnapshot {
+    pub ini_read_error: Option<String>,
     pub host_accounts: HashMap<String, String>,
     pub managed: Vec<SandboxInfo>,
     pub unmanaged_names: Vec<String>,
@@ -120,12 +318,22 @@ pub struct QuarantineConflict {
 }
 
 #[derive(Debug, Clone)]
+pub struct BackfillFailure {
+    pub box_name: String,
+    pub rel_path: String,
+    pub error: String,
+    pub quarantine_root: PathBuf,
+}
+
+#[derive(Debug, Clone)]
 pub struct SyncResult {
     pub box_count: usize,
     pub backup_path: Option<PathBuf>,
     pub locked_boxes: Vec<String>,
     pub rescued_files: usize,
     pub quarantined_conflicts: Vec<QuarantineConflict>,
+    pub backfill_failures: Vec<BackfillFailure>,
+    pub reload_error: Option<String>,
 }
 
 pub fn is_valid_box_name(name: &str) -> bool {
@@ -148,11 +356,45 @@ pub fn is_system_section(name: &str) -> bool {
         || name.to_ascii_lowercase().starts_with("template")
 }
 
+pub fn validate_box_name_for_manage(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if !is_valid_box_name(trimmed) {
+        return Err("沙盒名称请使用 2-32 位英文字母、数字或下划线。".to_string());
+    }
+    if is_system_section(trimmed) {
+        return Err(format!(
+            "名称 [{trimmed}] 为 Sandboxie 系统保留段名，不能用于新建或重命名托管沙盒。"
+        ));
+    }
+    Ok(())
+}
+
+/// Normalizes a Windows directory path by trimming whitespace and redundant trailing backslashes,
+/// while preserving the single trailing backslash on drive roots like `E:\`.
+pub fn normalize_windows_dir_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let stripped = trimmed.trim_end_matches('\\');
+    if stripped.is_empty() && trimmed.starts_with('\\') {
+        return "\\".to_string();
+    }
+    if stripped.len() == 2
+        && stripped.as_bytes()[0].is_ascii_alphabetic()
+        && stripped.as_bytes()[1] == b':'
+        && trimmed.ends_with('\\')
+    {
+        return format!("{stripped}\\");
+    }
+    stripped.to_string()
+}
+
 pub fn normalize_rule_key(line: &str) -> String {
     let t = line.trim();
     if let Some((k, v)) = t.split_once('=') {
         let k_norm = k.trim().to_ascii_lowercase();
-        let v_norm = v.trim().trim_end_matches('\\').to_ascii_lowercase();
+        let v_norm = normalize_windows_dir_path(v).to_ascii_lowercase();
         format!("{k_norm}={v_norm}")
     } else {
         t.to_ascii_lowercase()
@@ -187,23 +429,98 @@ pub fn shadow_check_rel_paths_for_cfg(cfg: &AppConfig) -> Vec<&'static str> {
     out
 }
 
+pub fn is_safe_ini_line(line: &str) -> bool {
+    !line.contains('\r') && !line.contains('\n') && !line.contains('\0')
+}
+
+fn norm_cmp_path_str(raw: &str) -> String {
+    let slash = raw.replace('/', "\\");
+    let stripped = slash.trim().trim_start_matches(r"\\?\");
+    normalize_windows_dir_path(stripped).to_ascii_lowercase()
+}
+
+fn is_same_or_ancestor_norm(candidate: &str, target: &str) -> bool {
+    if candidate.is_empty() || target.is_empty() {
+        return false;
+    }
+    if candidate == target {
+        return true;
+    }
+    if candidate.ends_with('\\') {
+        target.starts_with(candidate)
+    } else {
+        target.starts_with(&format!("{candidate}\\"))
+    }
+}
+
+/// Validates a user-configured directory path before writing it into `Sandboxie.ini`
+/// to prevent INI newline/section injection, wildcard rules, or exposing sensitive roots.
+pub fn is_safe_user_dir_for_ini_rule(path: &str, cfg: &AppConfig, is_open_rule: bool) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '*' | '?' | '%' | '[' | ']' | ','))
+        || Path::new(trimmed)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    if !is_open_rule {
+        return true;
+    }
+    let cand = norm_cmp_path_str(trimmed);
+    if cand.is_empty() || cand == "\\" {
+        return false;
+    }
+    let mut protected_targets: Vec<String> = Vec::new();
+    if !cfg.user_home.trim().is_empty() {
+        protected_targets.push(norm_cmp_path_str(&cfg.user_home));
+    }
+    if !cfg.sandboxie_dir.trim().is_empty() {
+        protected_targets.push(norm_cmp_path_str(&cfg.sandboxie_dir));
+    }
+    if let Ok(win_dir) = std::env::var("SystemRoot") {
+        if !win_dir.trim().is_empty() {
+            protected_targets.push(norm_cmp_path_str(&win_dir));
+        }
+    } else {
+        protected_targets.push(r"c:\windows".to_string());
+    }
+    for prot in &protected_targets {
+        if is_same_or_ancestor_norm(&cand, prot) {
+            return false;
+        }
+    }
+    if cand.ends_with(r":\windows") || cand.ends_with(r":\users") {
+        return false;
+    }
+    true
+}
+
 pub fn required_open_paths(cfg: &AppConfig) -> Vec<String> {
     let u = cfg.user_home.trim_end_matches('\\');
+    let home_safe = !u.is_empty() && !u.chars().any(|c| c.is_control());
     let mut list = Vec::new();
     let mut seen = HashSet::new();
 
     for d in &cfg.project_dirs {
-        let trimmed = d.trim().trim_end_matches('\\');
-        if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
-            list.push(trimmed.to_string());
+        let trimmed = normalize_windows_dir_path(d);
+        if is_safe_user_dir_for_ini_rule(&trimmed, cfg, true)
+            && seen.insert(trimmed.to_ascii_lowercase())
+        {
+            list.push(trimmed);
         }
     }
 
-    for preset in enabled_presets(cfg) {
-        for rel in preset.shared_user_rel_paths {
-            let full = format!(r"{u}\{rel}");
-            if seen.insert(full.to_ascii_lowercase()) {
-                list.push(full);
+    if home_safe {
+        for preset in enabled_presets(cfg) {
+            for rel in preset.shared_user_rel_paths {
+                let full = format!(r"{u}\{rel}");
+                if is_safe_ini_line(&full) && seen.insert(full.to_ascii_lowercase()) {
+                    list.push(full);
+                }
             }
         }
     }
@@ -212,18 +529,21 @@ pub fn required_open_paths(cfg: &AppConfig) -> Vec<String> {
 
 pub fn required_write_paths(cfg: &AppConfig) -> Vec<String> {
     let u = cfg.user_home.trim_end_matches('\\');
+    let home_safe = !u.is_empty() && !u.chars().any(|c| c.is_control());
     let mut list = Vec::new();
     let mut seen = HashSet::new();
 
     let mut push_unique = |val: String| {
-        if seen.insert(val.to_ascii_lowercase()) {
+        if is_safe_ini_line(&val) && seen.insert(val.to_ascii_lowercase()) {
             list.push(val);
         }
     };
 
     for preset in enabled_presets(cfg) {
-        for rel in preset.isolated_user_rel_paths {
-            push_unique(format!(r"{u}\{rel}"));
+        if home_safe {
+            for rel in preset.isolated_user_rel_paths {
+                push_unique(format!(r"{u}\{rel}"));
+            }
         }
         for raw in preset.isolated_raw_paths {
             push_unique((*raw).to_string());
@@ -250,18 +570,26 @@ pub fn required_linger_processes(cfg: &AppConfig) -> Vec<String> {
     out
 }
 
-fn conflicting_rule_keys(req_open: &[String], req_write: &[String]) -> HashSet<String> {
-    let mut keys = HashSet::with_capacity(req_open.len() + req_write.len());
+fn conflicting_rule_keys(
+    req_open: &[String],
+    req_write: &[String],
+    req_read: &[String],
+) -> HashSet<String> {
+    let mut keys = HashSet::with_capacity(req_open.len() + req_write.len() + req_read.len() * 2);
     for p in req_open {
         keys.insert(normalize_rule_key(&format!("WriteFilePath={p}")));
     }
     for p in req_write {
         keys.insert(normalize_rule_key(&format!("OpenFilePath={p}")));
     }
+    for p in req_read {
+        keys.insert(normalize_rule_key(&format!("OpenFilePath={p}")));
+        keys.insert(normalize_rule_key(&format!("WriteFilePath={p}")));
+    }
     keys
 }
 
-fn is_safe_install_dir(dir: &Path) -> bool {
+fn is_safe_install_dir(dir: &Path, user_home: &str) -> bool {
     if !dir.is_dir() {
         return false;
     }
@@ -270,27 +598,51 @@ fn is_safe_install_dir(dir: &Path) -> bool {
         return false;
     }
     let lower = s.to_ascii_lowercase();
-    // Never mark OS/Program roots or shared Node/CLI bin directories as ReadFilePath
+    let home_norm = user_home.trim().trim_end_matches('\\').to_ascii_lowercase();
+    if !home_norm.is_empty() && lower == home_norm {
+        return false;
+    }
+    // Never mark OS/Program roots, user profile/desktop/downloads, or shared Node/CLI bin directories as ReadFilePath
     if lower.ends_with(r":\windows")
         || lower.ends_with(r":\program files")
         || lower.ends_with(r":\program files (x86)")
         || lower.ends_with(r"\programs")
+        || lower.ends_with(r"\desktop")
+        || lower.ends_with(r"\downloads")
+        || lower.ends_with(r"\documents")
         || lower.ends_with(r"\nodejs")
         || lower.ends_with(r"\npm")
         || lower.ends_with(r"\bin")
+        || lower.ends_with(r"\windowsapps")
+        || lower.contains(r"\windowsapps\")
     {
         return false;
     }
     true
 }
 
-/// ReadFilePath for enabled Electron GUI install dirs so auto-updaters cannot create private copies inside sandboxes.
+/// ReadFilePath for preset read-only shared paths (e.g. theme-patch scripts) and, when enabled,
+/// Electron GUI install dirs so auto-updaters cannot create private copies inside sandboxes.
 pub fn required_read_paths(cfg: &AppConfig) -> Vec<String> {
-    if !cfg.protect_install_dirs {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let u = cfg.user_home.trim_end_matches('\\');
+    let home_safe = !u.is_empty() && !u.chars().any(|c| c.is_control());
+
+    if home_safe {
+        for preset in enabled_presets(cfg) {
+            for rel in preset.readonly_user_rel_paths {
+                let full = format!(r"{u}\{rel}");
+                if is_safe_ini_line(&full) && seen.insert(full.to_ascii_lowercase()) {
+                    out.push(full);
+                }
+            }
+        }
+    }
+
+    if !cfg.protect_install_dirs {
+        return out;
+    }
 
     for preset in enabled_presets(cfg) {
         for target in preset.targets {
@@ -299,9 +651,9 @@ pub fn required_read_paths(cfg: &AppConfig) -> Vec<String> {
             }
             if let Some(exe_path) = cfg.resolve_target_exe(target.id) {
                 if let Some(parent) = exe_path.parent() {
-                    if is_safe_install_dir(parent) {
+                    if is_safe_install_dir(parent, &cfg.user_home) {
                         let s = parent.to_string_lossy().trim_end_matches('\\').to_string();
-                        if seen.insert(s.to_ascii_lowercase()) {
+                        if is_safe_ini_line(&s) && seen.insert(s.to_ascii_lowercase()) {
                             out.push(s);
                         }
                     }
@@ -313,39 +665,215 @@ pub fn required_read_paths(cfg: &AppConfig) -> Vec<String> {
     out
 }
 
+fn normalize_closed_dll_rule(dir: &str) -> Option<String> {
+    let trimmed = dir
+        .trim()
+        .trim_end_matches('\\')
+        .trim_end_matches('*')
+        .trim_end_matches('\\');
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '*' | '?' | '%' | '[' | ']'))
+    {
+        None
+    } else {
+        Some(format!(r"{trimmed}\*"))
+    }
+}
+
+pub const CODEX_AUTH_BIND_HOST: &str = "@host";
+pub const CODEX_AUTH_VAULT_CLOSED_RULE: &str = r"%LocalAppData%\AgentBox\codex_auth_profiles\*";
+const CODEX_AUTH_BINDING_MARKER_FILE: &str = r".codex\.agentbox_codex_profile";
+
+pub fn is_valid_codex_profile_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    let len = trimmed.len();
+    (1..=48).contains(&len)
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn is_valid_codex_auth_binding(val: &str) -> bool {
+    let trimmed = val.trim();
+    trimmed == CODEX_AUTH_BIND_HOST || is_valid_codex_profile_id(trimmed)
+}
+
 pub fn required_closed_paths(cfg: &AppConfig) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for dir in &cfg.conflict_dll_dirs {
-        let trimmed = dir
-            .trim()
-            .trim_end_matches('\\')
-            .trim_end_matches('*')
-            .trim_end_matches('\\');
-        if trimmed.is_empty() {
-            continue;
-        }
-        let rule = format!(r"{trimmed}\*");
-        if seen.insert(rule.to_ascii_lowercase()) {
-            out.push(rule);
+        if let Some(rule) = normalize_closed_dll_rule(dir) {
+            if is_safe_ini_line(&rule) && seen.insert(rule.to_ascii_lowercase()) {
+                out.push(rule);
+            }
         }
     }
+    // Always protect AgentBox's managed Codex auth profile vault from cross-sandbox reads
+    if seen.insert(CODEX_AUTH_VAULT_CLOSED_RULE.to_ascii_lowercase()) {
+        out.push(CODEX_AUTH_VAULT_CLOSED_RULE.to_string());
+    }
     out
+}
+
+fn stale_managed_rule_keys(
+    cfg: &AppConfig,
+    req_open: &[String],
+    req_write: &[String],
+    req_read: &[String],
+    req_closed: &[String],
+    req_linger: &[String],
+) -> HashSet<String> {
+    let mut active_keys = HashSet::new();
+    for p in req_open {
+        active_keys.insert(normalize_rule_key(&format!("OpenFilePath={p}")));
+    }
+    for p in req_write {
+        active_keys.insert(normalize_rule_key(&format!("WriteFilePath={p}")));
+    }
+    for p in req_read {
+        active_keys.insert(normalize_rule_key(&format!("ReadFilePath={p}")));
+    }
+    for p in req_closed {
+        active_keys.insert(normalize_rule_key(&format!("ClosedFilePath={p}")));
+    }
+    for lp in req_linger {
+        active_keys.insert(normalize_rule_key(&format!("LingerProcess={lp}")));
+    }
+
+    let mut stale = HashSet::new();
+    let mut insert_if_inactive = |line: String| {
+        let nk = normalize_rule_key(&line);
+        if !active_keys.contains(&nk) {
+            stale.insert(nk);
+        }
+    };
+
+    for rp in &cfg.removed_project_dirs {
+        let t = normalize_windows_dir_path(rp);
+        if !t.is_empty() {
+            insert_if_inactive(format!("OpenFilePath={t}"));
+        }
+    }
+    // Also clean up unsafe legacy project_dirs (e.g. C:\Users\<name>) that required_open_paths now blocks
+    for p in &cfg.project_dirs {
+        let t = normalize_windows_dir_path(p);
+        if !t.is_empty()
+            && is_safe_ini_line(&t)
+            && !t.chars().any(|c| matches!(c, '*' | '?' | '%' | '[' | ']'))
+            && !is_safe_user_dir_for_ini_rule(&t, cfg, true)
+        {
+            insert_if_inactive(format!("OpenFilePath={t}"));
+        }
+    }
+    for rc in &cfg.removed_conflict_dll_dirs {
+        if let Some(rule) = normalize_closed_dll_rule(rc) {
+            insert_if_inactive(format!("ClosedFilePath={rule}"));
+        }
+    }
+
+    let u = cfg.user_home.trim_end_matches('\\');
+    let enabled_ids: HashSet<&str> = enabled_presets(cfg).into_iter().map(|p| p.id).collect();
+    for preset in BUILTIN_PRESETS {
+        if enabled_ids.contains(preset.id) {
+            continue;
+        }
+        for rel in preset.shared_user_rel_paths {
+            insert_if_inactive(format!(r"OpenFilePath={u}\{rel}"));
+        }
+        for rel in preset.readonly_user_rel_paths {
+            insert_if_inactive(format!(r"ReadFilePath={u}\{rel}"));
+            insert_if_inactive(format!(r"OpenFilePath={u}\{rel}"));
+        }
+        for rel in preset.isolated_user_rel_paths {
+            insert_if_inactive(format!(r"WriteFilePath={u}\{rel}"));
+        }
+        for raw in preset.isolated_raw_paths {
+            insert_if_inactive(format!("WriteFilePath={raw}"));
+        }
+        for lp in preset.linger_processes {
+            insert_if_inactive(format!("LingerProcess={lp}"));
+        }
+    }
+
+    for preset in BUILTIN_PRESETS {
+        for target in preset.targets {
+            if !matches!(target.kind, TargetKind::ElectronGui { .. }) {
+                continue;
+            }
+            if let Some(exe_path) = cfg.resolve_target_exe(target.id) {
+                if let Some(parent) = exe_path.parent() {
+                    if is_safe_install_dir(parent, &cfg.user_home) {
+                        let s = parent.to_string_lossy().trim_end_matches('\\').to_string();
+                        insert_if_inactive(format!("ReadFilePath={s}"));
+                    }
+                }
+            }
+        }
+    }
+
+    stale
 }
 
 pub fn read_ini_lines_auto(ini_path: &Path) -> Result<Vec<String>, String> {
     let bytes =
         fs::read(ini_path).map_err(|e| format!("读取 {} 失败: {e}", ini_path.display()))?;
     let text = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        let u16s: Vec<u16> = bytes[2..]
+        let payload = &bytes[2..];
+        if payload.len() % 2 != 0 {
+            return Err(format!(
+                "读取 {} 失败：UTF-16LE 文件字节长度为奇数（可能已截断），已拒绝继续以避免损坏配置。",
+                ini_path.display()
+            ));
+        }
+        let u16s: Vec<u16> = payload
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        String::from_utf16_lossy(&u16s)
+        String::from_utf16(&u16s).map_err(|e| {
+            format!(
+                "读取 {} 失败：UTF-16LE 文件包含非法代理项序列 ({e})，请先用编辑器修复编码。",
+                ini_path.display()
+            )
+        })?
+    } else if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let payload = &bytes[2..];
+        if payload.len() % 2 != 0 {
+            return Err(format!(
+                "读取 {} 失败：UTF-16BE 文件字节长度为奇数（可能已截断），已拒绝继续以避免损坏配置。",
+                ini_path.display()
+            ));
+        }
+        let u16s: Vec<u16> = payload
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16(&u16s).map_err(|e| {
+            format!(
+                "读取 {} 失败：UTF-16BE 文件包含非法代理项序列 ({e})，请先用编辑器修复编码。",
+                ini_path.display()
+            )
+        })?
     } else if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
-        String::from_utf8_lossy(&bytes[3..]).into_owned()
+        std::str::from_utf8(&bytes[3..])
+            .map_err(|e| {
+                format!(
+                    "读取 {} 失败：UTF-8 BOM 文件存在非法字节序列 ({e})，请先用编辑器修复编码。",
+                    ini_path.display()
+                )
+            })?
+            .to_string()
     } else {
-        String::from_utf8_lossy(&bytes).into_owned()
+        match std::str::from_utf8(&bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => winapi::decode_ansi_acp(&bytes).map_err(|e| {
+                format!(
+                    "读取 {} 失败：非 UTF-8 编码且按系统 ANSI 代码页解码失败 ({e})",
+                    ini_path.display()
+                )
+            })?,
+        }
     };
     Ok(text
         .split('\n')
@@ -354,6 +882,15 @@ pub fn read_ini_lines_auto(ini_path: &Path) -> Result<Vec<String>, String> {
 }
 
 pub fn write_ini_lines_atomic(ini_path: &Path, lines: &[String]) -> Result<(), String> {
+    for (idx, line) in lines.iter().enumerate() {
+        if !is_safe_ini_line(line) {
+            return Err(format!(
+                "安全拦截：第 {} 行 INI 内容包含非法换行或空字符，已拒绝写入 {}。",
+                idx + 1,
+                ini_path.display()
+            ));
+        }
+    }
     let mut out = Vec::with_capacity(lines.len() * 48 + 3);
     out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     let joined = lines.join("\r\n");
@@ -362,20 +899,47 @@ pub fn write_ini_lines_atomic(ini_path: &Path, lines: &[String]) -> Result<(), S
         out.extend_from_slice(b"\r\n");
     }
 
-    let tmp_path = PathBuf::from(format!("{}.tmp.{}", ini_path.display(), std::process::id()));
-    {
-        let mut f = fs::File::create(&tmp_path)
-            .map_err(|e| format!("创建临时 INI 失败 ({}): {e}", tmp_path.display()))?;
-        f.write_all(&out)
-            .map_err(|e| format!("写入临时 INI 失败 ({}): {e}", tmp_path.display()))?;
-        let _ = f.sync_all();
+    let (tmp_path, mut f) = winapi::create_unique_temp_file(ini_path)
+        .map_err(|e| format!("创建临时 INI 失败 ({}): {e}", ini_path.display()))?;
+    if let Err(e) = f.write_all(&out) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入临时 INI 失败 ({}): {e}", tmp_path.display()));
     }
+    let _ = f.sync_all();
+    drop(f);
 
     if let Err(e) = winapi::atomic_replace_file(&tmp_path, ini_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("写入 {} 失败: {e}", ini_path.display()));
     }
     Ok(())
+}
+
+/// Strictly matches AgentBox's own timestamped backup filenames:
+/// `<file_name>.YYYYMMDD-HHMMSS.bak` or `<file_name>.YYYYMMDD-HHMMSS-<digits>.bak`.
+pub fn is_agentbox_timestamped_backup_name(candidate: &str, base_file_name: &str) -> bool {
+    let prefix = format!("{base_file_name}.");
+    let Some(rest) = candidate.strip_prefix(&prefix) else {
+        return false;
+    };
+    let Some(ts_part) = rest.strip_suffix(".bak") else {
+        return false;
+    };
+    let bytes = ts_part.as_bytes();
+    if bytes.len() < 15 {
+        return false;
+    }
+    let date_ok = bytes[0..8].iter().all(|b| b.is_ascii_digit());
+    let dash_ok = bytes[8] == b'-';
+    let time_ok = bytes[9..15].iter().all(|b| b.is_ascii_digit());
+    if !(date_ok && dash_ok && time_ok) {
+        return false;
+    }
+    if bytes.len() == 15 {
+        return true;
+    }
+    bytes[15] == b'-' && bytes.len() > 16 && bytes[16..].iter().all(|b| b.is_ascii_digit())
 }
 
 pub fn backup_ini_timestamped(ini_path: &Path) -> Result<PathBuf, String> {
@@ -403,7 +967,6 @@ pub fn backup_ini_timestamped(ini_path: &Path) -> Result<PathBuf, String> {
         )
     })?;
 
-    let prefix = format!("{file_name}.");
     if let Ok(entries) = fs::read_dir(parent) {
         let mut backups: Vec<PathBuf> = entries
             .flatten()
@@ -411,11 +974,7 @@ pub fn backup_ini_timestamped(ini_path: &Path) -> Result<PathBuf, String> {
             .filter(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .map(|n| {
-                        n.starts_with(&prefix)
-                            && n.ends_with(".bak")
-                            && n != format!("{file_name}.bak")
-                    })
+                    .map(|n| is_agentbox_timestamped_backup_name(n, file_name))
                     .unwrap_or(false)
             })
             .collect();
@@ -490,10 +1049,16 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
     result
 }
 
-pub fn resolve_box_data_dir(cfg: &AppConfig, lines: &[String], box_name: &str) -> PathBuf {
+fn resolve_box_data_dir_with_section(
+    cfg: &AppConfig,
+    lines: &[String],
+    section_name: &str,
+    sandbox_var: &str,
+) -> PathBuf {
     let mut raw_root: Option<String> = None;
+    let mut from_global = false;
 
-    if let Some((start, end)) = find_section_bounds(lines, box_name) {
+    if let Some((start, end)) = find_section_bounds(lines, section_name) {
         for line in &lines[start + 1..end] {
             let t = line.trim();
             if let Some((k, v)) = t.split_once('=') {
@@ -512,6 +1077,7 @@ pub fn resolve_box_data_dir(cfg: &AppConfig, lines: &[String], box_name: &str) -
                 if let Some((k, v)) = t.split_once('=') {
                     if k.trim().eq_ignore_ascii_case("FileRootPath") && !v.trim().is_empty() {
                         raw_root = Some(v.trim().to_string());
+                        from_global = true;
                         break;
                     }
                 }
@@ -520,59 +1086,95 @@ pub fn resolve_box_data_dir(cfg: &AppConfig, lines: &[String], box_name: &str) -
     }
 
     if let Some(template) = raw_root {
-        let mut expanded = replace_case_insensitive(&template, "%SANDBOX%", box_name);
-        if let Ok(user) = std::env::var("USERNAME") {
+        let mut expanded = replace_case_insensitive(&template, "%SANDBOX%", sandbox_var);
+        let user_from_home = Path::new(cfg.user_home.trim().trim_end_matches('\\'))
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        if let Some(user) = user_from_home.or_else(|| std::env::var("USERNAME").ok()) {
             expanded = replace_case_insensitive(&expanded, "%USER%", &user);
         }
         if let Ok(sys_drive) = std::env::var("SystemDrive") {
             expanded = replace_case_insensitive(&expanded, "%SystemDrive%", &sys_drive);
         }
         if !expanded.contains('%') {
-            return PathBuf::from(expanded.trim_end_matches('\\'));
+            let base = PathBuf::from(normalize_windows_dir_path(&expanded));
+            if from_global && !template.to_ascii_lowercase().contains("%sandbox%") {
+                return base.join(sandbox_var);
+            }
+            return base;
         }
     }
 
-    Path::new(&cfg.sandbox_root_dir).join(box_name)
+    Path::new(&cfg.sandbox_root_dir).join(sandbox_var)
 }
 
-pub fn parse_listpids_output(text: &str) -> (usize, Vec<u32>) {
+pub fn resolve_box_data_dir(cfg: &AppConfig, lines: &[String], box_name: &str) -> PathBuf {
+    resolve_box_data_dir_with_section(cfg, lines, box_name, box_name)
+}
+
+pub fn parse_listpids_output_strict(text: &str) -> Result<(usize, Vec<u32>), String> {
     let mut lines = text.lines();
     let Some(first) = lines.next() else {
-        return (0, Vec::new());
+        return Err("Start.exe /listpids 返回空输出".to_string());
     };
-    let Ok(count) = first.trim().parse::<usize>() else {
-        return (0, Vec::new());
-    };
+    let count = first
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("无法解析 Start.exe /listpids 输出首行: {:?}", first.trim()))?;
     if count == 0 {
-        return (0, Vec::new());
+        return Ok((0, Vec::new()));
     }
     let pids: Vec<u32> = lines
         .filter_map(|l| l.trim().parse::<u32>().ok())
         .filter(|&pid| pid != 0)
         .collect();
-    (count, pids)
+    Ok((count, pids))
+}
+
+pub fn probe_box_pids(cfg: &AppConfig, box_name: &str) -> BoxPidProbe {
+    if !is_valid_box_name(box_name) {
+        return BoxPidProbe::Unknown(format!("非法沙盒名称: {box_name}"));
+    }
+    let start_exe = cfg.start_exe();
+    if !start_exe.is_file() {
+        return BoxPidProbe::Unknown(format!("找不到 Start.exe: {}", start_exe.display()));
+    }
+    let mut cmd = Command::new(&start_exe);
+    cmd.args([format!("/box:{box_name}"), "/listpids".to_string()])
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = match run_command_output_with_timeout(&mut cmd, START_EXE_TIMEOUT_MS, "Start.exe /listpids") {
+        Ok(o) => o,
+        Err(e) => return BoxPidProbe::Unknown(e),
+    };
+    if !out.status.success() {
+        return BoxPidProbe::Unknown(format!(
+            "Start.exe /listpids 返回非零退出码: {:?}",
+            out.status.code()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    match parse_listpids_output_strict(&text) {
+        Ok((0, _)) => BoxPidProbe::Stopped,
+        Ok((total_pids, pids)) => BoxPidProbe::Running { total_pids, pids },
+        Err(e) => BoxPidProbe::Unknown(e),
+    }
 }
 
 pub fn get_box_running_state(cfg: &AppConfig, box_name: &str) -> BoxRunningState {
-    let start_exe = cfg.start_exe();
-    if !start_exe.exists() {
-        return BoxRunningState::default();
-    }
-    let output = Command::new(&start_exe)
-        .args([format!("/box:{box_name}"), "/listpids".to_string()])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
-    let Ok(out) = output else {
-        return BoxRunningState::default();
+    let (total_pids, pids) = match probe_box_pids(cfg, box_name) {
+        BoxPidProbe::Stopped => return BoxRunningState::default(),
+        BoxPidProbe::Unknown(err) => {
+            return BoxRunningState {
+                total_pids: 0,
+                targets: HashMap::new(),
+                probe_error: Some(err),
+            };
+        }
+        BoxPidProbe::Running { total_pids, pids } => (total_pids, pids),
     };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let (total_pids, pids) = parse_listpids_output(&text);
-    if total_pids == 0 {
-        return BoxRunningState::default();
-    }
 
     // Map each running PID's executable basename once
     let mut pid_exes: Vec<(u32, String)> = Vec::with_capacity(pids.len());
@@ -624,60 +1226,84 @@ pub fn get_box_running_state(cfg: &AppConfig, box_name: &str) -> BoxRunningState
     BoxRunningState {
         total_pids,
         targets,
+        probe_error: None,
     }
 }
 
-pub fn get_box_running_pid_count(cfg: &AppConfig, box_name: &str) -> usize {
-    let start_exe = cfg.start_exe();
-    if !start_exe.exists() {
-        return 0;
+pub(crate) fn stop_box_and_wait_with_ops(
+    cfg: &AppConfig,
+    box_name: &str,
+    timeout_ms: u64,
+    ops: &dyn BoxRuntimeOps,
+) -> StopBoxOutcome {
+    if !is_valid_box_name(box_name) {
+        return StopBoxOutcome::ProbeFailed(format!("非法沙盒名称: {box_name}"));
     }
-    let output = Command::new(&start_exe)
-        .args([format!("/box:{box_name}"), "/listpids".to_string()])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    match ops.probe_pids(cfg, box_name) {
+        BoxPidProbe::Stopped => return StopBoxOutcome::Stopped,
+        BoxPidProbe::Unknown(err) => return StopBoxOutcome::ProbeFailed(err),
+        BoxPidProbe::Running { .. } => {}
+    }
 
-    if let Ok(out) = output {
-        let text = String::from_utf8_lossy(&out.stdout);
-        return parse_listpids_output(&text).0;
+    if let Err(err) = ops.terminate_box(cfg, box_name) {
+        return StopBoxOutcome::ProbeFailed(err);
     }
-    0
-}
-
-pub fn stop_box_and_wait(cfg: &AppConfig, box_name: &str, timeout_ms: u64) -> bool {
-    let start_exe = cfg.start_exe();
-    if !start_exe.exists() {
-        return true;
-    }
-    let _ = Command::new(&start_exe)
-        .args([format!("/box:{box_name}"), "/terminate".to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
 
     let start = Instant::now();
+    let mut last_probe_err: Option<String> = None;
+    let mut stopped = false;
     while start.elapsed() < Duration::from_millis(timeout_ms) {
-        if get_box_running_pid_count(cfg, box_name) == 0 {
-            return true;
+        match ops.probe_pids(cfg, box_name) {
+            BoxPidProbe::Stopped => {
+                stopped = true;
+                break;
+            }
+            BoxPidProbe::Running { .. } => {
+                last_probe_err = None;
+            }
+            BoxPidProbe::Unknown(err) => {
+                last_probe_err = Some(err);
+            }
         }
         thread::sleep(Duration::from_millis(200));
     }
-    get_box_running_pid_count(cfg, box_name) == 0
+    if !stopped {
+        match ops.probe_pids(cfg, box_name) {
+            BoxPidProbe::Stopped => stopped = true,
+            BoxPidProbe::Running { .. } => last_probe_err = None,
+            BoxPidProbe::Unknown(err) => last_probe_err = Some(err),
+        }
+    }
+    if stopped {
+        // Allow Sandboxie driver/SbieSvc to finish unloading RegHive and tearing down the kernel object dir
+        thread::sleep(Duration::from_millis(300));
+        StopBoxOutcome::Stopped
+    } else if let Some(err) = last_probe_err {
+        StopBoxOutcome::ProbeFailed(err)
+    } else {
+        StopBoxOutcome::StillRunning
+    }
 }
 
-pub fn reload_sandboxie(cfg: &AppConfig) {
+pub fn stop_box_and_wait(cfg: &AppConfig, box_name: &str, timeout_ms: u64) -> StopBoxOutcome {
+    stop_box_and_wait_with_ops(cfg, box_name, timeout_ms, &RealStartExeOps)
+}
+
+pub fn reload_sandboxie(cfg: &AppConfig) -> Result<(), String> {
     let start_exe = cfg.start_exe();
-    if start_exe.exists() {
-        let _ = Command::new(&start_exe)
-            .arg("/reload")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+    if !start_exe.is_file() {
+        return Err(format!("找不到 Start.exe: {}", start_exe.display()));
     }
+    let mut cmd = Command::new(&start_exe);
+    cmd.arg("/reload").creation_flags(CREATE_NO_WINDOW);
+    let out = run_command_output_with_timeout(&mut cmd, START_EXE_TIMEOUT_MS, "Start.exe /reload")?;
+    if !out.status.success() {
+        return Err(format!(
+            "Start.exe /reload 返回非零退出码: {:?}",
+            out.status.code()
+        ));
+    }
+    Ok(())
 }
 
 fn collect_accounts_for_root(cfg: &AppConfig, user_root: &Path) -> (HashMap<String, String>, String) {
@@ -709,6 +1335,367 @@ fn collect_accounts_for_root(cfg: &AppConfig, user_root: &Path) -> (HashMap<Stri
     (map, summary)
 }
 
+const CORE_REQUIRED_BOX_RULES: &[&str] = &[
+    "UseFileDeleteV2=y",
+    "UseRegDeleteV2=y",
+    "AutoRecover=y",
+    "BoxNameTitle=y",
+    "OpenWPADEndpoint=y",
+];
+
+const DISALLOWED_BOX_RULE_KEYS: &[&str] = &[
+    "fakeadminrights=y",
+    "dropadminrights=y",
+    "autodelete=y",
+    "autodeletesnapshottarget=current",
+    "customcolor=y",
+];
+
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) {
+        let (head, tail) = s.split_at(prefix.len());
+        if head.eq_ignore_ascii_case(prefix) {
+            return Some(tail);
+        }
+    }
+    None
+}
+
+fn is_truthy_ini_val(val: &str) -> bool {
+    let t = val.trim();
+    t.eq_ignore_ascii_case("y")
+        || t.eq_ignore_ascii_case("yes")
+        || t == "1"
+        || t.eq_ignore_ascii_case("true")
+}
+
+fn is_truthy_open_credentials_line(line: &str) -> bool {
+    if let Some((k, v)) = line.trim().split_once('=') {
+        k.trim().eq_ignore_ascii_case("OpenCredentials") && is_truthy_ini_val(v)
+    } else {
+        false
+    }
+}
+
+fn section_has_open_credentials(lines: &[String], section: &str) -> bool {
+    let Some((start, end)) = find_section_bounds(lines, section) else {
+        return false;
+    };
+    lines[start + 1..end]
+        .iter()
+        .any(|l| is_truthy_open_credentials_line(l))
+}
+
+fn section_referenced_templates(lines: &[String], section: &str) -> Vec<String> {
+    let Some((start, end)) = find_section_bounds(lines, section) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for l in &lines[start + 1..end] {
+        if let Some((k, v)) = l.trim().split_once('=') {
+            if k.trim().eq_ignore_ascii_case("Template") {
+                let tpl = v.trim();
+                if !tpl.is_empty() {
+                    out.push(tpl.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_open_credentials_in_templates(lines: &[String], seed_sections: &[&str]) -> Option<String> {
+    let mut queue: Vec<String> = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+
+    if section_has_open_credentials(lines, "TemplateSettings") {
+        return Some("TemplateSettings".to_string());
+    }
+
+    for &sec in seed_sections {
+        for tpl in section_referenced_templates(lines, sec) {
+            queue.push(tpl);
+        }
+    }
+
+    while let Some(tpl) = queue.pop() {
+        let key = tpl.to_ascii_lowercase();
+        if !visited.insert(key) {
+            continue;
+        }
+        let candidates = [
+            format!("Template_{tpl}"),
+            format!("Template_Local_{tpl}"),
+            tpl.clone(),
+        ];
+        for cand in candidates {
+            if find_section_bounds(lines, &cand).is_some() {
+                if section_has_open_credentials(lines, &cand) {
+                    return Some(cand);
+                }
+                for nested in section_referenced_templates(lines, &cand) {
+                    queue.push(nested);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn check_open_credentials_error(cfg: &AppConfig, box_name: &str) -> Option<String> {
+    let lines = match read_ini_lines_auto(&cfg.ini_path()) {
+        Ok(l) => l,
+        Err(e) => {
+            return Some(format!(
+                "安全保护：无法读取 Sandboxie.ini ({e})，无法确认 OpenCredentials 状态，已拒绝执行沙盒内 WinCred 凭据清理以防影响宿主机。"
+            ));
+        }
+    };
+    let in_global = section_has_open_credentials(&lines, "GlobalSettings");
+    let in_box = section_has_open_credentials(&lines, box_name);
+    let in_template = find_open_credentials_in_templates(&lines, &["GlobalSettings", box_name]);
+    if let Some(tpl_sec) = in_template {
+        return Some(format!(
+            "安全保护：沙盒 [{box_name}] 引用的模板段 [{tpl_sec}] 配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请手动检查并移除 [{tpl_sec}] 中的 OpenCredentials 后重试。"
+        ));
+    }
+    match (in_global, in_box) {
+        (true, true) => Some(format!(
+            "安全保护：[GlobalSettings] 与沙盒 [{box_name}] 均配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请手动从 Sandboxie.ini 的 [GlobalSettings] 移除该规则，并点击「一键同步托管配置」清理 [{box_name}] 后重试。"
+        )),
+        (true, false) => Some(
+            "安全保护：[GlobalSettings] 配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请手动从 Sandboxie.ini 的 [GlobalSettings] 移除该规则并重载后重试。"
+                .to_string(),
+        ),
+        (false, true) => Some(format!(
+            "安全保护：沙盒 [{box_name}] 配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请先点击「一键同步托管配置」清理该规则后重试。"
+        )),
+        (false, false) => None,
+    }
+}
+
+fn collect_inherited_sections(lines: &[String], seed_sections: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen_sec: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = Vec::new();
+    let mut visited_tpl: HashSet<String> = HashSet::new();
+
+    let mut push_sec = |name: &str, out: &mut Vec<String>, queue: &mut Vec<String>| {
+        if find_section_bounds(lines, name).is_some()
+            && seen_sec.insert(name.to_ascii_lowercase())
+        {
+            out.push(name.to_string());
+            for tpl in section_referenced_templates(lines, name) {
+                queue.push(tpl);
+            }
+        }
+    };
+
+    push_sec("TemplateSettings", &mut out, &mut queue);
+    for &sec in seed_sections {
+        push_sec(sec, &mut out, &mut queue);
+    }
+
+    while let Some(tpl) = queue.pop() {
+        let key = tpl.to_ascii_lowercase();
+        if !visited_tpl.insert(key) {
+            continue;
+        }
+        let candidates = [
+            format!("Template_{tpl}"),
+            format!("Template_Local_{tpl}"),
+            tpl.clone(),
+        ];
+        for cand in candidates {
+            push_sec(&cand, &mut out, &mut queue);
+        }
+    }
+    out
+}
+
+fn expand_sandboxie_path_for_check(raw_val: &str, u_norm: &str) -> String {
+    let trimmed = raw_val.trim();
+    // Handle optional Sandboxie process prefix such as `codex.exe,C:\...`
+    let path_part = match trimmed.split_once(',') {
+        Some((lhs, rhs)) if !lhs.contains('\\') && !lhs.contains('/') && !lhs.contains(':') => {
+            rhs.trim()
+        }
+        _ => trimmed,
+    };
+    let mut s = path_part
+        .trim_matches('"')
+        .replace('/', "\\")
+        .trim_start_matches(r"\\?\")
+        .to_ascii_lowercase();
+    let appdata = format!(r"{u_norm}\appdata\roaming");
+    let local_appdata = format!(r"{u_norm}\appdata\local");
+    s = s.replace("%userprofile%", u_norm);
+    s = s.replace("%appdata%", &appdata);
+    s = s.replace("%localappdata%", &local_appdata);
+    s
+}
+
+fn open_file_path_conflicts_with_gpt_auth(open_val_norm: &str, u_norm: &str) -> bool {
+    if open_val_norm.is_empty() || open_val_norm == "*" || open_val_norm == r"\*" {
+        return true;
+    }
+
+    let exact_targets = [
+        format!(r"{u_norm}\.codex\auth.json"),
+        format!(r"{u_norm}\.codex\auth.json.lock"),
+        format!(r"{u_norm}\.codex\auth.lock"),
+        format!(r"{u_norm}\.codex\.agentbox_codex_profile"),
+        format!(r"{u_norm}\.codex\installation_id"),
+        format!(r"{u_norm}\.codex\cap_sid"),
+        format!(r"{u_norm}\.codex\models_cache.json"),
+        format!(r"{u_norm}\.codex\sessions"),
+        format!(r"{u_norm}\.codex\archived_sessions"),
+        format!(r"{u_norm}\.codex\memories"),
+        format!(r"{u_norm}\.codex\history.jsonl"),
+        format!(r"{u_norm}\.codex\memories_1.sqlite"),
+        format!(r"{u_norm}\.codex\.codex-global-state.json"),
+        format!(r"{u_norm}\.codex\.codex-global-state.sqlite"),
+        format!(r"{u_norm}\.codex\secrets"),
+        format!(r"{u_norm}\.codex\.sandbox-secrets"),
+        format!(r"{u_norm}\.codex\mcp-oauth-locks"),
+        format!(r"{u_norm}\.codex\app-server-control"),
+        format!(r"{u_norm}\.codex\app-server-daemon"),
+        format!(r"{u_norm}\.codex\process_manager"),
+        format!(r"{u_norm}\appdata\roaming\codex"),
+        format!(r"{u_norm}\appdata\roaming\chatgpt"),
+        format!(r"{u_norm}\appdata\roaming\openai"),
+    ];
+    let pkg_prefixes = [
+        format!(r"{u_norm}\appdata\local\packages\openai.codex_"),
+        format!(r"{u_norm}\appdata\local\packages\openai.chatgpt_"),
+    ];
+
+    let trimmed = open_val_norm.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.len() == 2 && trimmed.ends_with(':') && u_norm.starts_with(trimmed) {
+        return true;
+    }
+
+    if let Some(wild_pos) = trimmed.find(['*', '?']) {
+        let prefix = trimmed[..wild_pos].trim_end_matches('\\');
+        if prefix.is_empty() {
+            return true;
+        }
+        if prefix.len() == 2 && prefix.ends_with(':') && u_norm.starts_with(prefix) {
+            return true;
+        }
+        for t in &exact_targets {
+            if t.starts_with(prefix) || is_same_or_ancestor_norm(t, prefix) {
+                return true;
+            }
+        }
+        for p in &pkg_prefixes {
+            if p.starts_with(prefix) || prefix.starts_with(p) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    for t in &exact_targets {
+        if is_same_or_ancestor_norm(trimmed, t) || is_same_or_ancestor_norm(t, trimmed) {
+            return true;
+        }
+    }
+    for p in &pkg_prefixes {
+        if trimmed.starts_with(p) || is_same_or_ancestor_norm(trimmed, p) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fail-Closed preflight check before running GPT/Codex desktop/CLI or in-sandbox auth tombstoning.
+/// Verifies that OpenCredentials is NOT enabled, required GPT WriteFilePath isolation rules ARE present
+/// on `[box_name]`, and no inherited OpenFilePath exposes GPT/Codex auth or desktop session paths to host.
+pub fn check_gpt_auth_isolation_error(cfg: &AppConfig, box_name: &str) -> Option<String> {
+    if let Some(err) = check_open_credentials_error(cfg, box_name) {
+        return Some(err);
+    }
+    let u = cfg.user_home.trim().trim_end_matches('\\');
+    if u.is_empty() {
+        return Some("安全保护：用户目录 (user_home) 为空，无法核验 GPT/Codex 隔离规则。".to_string());
+    }
+    let u_norm = u.replace('/', "\\").to_ascii_lowercase();
+    let lines = match read_ini_lines_auto(&cfg.ini_path()) {
+        Ok(l) => l,
+        Err(e) => {
+            return Some(format!(
+                "安全保护：无法读取 Sandboxie.ini ({e})，无法核验 GPT/Codex 隔离规则，已中止操作以防账号串号。"
+            ));
+        }
+    };
+
+    let Some((b_start, b_end)) = find_section_bounds(&lines, box_name) else {
+        return Some(format!(
+            "安全保护：Sandboxie.ini 中找不到沙盒 [{box_name}] 的配置段，无法核验 GPT/Codex 隔离规则。"
+        ));
+    };
+
+    let box_norm_rules: HashSet<String> = lines[b_start + 1..b_end]
+        .iter()
+        .map(|l| normalize_rule_key(l))
+        .collect();
+
+    let required_gpt_writes = [
+        format!(r"WriteFilePath={u}\.codex\auth.json"),
+        format!(r"WriteFilePath={u}\.codex\models_cache.json"),
+        format!(r"WriteFilePath={u}\.codex\sessions"),
+        format!(r"WriteFilePath={u}\.codex\memories"),
+        format!(r"WriteFilePath={u}\.codex\history.jsonl"),
+        format!(r"WriteFilePath={u}\.codex\*.sqlite*"),
+        format!(r"WriteFilePath={u}\.codex\app-server-daemon"),
+        r"WriteFilePath=%AppData%\Codex".to_string(),
+        r"WriteFilePath=%AppData%\ChatGPT".to_string(),
+        r"WriteFilePath=%AppData%\OpenAI".to_string(),
+        r"WriteFilePath=%LocalAppData%\Packages\OpenAI.Codex_*".to_string(),
+        r"WriteFilePath=%LocalAppData%\Packages\OpenAI.ChatGPT_*".to_string(),
+    ];
+    let missing: Vec<&str> = required_gpt_writes
+        .iter()
+        .filter(|rule| !box_norm_rules.contains(&normalize_rule_key(rule)))
+        .map(|s| s.as_str())
+        .collect();
+    if !missing.is_empty() {
+        return Some(format!(
+            "安全保护：沙盒 [{box_name}] 尚未同步完整的 GPT/Codex 桌面端+CLI 隔离规则（缺少 {} 项，例如 {}）。为防止读写宿主机账号造成串号，请先在「适配 Agent 预设」勾选 OpenAI GPT / Codex 并点击右上角「一键同步托管配置」。",
+            missing.len(),
+            missing[0]
+        ));
+    }
+
+    for sec in collect_inherited_sections(&lines, &["GlobalSettings", box_name]) {
+        let Some((s_start, s_end)) = find_section_bounds(&lines, &sec) else {
+            continue;
+        };
+        for l in &lines[s_start + 1..s_end] {
+            let trimmed_line = l.trim();
+            if let Some((key, rest)) = trimmed_line.split_once('=') {
+                let key_trimmed = key.trim();
+                if key_trimmed.eq_ignore_ascii_case("OpenFilePath")
+                    || key_trimmed.eq_ignore_ascii_case("OpenPipePath")
+                {
+                    let norm_open = expand_sandboxie_path_for_check(rest, &u_norm);
+                    if open_file_path_conflicts_with_gpt_auth(&norm_open, &u_norm) {
+                        return Some(format!(
+                            "安全保护：[{sec}] 中存在会透传 GPT/Codex 凭据或桌面端会话的 {key_trimmed} 规则（{trimmed_line}），已中止操作以防误改宿主机或账号串号！请移除冲突规则后重试。"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn find_latest_quarantine_dir(box_dir: &Path) -> Option<PathBuf> {
     let qroot = box_dir.join("_agbm_quarantine");
     if !qroot.is_dir() {
@@ -734,8 +1721,9 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
 
     let lines = match read_ini_lines_auto(&ini_path) {
         Ok(l) => l,
-        Err(_) => {
+        Err(e) => {
             return SandboxSnapshot {
+                ini_read_error: Some(e),
                 host_accounts,
                 managed: Vec::new(),
                 unmanaged_names: Vec::new(),
@@ -745,17 +1733,20 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
 
     let mut section_order: Vec<String> = Vec::new();
     let mut section_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut seen_lower: HashSet<String> = HashSet::new();
     let mut current: Option<String> = None;
 
     for raw in &lines {
         let t = raw.trim();
         if t.starts_with('[') && t.ends_with(']') && t.len() >= 3 {
             let sec = t[1..t.len() - 1].to_string();
-            if !section_map.contains_key(&sec) {
+            if seen_lower.insert(sec.to_ascii_lowercase()) {
                 section_order.push(sec.clone());
                 section_map.insert(sec.clone(), Vec::new());
+                current = Some(sec);
+            } else {
+                current = None;
             }
-            current = Some(sec);
         } else if let Some(ref sec) = current {
             if let Some(vec) = section_map.get_mut(sec) {
                 vec.push(t.to_string());
@@ -768,7 +1759,15 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
     let req_read = required_read_paths(cfg);
     let req_closed = required_closed_paths(cfg);
     let req_linger = required_linger_processes(cfg);
-    let conflict_keys = conflicting_rule_keys(&req_open, &req_write);
+    let conflict_keys = conflicting_rule_keys(&req_open, &req_write, &req_read);
+    let stale_keys = stale_managed_rule_keys(
+        cfg,
+        &req_open,
+        &req_write,
+        &req_read,
+        &req_closed,
+        &req_linger,
+    );
     let shadow_checks = shadow_check_rel_paths_for_cfg(cfg);
 
     let mut managed = Vec::new();
@@ -793,13 +1792,16 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
         let mut trailing_slash_count = 0usize;
 
         for bl in &box_lines {
-            if let Some(rest) = bl.strip_prefix("BorderColor=") {
-                if rest.len() >= 7 && is_valid_hex_color(&rest[..7]) {
-                    color = rest[..7].to_string();
+            if let Some(rest) = strip_prefix_ascii_ci(bl, "BorderColor=") {
+                if let Some(hex) = rest.get(..7) {
+                    if is_valid_hex_color(hex) {
+                        color = hex.to_string();
+                    }
                 }
             }
-            if let Some(rest) = bl.strip_prefix("OpenFilePath=") {
-                if rest.ends_with('\\') {
+            if let Some(rest) = strip_prefix_ascii_ci(bl, "OpenFilePath=") {
+                let trimmed_rest = rest.trim();
+                if normalize_windows_dir_path(trimmed_rest) != trimmed_rest {
                     trailing_slash_count += 1;
                 }
             }
@@ -807,6 +1809,11 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
         }
 
         let mut missing_count = 0usize;
+        for rule in CORE_REQUIRED_BOX_RULES {
+            if !norm_set.contains(&normalize_rule_key(rule)) {
+                missing_count += 1;
+            }
+        }
         for p in &req_open {
             if !norm_set.contains(&normalize_rule_key(&format!("OpenFilePath={p}"))) {
                 missing_count += 1;
@@ -837,15 +1844,23 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
         }
 
         let mut stale_removed_count = 0usize;
-        for rp in &cfg.removed_project_dirs {
-            if !rp.trim().is_empty()
-                && norm_set.contains(&normalize_rule_key(&format!("OpenFilePath={rp}")))
-            {
+        for bad in DISALLOWED_BOX_RULE_KEYS {
+            if norm_set.contains(*bad) {
+                stale_removed_count += 1;
+            }
+        }
+        for entry in &norm_set {
+            if is_truthy_open_credentials_line(entry) {
+                stale_removed_count += 1;
+            }
+        }
+        for sk in &stale_keys {
+            if norm_set.contains(sk) {
                 stale_removed_count += 1;
             }
         }
         for ck in &conflict_keys {
-            if norm_set.contains(ck) {
+            if !stale_keys.contains(ck) && norm_set.contains(ck) {
                 stale_removed_count += 1;
             }
         }
@@ -866,6 +1881,9 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
         let (preset_accounts, account_summary) = collect_accounts_for_root(cfg, &box_user);
         let quarantine_dir = find_latest_quarantine_dir(&box_data_dir);
         let chrome_profile = cfg.get_box_chrome_profile(&name).map(|s| s.to_string());
+        let codex_auth_profile = cfg
+            .get_box_codex_auth_profile(&name)
+            .map(|s| s.to_string());
 
         managed.push(SandboxInfo {
             name,
@@ -874,6 +1892,7 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
             preset_accounts,
             account_warning: None,
             running_pids: running_state.total_pids,
+            probe_error: running_state.probe_error,
             target_states: running_state.targets,
             shadow_count,
             missing_count,
@@ -881,85 +1900,267 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
             stale_removed_count,
             quarantine_dir,
             chrome_profile,
+            codex_auth_profile,
         });
     }
 
-    // Detect duplicate email/account across managed sandboxes and against host (per preset, ignoring generic markers like "已配置认证")
+    // Detect duplicate email/account across managed sandboxes, against host, and against bound Chrome Profile
     let mut pair_counts: HashMap<(String, String), usize> = HashMap::new();
     for info in &managed {
         for (pid, acc) in &info.preset_accounts {
-            if acc == "已配置认证" {
+            let Some(norm_id) = agents::normalize_account_identity_for_dedup(acc) else {
                 continue;
-            }
-            *pair_counts
-                .entry((pid.clone(), acc.to_ascii_lowercase()))
-                .or_insert(0) += 1;
+            };
+            *pair_counts.entry((pid.clone(), norm_id)).or_insert(0) += 1;
         }
     }
 
+    let chrome_profiles = crate::config::list_chrome_profiles(&cfg.user_home);
+    let profile_email_map: HashMap<String, String> = chrome_profiles
+        .into_iter()
+        .filter(|p| !p.user_email.trim().is_empty())
+        .map(|p| {
+            (
+                p.dir_name.trim().to_ascii_lowercase(),
+                p.user_email.trim().to_string(),
+            )
+        })
+        .collect();
+
     for info in &mut managed {
-        for (pid, acc) in &info.preset_accounts {
-            if acc == "已配置认证" {
+        let mut warns: Vec<String> = Vec::new();
+        for preset in BUILTIN_PRESETS {
+            let pid = preset.id;
+            let Some(acc) = info.preset_accounts.get(pid) else {
                 continue;
-            }
-            let acc_lower = acc.to_ascii_lowercase();
-            let short = agents::get_preset(pid)
-                .map(|p| p.short_name)
-                .unwrap_or(pid.as_str());
+            };
+            let Some(acc_norm) = agents::normalize_account_identity_for_dedup(acc) else {
+                continue;
+            };
+            let short = preset.short_name;
+            let intentional_codex_host_share = pid == "codex"
+                && (info.codex_auth_profile.as_deref() == Some(CODEX_AUTH_BIND_HOST)
+                    || (info.codex_auth_profile.is_some()
+                        && info.codex_auth_profile.as_deref().map(str::to_ascii_lowercase)
+                            == cfg
+                                .host_codex_auth_profile
+                                .as_deref()
+                                .map(str::to_ascii_lowercase)));
             if let Some(h_acc) = host_accounts.get(pid) {
-                if h_acc != "已配置认证" && h_acc.eq_ignore_ascii_case(acc) {
-                    info.account_warning =
-                        Some(format!("{short} 与宿主机账号重复 / 未独立登录"));
-                    break;
+                if agents::normalize_account_identity_for_dedup(h_acc).as_deref()
+                    == Some(acc_norm.as_str())
+                {
+                    if intentional_codex_host_share {
+                        warns.push(format!(
+                            "{short} 与宿主机共用同一 Codex 认证（并发刷新 OAuth Token 可能互踢，建议多开改用独立档案）"
+                        ));
+                    } else {
+                        warns.push(format!("{short} 与宿主机账号重复 / 未独立登录"));
+                        continue;
+                    }
                 }
             }
             if pair_counts
-                .get(&(pid.clone(), acc_lower))
+                .get(&(pid.to_string(), acc_norm))
                 .copied()
                 .unwrap_or(0)
                 > 1
             {
-                info.account_warning = Some(format!("{short} 与其他沙箱账号重复"));
-                break;
+                if pid == "codex" && info.codex_auth_profile.is_some() {
+                    warns.push(format!(
+                        "{short} 与其他沙箱共用同一认证档案（并发刷新 OAuth Token 可能互踢）"
+                    ));
+                } else if pid == "codex" {
+                    warns.push(format!(
+                        "{short} 与其他沙箱账号重复（并发刷新 OAuth Token 可能互踢）"
+                    ));
+                } else {
+                    warns.push(format!("{short} 与其他沙箱账号重复"));
+                }
             }
+        }
+        if let Some(ag_email) = info.preset_accounts.get("antigravity") {
+            if let Some(ref prof_dir) = info.chrome_profile {
+                if let Some(prof_email) = profile_email_map.get(&prof_dir.trim().to_ascii_lowercase())
+                {
+                    if !ag_email.eq_ignore_ascii_case(prof_email) {
+                        warns.push(format!(
+                            "AG 账号 ({ag_email}) 与绑定 Chrome Profile 邮箱 ({prof_email}) 不一致"
+                        ));
+                    }
+                }
+            }
+        }
+        if !warns.is_empty() {
+            info.account_warning = Some(warns.join("；"));
         }
     }
 
     SandboxSnapshot {
+        ini_read_error: None,
         host_accounts,
         managed,
         unmanaged_names,
     }
 }
 
-fn ensure_box_in_grouping(lines: &mut [String], old_name: Option<&str>, new_name: &str) {
-    for line in lines.iter_mut() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("BoxGrouping=") {
-            let prefix = if rest.starts_with(':') { ":" } else { "" };
-            let mut parts: Vec<String> = Vec::new();
-            let mut replaced = false;
-            for item in rest.trim_start_matches(':').split(',') {
-                if item.is_empty() {
-                    continue;
+fn split_grouping_tokens(rest: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let tok = rest[start..idx].trim();
+                if !tok.is_empty() {
+                    tokens.push(tok);
                 }
-                if let Some(old) = old_name {
-                    if item.eq_ignore_ascii_case(old) {
-                        parts.push(new_name.to_string());
-                        replaced = true;
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = rest[start..].trim();
+    if !tail.is_empty() {
+        tokens.push(tail);
+    }
+    tokens
+}
+
+fn split_grouping_line(rest: &str) -> (Option<&str>, &str) {
+    match rest.split_once(':') {
+        Some((grp, mem)) if !grp.contains('(') && !grp.contains(',') => (Some(grp.trim()), mem),
+        _ => (None, rest),
+    }
+}
+
+fn format_grouping_prefix(group_prefix: Option<&str>) -> String {
+    match group_prefix {
+        Some(g) => format!("{g}:"),
+        None => String::new(),
+    }
+}
+
+fn ensure_box_in_grouping(lines: &mut Vec<String>, old_name: Option<&str>, new_name: &str) {
+    let mut user_sections: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.starts_with('[') && t.ends_with(']') && t.len() >= 3 {
+            let sec_name = &t[1..t.len() - 1];
+            if sec_name.to_ascii_lowercase().starts_with("usersettings_") {
+                let mut end = lines.len();
+                for (j, l) in lines.iter().enumerate().skip(i + 1) {
+                    let jt = l.trim();
+                    if jt.starts_with('[') && jt.ends_with(']') && jt.len() >= 3 {
+                        end = j;
+                        break;
+                    }
+                }
+                user_sections.push((i + 1, end));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if user_sections.is_empty() && !lines.is_empty() {
+        user_sections.push((0, lines.len()));
+    }
+
+    for (sec_start, sec_end) in user_sections.into_iter().rev() {
+        let mut found_or_replaced = false;
+        let mut first_root_idx: Option<usize> = None;
+        let mut last_grouping_idx: Option<usize> = None;
+
+        for (idx, line_ref) in lines.iter_mut().enumerate().take(sec_end).skip(sec_start) {
+            let trimmed = line_ref.trim().to_string();
+            let Some(rest) = strip_prefix_ascii_ci(&trimmed, "BoxGrouping=") else {
+                continue;
+            };
+            last_grouping_idx = Some(idx);
+            let (group_prefix, members_str) = split_grouping_line(rest);
+            let prefix = format_grouping_prefix(group_prefix);
+            if (group_prefix.is_none() || group_prefix == Some("")) && first_root_idx.is_none() {
+                first_root_idx = Some(idx);
+            }
+
+            let mut parts: Vec<String> = Vec::new();
+            for tok in split_grouping_tokens(members_str) {
+                if tok.starts_with('(') && tok.ends_with(')') {
+                    let inner = &tok[1..tok.len() - 1];
+                    if let Some((grp_name, grp_items)) = inner.split_once(':') {
+                        let mut sub_parts = Vec::new();
+                        for item in grp_items.split(',') {
+                            let item = item.trim();
+                            if item.is_empty() {
+                                continue;
+                            }
+                            if let Some(old) = old_name {
+                                if item.eq_ignore_ascii_case(old) {
+                                    if !sub_parts
+                                        .iter()
+                                        .any(|s: &String| s.eq_ignore_ascii_case(new_name))
+                                    {
+                                        sub_parts.push(new_name.to_string());
+                                    }
+                                    found_or_replaced = true;
+                                    continue;
+                                }
+                            }
+                            if item.eq_ignore_ascii_case(new_name) {
+                                found_or_replaced = true;
+                            }
+                            if !sub_parts
+                                .iter()
+                                .any(|s: &String| s.eq_ignore_ascii_case(item))
+                            {
+                                sub_parts.push(item.to_string());
+                            }
+                        }
+                        if !sub_parts.is_empty() {
+                            parts.push(format!("({grp_name}:{})", sub_parts.join(",")));
+                        }
                         continue;
                     }
                 }
-                if item.eq_ignore_ascii_case(new_name) {
-                    replaced = true;
+                if let Some(old) = old_name {
+                    if tok.eq_ignore_ascii_case(old) {
+                        if !parts
+                            .iter()
+                            .any(|s: &String| s.eq_ignore_ascii_case(new_name))
+                        {
+                            parts.push(new_name.to_string());
+                        }
+                        found_or_replaced = true;
+                        continue;
+                    }
                 }
-                parts.push(item.to_string());
+                if tok.eq_ignore_ascii_case(new_name) {
+                    found_or_replaced = true;
+                }
+                if !parts
+                    .iter()
+                    .any(|s: &String| s.eq_ignore_ascii_case(tok))
+                {
+                    parts.push(tok.to_string());
+                }
             }
-            if !replaced {
-                parts.push(new_name.to_string());
+            *line_ref = format!("BoxGrouping={prefix}{}", parts.join(","));
+        }
+
+        if !found_or_replaced {
+            if let Some(r_idx) = first_root_idx {
+                if lines[r_idx].ends_with(':') || lines[r_idx].ends_with('=') {
+                    lines[r_idx].push_str(new_name);
+                } else {
+                    lines[r_idx].push_str(&format!(",{new_name}"));
+                }
+            } else if let Some(last_idx) = last_grouping_idx {
+                lines.insert(last_idx + 1, format!("BoxGrouping=:{new_name}"));
             }
-            *line = format!("BoxGrouping={prefix}{}", parts.join(","));
-            break;
         }
     }
 }
@@ -967,15 +2168,30 @@ fn ensure_box_in_grouping(lines: &mut [String], old_name: Option<&str>, new_name
 fn remove_box_from_grouping(lines: &mut [String], target: &str) {
     for line in lines.iter_mut() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("BoxGrouping=") {
-            let prefix = if rest.starts_with(':') { ":" } else { "" };
-            let parts: Vec<&str> = rest
-                .trim_start_matches(':')
-                .split(',')
-                .filter(|item| !item.is_empty() && !item.eq_ignore_ascii_case(target))
-                .collect();
+        if let Some(rest) = strip_prefix_ascii_ci(trimmed, "BoxGrouping=") {
+            let (group_prefix, members_str) = split_grouping_line(rest);
+            let prefix = format_grouping_prefix(group_prefix);
+            let mut parts: Vec<String> = Vec::new();
+            for tok in split_grouping_tokens(members_str) {
+                if tok.starts_with('(') && tok.ends_with(')') {
+                    let inner = &tok[1..tok.len() - 1];
+                    if let Some((grp_name, grp_items)) = inner.split_once(':') {
+                        let kept: Vec<&str> = grp_items
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|item| !item.is_empty() && !item.eq_ignore_ascii_case(target))
+                            .collect();
+                        if !kept.is_empty() {
+                            parts.push(format!("({grp_name}:{})", kept.join(",")));
+                        }
+                        continue;
+                    }
+                }
+                if !tok.eq_ignore_ascii_case(target) {
+                    parts.push(tok.to_string());
+                }
+            }
             *line = format!("BoxGrouping={prefix}{}", parts.join(","));
-            break;
         }
     }
 }
@@ -999,16 +2215,54 @@ fn backfill_missing_only_from_quarantine(
     host_root: &Path,
     rescued_files: &mut usize,
     conflicts: &mut Vec<QuarantineConflict>,
+    failures: &mut Vec<BackfillFailure>,
 ) {
     let mut stack = vec![q_path.to_path_buf()];
     while let Some(curr) = stack.pop() {
-        if curr.is_dir() {
-            if let Ok(entries) = fs::read_dir(&curr) {
-                for entry in entries.flatten() {
-                    stack.push(entry.path());
+        let rel_display = curr
+            .strip_prefix(quarantine_root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| curr.to_string_lossy().into_owned());
+        let meta = match fs::symlink_metadata(&curr) {
+            Ok(m) => m,
+            Err(e) => {
+                failures.push(BackfillFailure {
+                    box_name: box_name.to_string(),
+                    rel_path: rel_display,
+                    error: format!("读取隔离区元数据失败: {e}"),
+                    quarantine_root: quarantine_root.to_path_buf(),
+                });
+                continue;
+            }
+        };
+        if is_reparse_point_or_symlink(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            match fs::read_dir(&curr) {
+                Ok(entries) => {
+                    for entry_res in entries {
+                        match entry_res {
+                            Ok(entry) => stack.push(entry.path()),
+                            Err(e) => failures.push(BackfillFailure {
+                                box_name: box_name.to_string(),
+                                rel_path: rel_display.clone(),
+                                error: format!("枚举隔离区目录项失败: {e}"),
+                                quarantine_root: quarantine_root.to_path_buf(),
+                            }),
+                        }
+                    }
+                }
+                Err(e) => {
+                    failures.push(BackfillFailure {
+                        box_name: box_name.to_string(),
+                        rel_path: rel_display,
+                        error: format!("读取隔离区目录失败: {e}"),
+                        quarantine_root: quarantine_root.to_path_buf(),
+                    });
                 }
             }
-        } else if curr.is_file() {
+        } else if meta.is_file() {
             if is_transient_runtime_file(&curr) {
                 continue;
             }
@@ -1016,7 +2270,30 @@ fn backfill_missing_only_from_quarantine(
                 continue;
             };
             let host_dst = host_root.join(rel);
-            if host_dst.exists() {
+            match path_has_reparse_point_between(host_root, &host_dst) {
+                Ok(true) => {
+                    failures.push(BackfillFailure {
+                        box_name: box_name.to_string(),
+                        rel_path: rel.to_string_lossy().into_owned(),
+                        error: "安全拦截：宿主机目标路径含符号链接/重解析点，已跳过回补"
+                            .to_string(),
+                        quarantine_root: quarantine_root.to_path_buf(),
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    failures.push(BackfillFailure {
+                        box_name: box_name.to_string(),
+                        rel_path: rel.to_string_lossy().into_owned(),
+                        error: e,
+                        quarantine_root: quarantine_root.to_path_buf(),
+                    });
+                    continue;
+                }
+                Ok(false) => {}
+            }
+
+            if host_dst.symlink_metadata().is_ok() {
                 conflicts.push(QuarantineConflict {
                     box_name: box_name.to_string(),
                     rel_path: rel.to_string_lossy().into_owned(),
@@ -1024,26 +2301,90 @@ fn backfill_missing_only_from_quarantine(
                 });
             } else {
                 if let Some(parent) = host_dst.parent() {
-                    let _ = fs::create_dir_all(parent);
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        failures.push(BackfillFailure {
+                            box_name: box_name.to_string(),
+                            rel_path: rel.to_string_lossy().into_owned(),
+                            error: format!("创建宿主机目录失败: {e}"),
+                            quarantine_root: quarantine_root.to_path_buf(),
+                        });
+                        continue;
+                    }
+                    if matches!(path_has_reparse_point_between(host_root, parent), Ok(true)) {
+                        failures.push(BackfillFailure {
+                            box_name: box_name.to_string(),
+                            rel_path: rel.to_string_lossy().into_owned(),
+                            error: "安全拦截：创建目录后检测到重解析点，已跳过回补".to_string(),
+                            quarantine_root: quarantine_root.to_path_buf(),
+                        });
+                        continue;
+                    }
                 }
-                if fs::copy(&curr, &host_dst).is_ok() {
-                    *rescued_files += 1;
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&host_dst)
+                {
+                    Ok(mut dst_file) => match fs::File::open(&curr) {
+                        Ok(mut src_file) => match io::copy(&mut src_file, &mut dst_file) {
+                            Ok(_) => {
+                                *rescued_files += 1;
+                            }
+                            Err(e) => {
+                                drop(dst_file);
+                                let _ = fs::remove_file(&host_dst);
+                                failures.push(BackfillFailure {
+                                    box_name: box_name.to_string(),
+                                    rel_path: rel.to_string_lossy().into_owned(),
+                                    error: format!("复制文件到宿主机失败: {e}"),
+                                    quarantine_root: quarantine_root.to_path_buf(),
+                                });
+                            }
+                        },
+                        Err(e) => {
+                            drop(dst_file);
+                            let _ = fs::remove_file(&host_dst);
+                            failures.push(BackfillFailure {
+                                box_name: box_name.to_string(),
+                                rel_path: rel.to_string_lossy().into_owned(),
+                                error: format!("打开隔离区源文件失败: {e}"),
+                                quarantine_root: quarantine_root.to_path_buf(),
+                            });
+                        }
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        conflicts.push(QuarantineConflict {
+                            box_name: box_name.to_string(),
+                            rel_path: rel.to_string_lossy().into_owned(),
+                            quarantine_root: quarantine_root.to_path_buf(),
+                        });
+                    }
+                    Err(e) => {
+                        failures.push(BackfillFailure {
+                            box_name: box_name.to_string(),
+                            rel_path: rel.to_string_lossy().into_owned(),
+                            error: format!("创建宿主机目标文件失败: {e}"),
+                            quarantine_root: quarantine_root.to_path_buf(),
+                        });
+                    }
                 }
             }
         }
     }
 }
 
-fn quarantine_and_rescue_shadows(
+fn quarantine_and_rescue_shadows_with_ops(
     cfg: &AppConfig,
     lines: &[String],
     managed_names: &[String],
     terminate_if_needed: bool,
-) -> (Vec<String>, usize, Vec<QuarantineConflict>) {
+    ops: &dyn BoxRuntimeOps,
+) -> (Vec<String>, usize, Vec<QuarantineConflict>, Vec<BackfillFailure>) {
     let shadow_all = shadow_check_rel_paths_for_cfg(cfg);
     let mut locked_boxes: Vec<String> = Vec::new();
     let mut rescued_files = 0usize;
     let mut conflicts: Vec<QuarantineConflict> = Vec::new();
+    let mut failures: Vec<BackfillFailure> = Vec::new();
     let host_root = Path::new(&cfg.user_home);
 
     for box_name in managed_names {
@@ -1052,17 +2393,44 @@ fn quarantine_and_rescue_shadows(
         if !box_user.exists() {
             continue;
         }
-        let has_any_shadow = shadow_all.iter().any(|rel| box_user.join(rel).exists());
+        let has_any_shadow = shadow_all
+            .iter()
+            .any(|rel| box_user.join(rel).symlink_metadata().is_ok());
         if !has_any_shadow {
             continue;
         }
 
-        if terminate_if_needed && get_box_running_pid_count(cfg, box_name) > 0 {
-            stop_box_and_wait(cfg, box_name, 3500);
+        match ops.probe_pids(cfg, box_name) {
+            BoxPidProbe::Stopped => {}
+            BoxPidProbe::Running { .. } => {
+                if terminate_if_needed {
+                    if stop_box_and_wait_with_ops(cfg, box_name, 3500, ops)
+                        != StopBoxOutcome::Stopped
+                    {
+                        locked_boxes.push(box_name.clone());
+                        continue;
+                    }
+                } else {
+                    locked_boxes.push(box_name.clone());
+                    continue;
+                }
+            }
+            BoxPidProbe::Unknown(_) => {
+                locked_boxes.push(format!("{box_name}(状态未知)"));
+                continue;
+            }
         }
 
-        if get_box_running_pid_count(cfg, box_name) > 0 {
-            locked_boxes.push(box_name.clone());
+        if matches!(
+            path_has_reparse_point_between(&box_data_dir, &box_user),
+            Ok(true) | Err(_)
+        ) {
+            failures.push(BackfillFailure {
+                box_name: box_name.clone(),
+                rel_path: r"user\current".to_string(),
+                error: "安全拦截：沙盒 user\\current 路径含重解析点，已跳过影子迁移".to_string(),
+                quarantine_root: box_data_dir.join("_agbm_quarantine"),
+            });
             continue;
         }
 
@@ -1080,12 +2448,54 @@ fn quarantine_and_rescue_shadows(
 
         for rel in &shadow_all {
             let sb_path = box_user.join(rel);
-            if !sb_path.exists() {
+            match path_has_reparse_point_between(&box_user, &sb_path) {
+                Ok(true) => {
+                    failures.push(BackfillFailure {
+                        box_name: box_name.clone(),
+                        rel_path: (*rel).to_string(),
+                        error: "安全拦截：沙盒影子路径或其祖先目录含符号链接/Junction，已拒绝迁移"
+                            .to_string(),
+                        quarantine_root: q_root.clone(),
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    failures.push(BackfillFailure {
+                        box_name: box_name.clone(),
+                        rel_path: (*rel).to_string(),
+                        error: e,
+                        quarantine_root: q_root.clone(),
+                    });
+                    continue;
+                }
+                Ok(false) => {}
+            }
+            if sb_path.symlink_metadata().is_err() {
                 continue;
             }
             let q_dst = q_root.join(rel);
             if let Some(parent) = q_dst.parent() {
-                let _ = fs::create_dir_all(parent);
+                if let Err(e) = fs::create_dir_all(parent) {
+                    failures.push(BackfillFailure {
+                        box_name: box_name.clone(),
+                        rel_path: (*rel).to_string(),
+                        error: format!("创建隔离区目录失败: {e}"),
+                        quarantine_root: q_root.clone(),
+                    });
+                    continue;
+                }
+                if matches!(
+                    path_has_reparse_point_between(&box_data_dir, parent),
+                    Ok(true) | Err(_)
+                ) {
+                    failures.push(BackfillFailure {
+                        box_name: box_name.clone(),
+                        rel_path: (*rel).to_string(),
+                        error: "安全拦截：隔离区目标祖先目录含重解析点，已拒绝迁移".to_string(),
+                        quarantine_root: q_root.clone(),
+                    });
+                    continue;
+                }
             }
             if fs::rename(&sb_path, &q_dst).is_ok() {
                 moved_any = true;
@@ -1096,6 +2506,7 @@ fn quarantine_and_rescue_shadows(
                     host_root,
                     &mut rescued_files,
                     &mut conflicts,
+                    &mut failures,
                 );
             } else {
                 still_locked = true;
@@ -1110,7 +2521,7 @@ fn quarantine_and_rescue_shadows(
         }
     }
 
-    (locked_boxes, rescued_files, conflicts)
+    (locked_boxes, rescued_files, conflicts, failures)
 }
 
 fn apply_sync_rules_in_memory(
@@ -1141,10 +2552,10 @@ fn apply_sync_rules_in_memory(
         }
         let has_2205 = lines[u_start + 1..u_end]
             .iter()
-            .any(|l| l.trim().starts_with("SbieCtrl_HideMessage=2205"));
+            .any(|l| strip_prefix_ascii_ci(l.trim(), "SbieCtrl_HideMessage=2205").is_some());
         let has_2189 = lines[u_start + 1..u_end]
             .iter()
-            .any(|l| l.trim().starts_with("SbieCtrl_HideMessage=2189"));
+            .any(|l| strip_prefix_ascii_ci(l.trim(), "SbieCtrl_HideMessage=2189").is_some());
         if !has_2205 {
             lines.insert(u_start + 1, "SbieCtrl_HideMessage=2205".to_string());
         }
@@ -1155,48 +2566,41 @@ fn apply_sync_rules_in_memory(
 
     let req_open = required_open_paths(cfg);
     let req_write = required_write_paths(cfg);
-    let conflict_keys = conflicting_rule_keys(&req_open, &req_write);
+    let req_read = required_read_paths(cfg);
+    let req_closed = required_closed_paths(cfg);
+    let req_linger = required_linger_processes(cfg);
+    let conflict_keys = conflicting_rule_keys(&req_open, &req_write, &req_read);
+    let stale_keys = stale_managed_rule_keys(
+        cfg,
+        &req_open,
+        &req_write,
+        &req_read,
+        &req_closed,
+        &req_linger,
+    );
 
-    let mut req_entries: Vec<String> = vec![
-        "UseFileDeleteV2=y".to_string(),
-        "UseRegDeleteV2=y".to_string(),
-        "AutoRecover=y".to_string(),
-        "BoxNameTitle=y".to_string(),
-        "OpenWPADEndpoint=y".to_string(),
-    ];
+    let mut req_entries: Vec<String> = CORE_REQUIRED_BOX_RULES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     for p in &req_open {
         req_entries.push(format!("OpenFilePath={p}"));
     }
     for p in &req_write {
         req_entries.push(format!("WriteFilePath={p}"));
     }
-    for p in required_read_paths(cfg) {
+    for p in &req_read {
         req_entries.push(format!("ReadFilePath={p}"));
     }
-    for p in required_closed_paths(cfg) {
+    for p in &req_closed {
         req_entries.push(format!("ClosedFilePath={p}"));
     }
     req_entries.push("BreakoutProcess=chrome.exe".to_string());
-    for lp in required_linger_processes(cfg) {
+    for lp in &req_linger {
         req_entries.push(format!("LingerProcess={lp}"));
     }
 
-    let bad_keys: HashSet<&str> = [
-        "fakeadminrights=y",
-        "dropadminrights=y",
-        "autodelete=y",
-        "autodeletesnapshottarget=current",
-        "customcolor=y",
-    ]
-    .into_iter()
-    .collect();
-
-    let removed_keys: HashSet<String> = cfg
-        .removed_project_dirs
-        .iter()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| normalize_rule_key(&format!("OpenFilePath={s}")))
-        .collect();
+    let bad_keys: HashSet<&str> = DISALLOWED_BOX_RULE_KEYS.iter().copied().collect();
 
     for box_name in managed_names {
         let Some((start_idx, mut end_idx)) = find_section_bounds(lines, box_name) else {
@@ -1209,32 +2613,31 @@ fn apply_sync_rules_in_memory(
             i -= 1;
             let mut raw = lines[i].trim().to_string();
 
-            if let Some(rest) = raw.strip_prefix("BorderColor=") {
-                if rest.len() > 11
-                    && is_valid_hex_color(&rest[..7])
-                    && rest[7..].starts_with(",ttl,")
-                {
-                    let fixed = format!("BorderColor={},ttl", &rest[..7]);
-                    lines[i] = fixed.clone();
-                    raw = fixed;
+            if let Some(rest) = strip_prefix_ascii_ci(&raw, "BorderColor=") {
+                if let (Some(hex), Some(tail)) = (rest.get(..7), rest.get(7..)) {
+                    if rest.len() > 11 && is_valid_hex_color(hex) && tail.to_ascii_lowercase().starts_with(",ttl,") {
+                        let fixed = format!("BorderColor={hex},ttl");
+                        lines[i] = fixed.clone();
+                        raw = fixed;
+                    }
                 }
-            } else if let Some(rest) = raw.strip_prefix("OpenFilePath=") {
-                let stripped = rest.trim_end_matches('\\');
-                if stripped.len() < rest.len() {
-                    let fixed = format!("OpenFilePath={stripped}");
+            } else if let Some(rest) = strip_prefix_ascii_ci(&raw, "OpenFilePath=") {
+                let trimmed_rest = rest.trim();
+                let fixed_path = normalize_windows_dir_path(trimmed_rest);
+                if fixed_path != trimmed_rest {
+                    let fixed = format!("OpenFilePath={fixed_path}");
                     lines[i] = fixed.clone();
                     raw = fixed;
                 }
             }
 
             let nk = normalize_rule_key(&raw);
-            if bad_keys.contains(nk.as_str())
-                || removed_keys.contains(&nk)
+            let should_remove = bad_keys.contains(nk.as_str())
+                || is_truthy_open_credentials_line(&raw)
+                || stale_keys.contains(&nk)
                 || conflict_keys.contains(&nk)
-            {
-                lines.remove(i);
-                end_idx -= 1;
-            } else if !raw.is_empty() && seen_in_box.contains(&nk) {
+                || (!raw.is_empty() && seen_in_box.contains(&nk));
+            if should_remove {
                 lines.remove(i);
                 end_idx -= 1;
             } else if !raw.is_empty() {
@@ -1258,12 +2661,13 @@ fn apply_sync_rules_in_memory(
     }
 }
 
-pub fn sync_all_sandboxes(
+pub(crate) fn sync_all_sandboxes_with_ops(
     cfg: &mut AppConfig,
     cfg_path: &Path,
     new_box_name: Option<&str>,
     new_box_color: &str,
     terminate_if_needed: bool,
+    ops: &dyn BoxRuntimeOps,
 ) -> Result<SyncResult, String> {
     let ini_path = cfg.ini_path();
     if !ini_path.exists() {
@@ -1273,41 +2677,51 @@ pub fn sync_all_sandboxes(
     let mut lines = read_ini_lines_auto(&ini_path)?;
     ensure_managed_boxes_migrated(cfg, cfg_path, &lines);
 
+    if let Some(new_name) = new_box_name {
+        let new_name = new_name.trim();
+        if !new_name.is_empty() {
+            validate_box_name_for_manage(new_name)?;
+            if find_section_bounds(&lines, new_name).is_some() {
+                return Err(format!(
+                    "沙盒 [{new_name}] 已存在于 Sandboxie.ini 中，不能重复新建；若需托管该沙盒，请在「编辑 / 新建与托管名单」点击「+ 纳入管理」。"
+                ));
+            }
+        }
+    }
+
     let backup_path = backup_ini_timestamped(&ini_path)?;
 
     if let Some(new_name) = new_box_name {
         let new_name = new_name.trim();
         if !new_name.is_empty() {
-            if find_section_bounds(&lines, new_name).is_none() {
-                if lines.last().map(|l| !l.trim().is_empty()).unwrap_or(false) {
-                    lines.push(String::new());
-                }
-                let color = if is_valid_hex_color(new_box_color) {
-                    new_box_color
-                } else {
-                    "#00cc66"
-                };
-                let template = [
-                    format!("[{new_name}]"),
-                    "Enabled=y".to_string(),
-                    "BlockNetworkFiles=y".to_string(),
-                    "RecoverFolder=%Desktop%".to_string(),
-                    "RecoverFolder=%Personal%".to_string(),
-                    "RecoverFolder=%{374DE290-123F-4565-9164-39C4925E467B}%".to_string(),
-                    format!("BorderColor={color},ttl"),
-                    "Template=AutoRecoverIgnore".to_string(),
-                    "Template=LingerPrograms".to_string(),
-                    "Template=BlockPorts".to_string(),
-                    "Template=qWave".to_string(),
-                    "Template=FileCopy".to_string(),
-                    "Template=SkipHook".to_string(),
-                    "Template=OpenBluetooth".to_string(),
-                    "ConfigLevel=10".to_string(),
-                    String::new(),
-                ];
-                lines.extend(template);
-                ensure_box_in_grouping(&mut lines, None, new_name);
+            if lines.last().map(|l| !l.trim().is_empty()).unwrap_or(false) {
+                lines.push(String::new());
             }
+            let color = if is_valid_hex_color(new_box_color) {
+                new_box_color
+            } else {
+                "#00cc66"
+            };
+            let template = [
+                format!("[{new_name}]"),
+                "Enabled=y".to_string(),
+                "BlockNetworkFiles=y".to_string(),
+                "RecoverFolder=%Desktop%".to_string(),
+                "RecoverFolder=%Personal%".to_string(),
+                "RecoverFolder=%{374DE290-123F-4565-9164-39C4925E467B}%".to_string(),
+                format!("BorderColor={color},ttl"),
+                "Template=AutoRecoverIgnore".to_string(),
+                "Template=LingerPrograms".to_string(),
+                "Template=BlockPorts".to_string(),
+                "Template=qWave".to_string(),
+                "Template=FileCopy".to_string(),
+                "Template=SkipHook".to_string(),
+                "Template=OpenBluetooth".to_string(),
+                "ConfigLevel=10".to_string(),
+                String::new(),
+            ];
+            lines.extend(template);
+            ensure_box_in_grouping(&mut lines, None, new_name);
             cfg.add_managed_box(new_name);
         }
     }
@@ -1320,17 +2734,27 @@ pub fn sync_all_sandboxes(
     apply_sync_rules_in_memory(&mut lines, cfg, &managed_names);
     write_ini_lines_atomic(&ini_path, &lines)?;
 
-    if !cfg.removed_project_dirs.is_empty() || new_box_name.is_some() {
+    if !cfg.removed_project_dirs.is_empty()
+        || !cfg.removed_conflict_dll_dirs.is_empty()
+        || new_box_name.is_some()
+    {
         cfg.removed_project_dirs.clear();
+        cfg.removed_conflict_dll_dirs.clear();
         if cfg.load_error.is_none() {
-            let _ = cfg.save(cfg_path);
+            if let Err(e) = cfg.save(cfg_path) {
+                let _ = ops.reload(cfg);
+                return Err(format!(
+                    "Sandboxie.ini 已更新（备份：{}），但保存 config.json 失败：{e}。请检查磁盘权限并重试。",
+                    backup_path.display()
+                ));
+            }
         }
     }
 
-    let (locked_boxes, rescued_files, quarantined_conflicts) =
-        quarantine_and_rescue_shadows(cfg, &lines, &managed_names, terminate_if_needed);
+    let (locked_boxes, rescued_files, quarantined_conflicts, backfill_failures) =
+        quarantine_and_rescue_shadows_with_ops(cfg, &lines, &managed_names, terminate_if_needed, ops);
 
-    reload_sandboxie(cfg);
+    let reload_error = ops.reload(cfg).err();
 
     Ok(SyncResult {
         box_count: managed_names.len(),
@@ -1338,15 +2762,35 @@ pub fn sync_all_sandboxes(
         locked_boxes,
         rescued_files,
         quarantined_conflicts,
+        backfill_failures,
+        reload_error,
     })
 }
 
-pub fn update_existing_sandbox(
+pub fn sync_all_sandboxes(
+    cfg: &mut AppConfig,
+    cfg_path: &Path,
+    new_box_name: Option<&str>,
+    new_box_color: &str,
+    terminate_if_needed: bool,
+) -> Result<SyncResult, String> {
+    sync_all_sandboxes_with_ops(
+        cfg,
+        cfg_path,
+        new_box_name,
+        new_box_color,
+        terminate_if_needed,
+        &RealStartExeOps,
+    )
+}
+
+pub(crate) fn update_existing_sandbox_with_ops(
     cfg: &mut AppConfig,
     cfg_path: &Path,
     target_box: &str,
     renamed_box: &str,
     new_color: &str,
+    ops: &dyn BoxRuntimeOps,
 ) -> Result<SyncResult, String> {
     let ini_path = cfg.ini_path();
     if !ini_path.exists() {
@@ -1365,14 +2809,19 @@ pub fn update_existing_sandbox(
     let full_rename = !renamed.is_empty() && !renamed.eq_ignore_ascii_case(target_box);
     let do_rename = full_rename || case_only_rename;
 
+    if do_rename {
+        validate_box_name_for_manage(renamed)?;
+    }
+
     if full_rename && find_section_bounds(&lines, renamed).is_some() {
         return Err(format!("目标名称 [{renamed}] 已存在，请换一个名称。"));
     }
 
     let old_dir = resolve_box_data_dir(cfg, &lines, target_box);
-    let new_dir = resolve_box_data_dir(
+    let new_dir = resolve_box_data_dir_with_section(
         cfg,
         &lines,
+        target_box,
         if do_rename { renamed } else { target_box },
     );
 
@@ -1380,15 +2829,10 @@ pub fn update_existing_sandbox(
         return Err(format!("沙箱数据目录已存在: {}", new_dir.display()));
     }
 
-    if do_rename {
-        lines[start_idx] = format!("[{renamed}]");
-        ensure_box_in_grouping(&mut lines, Some(target_box), renamed);
-    }
-
     if is_valid_hex_color(new_color) {
         let mut updated = false;
         for line in &mut lines[start_idx + 1..end_idx] {
-            if line.trim().starts_with("BorderColor=") {
+            if strip_prefix_ascii_ci(line.trim(), "BorderColor=").is_some() {
                 *line = format!("BorderColor={new_color},ttl");
                 updated = true;
                 break;
@@ -1397,6 +2841,11 @@ pub fn update_existing_sandbox(
         if !updated {
             lines.insert(start_idx + 1, format!("BorderColor={new_color},ttl"));
         }
+    }
+
+    if do_rename {
+        lines[start_idx] = format!("[{renamed}]");
+        ensure_box_in_grouping(&mut lines, Some(target_box), renamed);
     }
 
     let final_box_name = if do_rename { renamed } else { target_box };
@@ -1418,33 +2867,55 @@ pub fn update_existing_sandbox(
 
     let mut dir_was_renamed = false;
     if do_rename && old_dir.exists() && old_dir != new_dir {
-        if !stop_box_and_wait(cfg, target_box, 3500) {
-            return Err(format!(
-                "沙箱 [{target_box}] 仍有进程在运行，无法安全重命名。请先关闭该沙箱进程后重试。"
-            ));
+        match stop_box_and_wait_with_ops(cfg, target_box, 3500, ops) {
+            StopBoxOutcome::Stopped => {}
+            StopBoxOutcome::StillRunning => {
+                return Err(format!(
+                    "沙箱 [{target_box}] 仍有进程在运行，无法安全重命名。请先关闭该沙箱进程后重试。"
+                ));
+            }
+            StopBoxOutcome::ProbeFailed(err) => {
+                return Err(format!(
+                    "无法确认沙箱 [{target_box}] 是否已停止（{err}），已中止重命名以防损坏数据。"
+                ));
+            }
         }
-        fs::rename(&old_dir, &new_dir)
+        retry_fs_op(|| fs::rename(&old_dir, &new_dir), 3, 200)
             .map_err(|e| format!("重命名沙箱目录失败 (请确认该沙箱进程已完全退出): {e}"))?;
         dir_was_renamed = true;
     }
 
     if let Err(write_err) = write_ini_lines_atomic(&ini_path, &lines) {
         if dir_was_renamed {
-            let _ = fs::rename(&new_dir, &old_dir);
+            if let Err(rb_err) = fs::rename(&new_dir, &old_dir) {
+                return Err(format!(
+                    "写入 Sandboxie.ini 失败 ({write_err})，且回滚沙盒目录 {} -> {} 也失败 ({rb_err})！原始 INI 备份位于 {}，请手动核查。",
+                    new_dir.display(),
+                    old_dir.display(),
+                    backup_path.display()
+                ));
+            }
         }
         return Err(write_err);
     }
 
     *cfg = cfg_updated;
     cfg.removed_project_dirs.clear();
+    cfg.removed_conflict_dll_dirs.clear();
     if cfg.load_error.is_none() {
-        let _ = cfg.save(cfg_path);
+        if let Err(e) = cfg.save(cfg_path) {
+            let _ = ops.reload(cfg);
+            return Err(format!(
+                "Sandboxie.ini 与目录已更新（INI 备份：{}），但保存 config.json 失败：{e}。",
+                backup_path.display()
+            ));
+        }
     }
 
-    let (locked_boxes, rescued_files, quarantined_conflicts) =
-        quarantine_and_rescue_shadows(cfg, &lines, &managed_names, false);
+    let (locked_boxes, rescued_files, quarantined_conflicts, backfill_failures) =
+        quarantine_and_rescue_shadows_with_ops(cfg, &lines, &managed_names, false, ops);
 
-    reload_sandboxie(cfg);
+    let reload_error = ops.reload(cfg).err();
 
     Ok(SyncResult {
         box_count: managed_names.len(),
@@ -1452,7 +2923,213 @@ pub fn update_existing_sandbox(
         locked_boxes,
         rescued_files,
         quarantined_conflicts,
+        backfill_failures,
+        reload_error,
     })
+}
+
+pub fn update_existing_sandbox(
+    cfg: &mut AppConfig,
+    cfg_path: &Path,
+    target_box: &str,
+    renamed_box: &str,
+    new_color: &str,
+) -> Result<SyncResult, String> {
+    update_existing_sandbox_with_ops(
+        cfg,
+        cfg_path,
+        target_box,
+        renamed_box,
+        new_color,
+        &RealStartExeOps,
+    )
+}
+
+fn retry_fs_op<F>(mut op: F, attempts: usize, delay_ms: u64) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let tries = attempts.max(1);
+    for idx in 0..tries {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(_) if idx + 1 < tries => thread::sleep(Duration::from_millis(delay_ms)),
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+fn canonical_or_norm_lower(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    norm_cmp_path_str(&resolved.to_string_lossy())
+}
+
+pub fn is_safe_box_data_dir_to_delete(data_dir: &Path, target_box: &str, cfg: &AppConfig) -> bool {
+    if data_dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    if path_has_any_reparse_point_from_root(data_dir) {
+        return false;
+    }
+    let norm = canonical_or_norm_lower(data_dir);
+    if norm.len() <= 3 || data_dir.file_name().is_none() {
+        return false;
+    }
+
+    let sb_root_norm = if cfg.sandbox_root_dir.trim().is_empty() {
+        String::new()
+    } else {
+        canonical_or_norm_lower(Path::new(&cfg.sandbox_root_dir))
+    };
+
+    if !sb_root_norm.is_empty() && is_same_or_ancestor_norm(&norm, &sb_root_norm) {
+        return false;
+    }
+
+    let mut strict_protected: Vec<String> = Vec::new();
+    for p in [&cfg.user_home, &cfg.sandboxie_dir] {
+        if !p.trim().is_empty() {
+            strict_protected.push(canonical_or_norm_lower(Path::new(p)));
+        }
+    }
+    for pd in &cfg.project_dirs {
+        if !pd.trim().is_empty() {
+            strict_protected.push(canonical_or_norm_lower(Path::new(pd)));
+        }
+    }
+    if let Ok(win_dir) = std::env::var("SystemRoot") {
+        if !win_dir.trim().is_empty() {
+            strict_protected.push(canonical_or_norm_lower(Path::new(&win_dir)));
+        }
+    }
+
+    for prot in &strict_protected {
+        if is_same_or_ancestor_norm(&norm, prot) || is_same_or_ancestor_norm(prot, &norm) {
+            return false;
+        }
+    }
+
+    let norm_tail = norm.get(2..).unwrap_or("");
+    if norm_tail == r"\windows"
+        || norm_tail.starts_with(r"\windows\")
+        || norm_tail == r"\users"
+        || norm_tail == r"\program files"
+        || norm_tail == r"\program files (x86)"
+    {
+        return false;
+    }
+
+    let is_under_sb_root = !sb_root_norm.is_empty()
+        && norm != sb_root_norm
+        && is_same_or_ancestor_norm(&sb_root_norm, &norm);
+
+    if (norm_tail.starts_with(r"\program files\")
+        || norm_tail.starts_with(r"\program files (x86)\"))
+        && !is_under_sb_root
+    {
+        return false;
+    }
+
+    let name_matches = data_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case(target_box.trim()))
+        .unwrap_or(false);
+    let has_sandbox_artifacts =
+        data_dir.join("RegHive").is_file() || data_dir.join(r"user\current").is_dir();
+
+    name_matches && (is_under_sb_root || has_sandbox_artifacts)
+}
+
+pub(crate) fn remove_existing_sandbox_with_ops(
+    cfg: &mut AppConfig,
+    cfg_path: &Path,
+    target_box: &str,
+    also_delete_files: bool,
+    ops: &dyn BoxRuntimeOps,
+) -> Result<Option<String>, String> {
+    let target_box = target_box.trim();
+    validate_box_name_for_manage(target_box)?;
+
+    let ini_path = cfg.ini_path();
+    if !ini_path.exists() {
+        return Err(format!("找不到 Sandboxie.ini: {}", ini_path.display()));
+    }
+
+    let mut lines = read_ini_lines_auto(&ini_path)?;
+    ensure_managed_boxes_migrated(cfg, cfg_path, &lines);
+    let (start_idx, end_idx) = find_section_bounds(&lines, target_box)
+        .ok_or_else(|| format!("未找到沙箱 [{target_box}]，已取消删除。"))?;
+    let data_dir = resolve_box_data_dir(cfg, &lines, target_box);
+
+    if also_delete_files
+        && data_dir.exists()
+        && !is_safe_box_data_dir_to_delete(&data_dir, target_box, cfg)
+    {
+        return Err(format!(
+            "安全拦截：待删除目录 [{}] 疑似非独立沙盒目录或含重解析点，已拒绝清空文件。",
+            data_dir.display()
+        ));
+    }
+
+    if also_delete_files {
+        match stop_box_and_wait_with_ops(cfg, target_box, 3500, ops) {
+            StopBoxOutcome::Stopped => {}
+            StopBoxOutcome::StillRunning => {
+                return Err(format!(
+                    "沙箱 [{target_box}] 仍有进程在运行，无法删除并清空数据，请先关闭该沙箱进程。"
+                ));
+            }
+            StopBoxOutcome::ProbeFailed(err) => {
+                return Err(format!(
+                    "无法确认沙箱 [{target_box}] 是否已停止（{err}），已中止删除以防数据损坏。"
+                ));
+            }
+        }
+    } else {
+        match ops.probe_pids(cfg, target_box) {
+            BoxPidProbe::Stopped => {}
+            BoxPidProbe::Running { total_pids, .. } => {
+                return Err(format!(
+                    "沙箱 [{target_box}] 当前仍有 {total_pids} 个进程在运行。「仅删配置」不会强行终止运行中的程序，请先手动关闭该沙盒进程后再删除配置。"
+                ));
+            }
+            BoxPidProbe::Unknown(err) => {
+                return Err(format!(
+                    "无法确认沙箱 [{target_box}] 的运行状态（{err}），已取消删除配置。"
+                ));
+            }
+        }
+    }
+
+    let backup_path = backup_ini_timestamped(&ini_path)?;
+
+    lines.drain(start_idx..end_idx);
+    remove_box_from_grouping(&mut lines, target_box);
+
+    write_ini_lines_atomic(&ini_path, &lines)?;
+    let reload_err = ops.reload(cfg).err();
+
+    cfg.remove_managed_box(target_box);
+    if cfg.load_error.is_none() {
+        if let Err(e) = cfg.save(cfg_path) {
+            return Err(format!(
+                "Sandboxie.ini 已删除 [{target_box}]（备份：{}），但保存 config.json 失败：{e}。",
+                backup_path.display()
+            ));
+        }
+    }
+
+    if also_delete_files && data_dir.exists() {
+        retry_fs_op(|| fs::remove_dir_all(&data_dir), 3, 200).map_err(|e| {
+            format!(
+                "配置已删除，但数据目录仍有文件被占用未能完全删除 ({}): {e}",
+                data_dir.display()
+            )
+        })?;
+    }
+    Ok(reload_err)
 }
 
 pub fn remove_existing_sandbox(
@@ -1460,45 +3137,30 @@ pub fn remove_existing_sandbox(
     cfg_path: &Path,
     target_box: &str,
     also_delete_files: bool,
-) -> Result<(), String> {
-    let ini_path = cfg.ini_path();
-    if !ini_path.exists() {
-        return Err(format!("找不到 Sandboxie.ini: {}", ini_path.display()));
+) -> Result<Option<String>, String> {
+    remove_existing_sandbox_with_ops(cfg, cfg_path, target_box, also_delete_files, &RealStartExeOps)
+}
+
+pub fn is_valid_chrome_profile_dir(profile: &str) -> bool {
+    let p = profile.trim();
+    if p.is_empty() || p.len() > 128 || p.starts_with('-') || p.contains("..") {
+        return false;
     }
+    !p.chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\\' | '/' | '%' | '<' | '>' | '|' | '?' | '*'))
+}
 
-    let mut lines = read_ini_lines_auto(&ini_path)?;
-    let data_dir = resolve_box_data_dir(cfg, &lines, target_box);
+pub fn is_valid_progid(progid: &str) -> bool {
+    let p = progid.trim();
+    !p.is_empty()
+        && p.len() <= 128
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
 
-    let _backup = backup_ini_timestamped(&ini_path)?;
-
-    if !stop_box_and_wait(cfg, target_box, 3500) && also_delete_files {
-        return Err(format!(
-            "沙箱 [{target_box}] 仍有进程在运行，无法删除并清空数据，请先关闭该沙箱进程。"
-        ));
-    }
-
-    if let Some((start_idx, end_idx)) = find_section_bounds(&lines, target_box) {
-        lines.drain(start_idx..end_idx);
-    }
-    remove_box_from_grouping(&mut lines, target_box);
-
-    write_ini_lines_atomic(&ini_path, &lines)?;
-    reload_sandboxie(cfg);
-
-    cfg.remove_managed_box(target_box);
-    if cfg.load_error.is_none() {
-        let _ = cfg.save(cfg_path);
-    }
-
-    if also_delete_files && data_dir.exists() {
-        fs::remove_dir_all(&data_dir).map_err(|e| {
-            format!(
-                "配置已删除，但数据目录仍有文件被占用未能完全删除 ({}): {e}",
-                data_dir.display()
-            )
-        })?;
-    }
-    Ok(())
+pub fn is_safe_exe_path_str(exe: &str) -> bool {
+    let s = exe.trim();
+    !s.is_empty() && !s.contains('"') && !s.chars().any(|c| c.is_control())
 }
 
 pub fn chrome_profile_target_progids(extra_progids: &[String]) -> Vec<String> {
@@ -1509,18 +3171,96 @@ pub fn chrome_profile_target_progids(extra_progids: &[String]) -> Vec<String> {
     ];
     for p in extra_progids {
         let t = p.trim();
-        if !t.is_empty() && !progids.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+        if is_valid_progid(t) && !progids.iter().any(|x| x.eq_ignore_ascii_case(t)) {
             progids.push(t.to_string());
         }
     }
     progids
 }
 
+const SANDBOX_BOUND_CHROME_EXE_VAL: &str = "BoundChromeExe";
+const SANDBOX_BOUND_CHROME_PROFILE_VAL: &str = "BoundChromeProfile";
+
 pub fn chrome_profile_command_value(chrome_exe: &str, profile_dir: Option<&str>) -> String {
     match profile_dir.map(str::trim).filter(|s| !s.is_empty()) {
         Some(prof) => format!("\"{chrome_exe}\" --profile-directory=\"{prof}\" -- \"%1\""),
         None => format!("\"{chrome_exe}\" -- \"%1\""),
     }
+}
+
+/// Command template using AgentBox.exe itself as an in-sandbox URL relay.
+/// Critical for Rust `webbrowser-rs` (`codex login`), which calls
+/// `AssocQueryStringW(ASSOCSTR_EXECUTABLE)` — stripping `--profile-directory=...`
+/// if `chrome.exe` is registered directly. Registering `AgentBox.exe` as `arg0`
+/// ensures BOTH `ShellExecuteW` (`ASSOCSTR_COMMAND`) and `webbrowser-rs`
+/// (`ASSOCSTR_EXECUTABLE`) invoke `AgentBox.exe "<url>"` inside the sandbox,
+/// which then reads that sandbox's own `HKCU\Software\AgentBox\BoundChromeProfile`
+/// and spawns `chrome.exe --profile-directory="<profile>" -- "<url>"`.
+pub fn sandbox_url_relay_command_value(relay_exe: &str) -> String {
+    format!("\"{relay_exe}\" \"%1\"")
+}
+
+/// Validates an `http://` or `https://` URL for direct `CreateProcessW` browser launch
+/// (`chrome.exe --profile-directory=... -- <url>`). Unlike `is_safe_http_url` (which blocks
+/// `cmd.exe` metacharacters like `&` and `%`), OAuth URLs routinely contain `&` query separators
+/// and `%XX` percent-encoding (e.g. `redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback`).
+pub fn is_safe_browser_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://"))
+        || trimmed.len() <= 8
+        || trimmed.len() > 16384
+    {
+        return false;
+    }
+    !trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\'))
+}
+
+pub fn build_bound_chrome_launch_args(
+    profile_dir: Option<&str>,
+    url: &str,
+) -> Result<Vec<String>, String> {
+    let clean_url = url.trim();
+    if !is_safe_browser_http_url(clean_url) {
+        return Err(format!("拒绝打开非 http/https 或含非法字符的 URL: {url}"));
+    }
+    let mut args = Vec::with_capacity(3);
+    if let Some(prof) = profile_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_valid_chrome_profile_dir(prof) {
+            return Err(format!("非法 Chrome Profile 目录名: {prof}"));
+        }
+        args.push(format!("--profile-directory={prof}"));
+    }
+    args.push("--".to_string());
+    args.push(clean_url.to_string());
+    Ok(args)
+}
+
+pub fn open_url_in_bound_chrome_from_sandbox(url: &str) -> Result<(), String> {
+    if !winapi::is_in_sandbox() {
+        return Err(
+            "安全保护：沙盒 URL 转发仅允许在沙盒内部进程执行。".to_string(),
+        );
+    }
+    let chrome = winapi::read_hkcu_named_str(AGENTBOX_PROXY_KEY, SANDBOX_BOUND_CHROME_EXE_VAL)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(winapi::detect_chrome_exe)
+        .ok_or_else(|| "未找到绑定或本机安装的 Chrome 可执行文件。".to_string())?;
+    if !is_safe_exe_path_str(&chrome) || !Path::new(&chrome).is_file() {
+        return Err(format!("无效或找不到 Chrome 可执行文件: {chrome}"));
+    }
+    let profile = winapi::read_hkcu_named_str(AGENTBOX_PROXY_KEY, SANDBOX_BOUND_CHROME_PROFILE_VAL)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let args = build_bound_chrome_launch_args(profile.as_deref(), url)?;
+    Command::new(&chrome)
+        .args(&args)
+        .spawn()
+        .map_err(|e| format!("拉起绑定 Chrome Profile 失败: {e}"))?;
+    Ok(())
 }
 
 pub fn apply_chrome_profile_in_current_process(
@@ -1535,14 +3275,102 @@ pub fn apply_chrome_profile_in_current_process(
         );
     }
     let chrome = chrome_exe.trim();
-    if chrome.is_empty() {
-        return Err("Chrome 路径为空".to_string());
+    if !is_safe_exe_path_str(chrome) || !Path::new(chrome).is_file() {
+        return Err(format!("无效或找不到 Chrome 可执行文件: {chrome}"));
     }
-    let cmd_val = chrome_profile_command_value(chrome, profile_dir);
+    let clean_profile = match profile_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prof) => {
+            if !is_valid_chrome_profile_dir(prof) {
+                return Err(format!("非法 Chrome Profile 目录名: {prof}"));
+            }
+            Some(prof)
+        }
+        None => None,
+    };
+
+    // Persist exact Chrome path & bound Profile inside this sandbox's isolated HKCU\Software\AgentBox
+    winapi::set_hkcu_named_str(AGENTBOX_PROXY_KEY, SANDBOX_BOUND_CHROME_EXE_VAL, chrome)?;
+    winapi::set_hkcu_named_str(
+        AGENTBOX_PROXY_KEY,
+        SANDBOX_BOUND_CHROME_PROFILE_VAL,
+        clean_profile.unwrap_or(""),
+    )?;
+
+    // Register AgentBox.exe as the sandbox URL handler so both ShellExecuteW (ASSOCSTR_COMMAND)
+    // and Rust webbrowser-rs / codex login (ASSOCSTR_EXECUTABLE) route through this sandbox's
+    // bound Chrome Profile without stripping `--profile-directory=...`.
+    let relay_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.trim().to_string()))
+        .filter(|s| is_safe_exe_path_str(s) && Path::new(s).is_file());
+    let cmd_val = match relay_exe {
+        Some(ref self_path) => sandbox_url_relay_command_value(self_path),
+        None => chrome_profile_command_value(chrome, clean_profile),
+    };
     let targets = chrome_profile_target_progids(progids);
     for pid in targets {
         let subkey = format!(r"{pid}\shell\open\command");
-        winapi::set_hkcr_default_str(&subkey, &cmd_val)?;
+        winapi::set_sandbox_classes_default_str(&subkey, &cmd_val)?;
+    }
+    Ok(())
+}
+
+fn wait_for_in_box_worker_code(
+    child: &mut std::process::Child,
+    box_name: &str,
+    task_label: &str,
+    timeout_ms: u64,
+) -> Result<Option<i32>, String> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status.code().unwrap_or(-1))),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("等待沙箱 [{box_name}] {task_label}超时。"));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                return Err(format!("等待沙箱 [{box_name}] {task_label}状态失败: {e}"));
+            }
+        }
+    }
+}
+
+fn wait_for_in_box_worker(
+    child: &mut std::process::Child,
+    box_name: &str,
+    task_label: &str,
+    timeout_ms: u64,
+    require_success: bool,
+) -> Result<(), String> {
+    if !require_success {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => {
+                    return Err(format!("等待沙箱 [{box_name}] {task_label}状态失败: {e}"));
+                }
+            }
+        }
+    }
+    let code = wait_for_in_box_worker_code(child, box_name, task_label, timeout_ms)?;
+    if let Some(c) = code {
+        if c != 0 {
+            return Err(format!(
+                "沙箱 [{box_name}] 内{task_label}执行失败 (退出码: Some({c}))。"
+            ));
+        }
     }
     Ok(())
 }
@@ -1550,36 +3378,1345 @@ pub fn apply_chrome_profile_in_current_process(
 pub fn spawn_in_box_chrome_profile_apply(
     cfg: &AppConfig,
     box_name: &str,
+    profile_dir: Option<&str>,
+    wait_verify: bool,
 ) -> Result<Vec<String>, String> {
+    if !is_valid_box_name(box_name) {
+        return Err(format!("非法沙盒名称: {box_name}"));
+    }
     let start_exe = cfg.start_exe();
-    if !start_exe.exists() {
+    if !start_exe.is_file() {
         return Err(format!("找不到 Start.exe: {}", start_exe.display()));
     }
     let chrome = cfg.chrome_exe.trim();
-    if chrome.is_empty() || !Path::new(chrome).exists() {
-        return Err(format!("找不到 Chrome 可执行文件: {chrome}"));
+    if !is_safe_exe_path_str(chrome) || !Path::new(chrome).is_file() {
+        return Err(format!("无效或找不到 Chrome 可执行文件: {chrome}"));
     }
     let self_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
     let targets = chrome_profile_target_progids(&winapi::detect_url_progids());
+    let profile_clean = match profile_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => {
+            if !is_valid_chrome_profile_dir(p) {
+                return Err(format!("非法 Chrome Profile 目录名: {p}"));
+            }
+            Some(p)
+        }
+        None => None,
+    };
 
-    let args = vec![
-        format!("/box:{box_name}"),
+    let mut args = vec![format!("/box:{box_name}")];
+    if wait_verify {
+        args.push("/wait".to_string());
+    }
+    args.extend([
         self_exe.to_string_lossy().into_owned(),
         "--action".to_string(),
         "apply-chrome-profile-in-box".to_string(),
         "--box".to_string(),
         box_name.to_string(),
-        "--progids".to_string(),
-        targets.join(","),
-    ];
+        "--chrome-b64".to_string(),
+        encode_base64(chrome.as_bytes()),
+    ]);
+    if let Some(p) = profile_clean {
+        args.push("--profile-b64".to_string());
+        args.push(encode_base64(p.as_bytes()));
+    } else {
+        args.push("--clear-profile".to_string());
+    }
+    args.push("--progids".to_string());
+    args.push(targets.join(","));
 
-    Command::new(&start_exe)
+    let mut child = Command::new(&start_exe)
         .args(&args)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("在沙箱 [{box_name}] 内拉起原生绑定写入器失败: {e}"))?;
 
+    if wait_verify {
+        wait_for_in_box_worker(&mut child, box_name, "Chrome Profile 绑定写入器", 4000, true)?;
+    }
+
     Ok(targets)
+}
+
+const WINCRED_TOMBSTONE_MARKER_FILE: &str = ".agentbox_wincred_tombstoned";
+const OPENAI_WINCRED_TOMBSTONE_MARKER_FILE: &str = ".agentbox_openai_wincred_tombstoned";
+const OPENAI_AUTH_FILES_TOMBSTONE_MARKER_FILE: &str = ".agentbox_openai_auth_files_tombstoned";
+
+fn write_wincred_marker_file(box_user: &Path, marker_name: &str) {
+    let marker = box_user.join(marker_name);
+    if matches!(path_has_reparse_point_between(box_user, &marker), Ok(false)) {
+        let _ = fs::create_dir_all(box_user);
+        if matches!(path_has_reparse_point_between(box_user, &marker), Ok(false)) {
+            let _ = fs::write(&marker, b"1");
+        }
+    }
+}
+
+fn remove_wincred_marker_file(box_user: &Path, marker_name: &str) {
+    let marker = box_user.join(marker_name);
+    if matches!(path_has_reparse_point_between(box_user, &marker), Ok(false)) {
+        let _ = fs::remove_file(&marker);
+    }
+}
+
+fn write_wincred_tombstone_marker(box_user: &Path) {
+    write_wincred_marker_file(box_user, WINCRED_TOMBSTONE_MARKER_FILE);
+}
+
+fn write_openai_wincred_tombstone_marker(box_user: &Path) {
+    write_wincred_marker_file(box_user, OPENAI_WINCRED_TOMBSTONE_MARKER_FILE);
+}
+
+fn write_openai_auth_files_tombstone_marker(box_user: &Path) {
+    write_wincred_marker_file(box_user, OPENAI_AUTH_FILES_TOMBSTONE_MARKER_FILE);
+}
+
+pub fn resolve_box_data_dir_best_effort(cfg: &AppConfig, box_name: &str) -> PathBuf {
+    if let Ok(lines) = read_ini_lines_auto(&cfg.ini_path()) {
+        resolve_box_data_dir(cfg, &lines, box_name)
+    } else {
+        Path::new(&cfg.sandbox_root_dir).join(box_name)
+    }
+}
+
+/// Cleans Antigravity & Gemini CLI account state files strictly inside `<box_data_dir>\user\current`.
+/// Checks every ancestor component for NTFS junctions/reparse points and quarantines corrupt JSON instead of deleting it.
+pub fn clean_sandbox_antigravity_auth_files(box_user: &Path) -> Vec<String> {
+    let mut notes = Vec::new();
+
+    let app_storage_path = box_user.join(r"AppData\Roaming\Antigravity\app_storage.json");
+    match path_has_reparse_point_between(box_user, &app_storage_path) {
+        Ok(true) => {
+            notes.push("安全拦截：app_storage.json 或其上级目录含符号链接/Junction，已跳过修改".to_string());
+        }
+        Err(e) => notes.push(e),
+        Ok(false) => {
+            if let Ok(meta) = fs::symlink_metadata(&app_storage_path) {
+                if !is_reparse_point_or_symlink(&meta) && meta.is_file() {
+                    match fs::read_to_string(&app_storage_path) {
+                        Ok(raw) => {
+                            match serde_json::from_str::<serde_json::Value>(
+                                raw.trim_start_matches('\u{feff}'),
+                            ) {
+                                Ok(mut val) => {
+                                    if let Some(obj) = val.as_object_mut() {
+                                        if obj.remove("agy.onboarding.lastLoginUsername").is_some() {
+                                            match serde_json::to_string_pretty(&val) {
+                                                Ok(json) => {
+                                                    let write_ok = (|| -> Result<(), String> {
+                                                        let (tmp_path, mut f) =
+                                                            winapi::create_unique_temp_file(
+                                                                &app_storage_path,
+                                                            )?;
+                                                        if let Err(e) = f.write_all(json.as_bytes())
+                                                        {
+                                                            drop(f);
+                                                            let _ = fs::remove_file(&tmp_path);
+                                                            return Err(format!("{e}"));
+                                                        }
+                                                        let _ = f.sync_all();
+                                                        drop(f);
+                                                        if let Err(e) = winapi::atomic_replace_file(
+                                                            &tmp_path,
+                                                            &app_storage_path,
+                                                        ) {
+                                                            let _ = fs::remove_file(&tmp_path);
+                                                            return Err(e);
+                                                        }
+                                                        Ok(())
+                                                    })();
+                                                    if let Err(e) = write_ok {
+                                                        notes.push(format!(
+                                                            "更新 app_storage.json 失败: {e}"
+                                                        ));
+                                                    }
+                                                }
+                                                Err(e) => notes.push(format!(
+                                                    "序列化 app_storage.json 失败: {e}"
+                                                )),
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    let ts = winapi::local_timestamp_compact();
+                                    let mut quarantined = PathBuf::from(format!(
+                                        "{}.corrupt-{ts}",
+                                        app_storage_path.display()
+                                    ));
+                                    let mut seq = 1usize;
+                                    while quarantined.exists() {
+                                        quarantined = PathBuf::from(format!(
+                                            "{}.corrupt-{ts}-{seq}",
+                                            app_storage_path.display()
+                                        ));
+                                        seq += 1;
+                                    }
+                                    match fs::rename(&app_storage_path, &quarantined) {
+                                        Ok(()) => notes.push(format!(
+                                            "检测到损坏的 app_storage.json，已安全移出至 {}",
+                                            quarantined.display()
+                                        )),
+                                        Err(e) => notes.push(format!(
+                                            "检测到损坏的 app_storage.json 且隔离移出失败: {e}"
+                                        )),
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => notes.push(format!("读取 app_storage.json 失败: {e}")),
+                    }
+                }
+            }
+        }
+    }
+
+    for rel in [r".gemini\google_accounts.json", r".gemini\oauth_creds.json"] {
+        let p = box_user.join(rel);
+        match path_has_reparse_point_between(box_user, &p) {
+            Ok(true) => {
+                notes.push(format!(
+                    "安全拦截：{rel} 或其上级目录含符号链接/Junction，已跳过删除"
+                ));
+            }
+            Err(e) => notes.push(e),
+            Ok(false) => {
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if !is_reparse_point_or_symlink(&meta) && meta.is_file() {
+                        if let Err(e) = fs::remove_file(&p) {
+                            notes.push(format!("删除 {rel} 失败: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    notes
+}
+
+pub fn reset_box_antigravity_auth_isolation(
+    cfg: &AppConfig,
+    box_name: &str,
+) -> Result<String, String> {
+    if !is_valid_box_name(box_name) {
+        return Err(format!("非法沙盒名称: {box_name}"));
+    }
+    if let Some(err) = check_open_credentials_error(cfg, box_name) {
+        return Err(err);
+    }
+    let start_exe = cfg.start_exe();
+    if !start_exe.is_file() {
+        return Err(format!("找不到 Start.exe: {}", start_exe.display()));
+    }
+    match stop_box_and_wait(cfg, box_name, 3500) {
+        StopBoxOutcome::Stopped => {}
+        StopBoxOutcome::StillRunning => {
+            return Err(format!(
+                "沙箱 [{box_name}] 仍有进程在运行，无法安全重置登录态，请先关闭该沙盒进程。"
+            ));
+        }
+        StopBoxOutcome::ProbeFailed(err) => {
+            return Err(format!(
+                "无法确认沙箱 [{box_name}] 运行状态（{err}），已中止重置登录态。"
+            ));
+        }
+    }
+
+    let box_data_dir = resolve_box_data_dir_best_effort(cfg, box_name);
+    let box_user = box_data_dir.join(r"user\current");
+    let mut notes = clean_sandbox_antigravity_auth_files(&box_user);
+
+    let chrome = cfg.chrome_exe.trim();
+    let apply_chrome = is_safe_exe_path_str(chrome) && Path::new(chrome).is_file();
+    let progids = if apply_chrome {
+        chrome_profile_target_progids(&winapi::detect_url_progids())
+    } else {
+        Vec::new()
+    };
+
+    let req = PrepareBoxRequest {
+        apply_relay: false,
+        relay_port: None,
+        configured_relay_port: cfg.local_relay_port,
+        fallback_enable: 0,
+        fallback_server: String::new(),
+        fallback_override: String::new(),
+        apply_chrome,
+        chrome_exe: chrome.to_string(),
+        chrome_profile: cfg.get_box_chrome_profile(box_name).map(|s| s.to_string()),
+        progids,
+        clear_wincred: true,
+        clear_openai_wincred: false,
+        clear_openai_auth_files: false,
+        launch_exe: None,
+        launch_args: Vec::new(),
+        theme_vbs: None,
+    };
+
+    let warn_bits = spawn_in_box_prepare(cfg, box_name, &req, 6000)?;
+    if (warn_bits & PREPARE_BIT_WINCRED_FAILED) != 0 {
+        return Err(format!(
+            "沙箱 [{box_name}] 内写入 WinCred 凭据隔断标记失败。"
+        ));
+    }
+    write_wincred_tombstone_marker(&box_user);
+
+    if apply_chrome && (warn_bits & PREPARE_BIT_CHROME_FAILED) != 0 {
+        notes.push("重写入 Chrome Profile 失败".to_string());
+    }
+
+    let note_suffix = if notes.is_empty() {
+        String::new()
+    } else {
+        format!("（注意：{}）", notes.join("；"))
+    };
+
+    Ok(format!(
+        "已重置沙盒 [{box_name}] 的 Antigravity / Gemini 本地登录态并写入凭据隔断标记（不影响宿主机及其他沙盒）。下次启动该沙盒时请使用绑定的 Chrome Profile 重新登录。{note_suffix}"
+    ))
+}
+
+fn safe_remove_sandbox_path(box_user: &Path, target: &Path, label: &str, notes: &mut Vec<String>) {
+    match path_has_reparse_point_between(box_user, target) {
+        Ok(true) => {
+            notes.push(format!(
+                "安全拦截：{label} 或其上级目录含符号链接/Junction，已跳过清理"
+            ));
+        }
+        Err(e) => notes.push(e),
+        Ok(false) => {
+            if let Ok(meta) = fs::symlink_metadata(target) {
+                if is_reparse_point_or_symlink(&meta) {
+                    notes.push(format!("安全拦截：{label} 为重解析点，已跳过清理"));
+                    return;
+                }
+                if meta.is_file() {
+                    if let Err(e) = fs::remove_file(target) {
+                        notes.push(format!("删除 {label} 失败: {e}"));
+                    }
+                } else if meta.is_dir() {
+                    if let Err(e) = fs::remove_dir_all(target) {
+                        notes.push(format!("清理目录 {label} 失败: {e}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Cleans OpenAI GPT / Codex Desktop & CLI account auth and per-instance runtime state strictly under
+/// `user_root` (either `<box_data_dir>\user\current` in offline tests or `%USERPROFILE%` strictly inside
+/// an active Sandboxie sandbox so SbieDrv writes native deletion tombstones blocking host account bleed).
+/// Preserves shared `AGENTS.md`, `config.toml`, `skills`, `rules`, `plugins`, `sessions`, and
+/// `AppData\Local\OpenAI\Codex` helper binaries (`bin`/`runtimes`).
+pub fn clean_sandbox_gpt_auth_files(user_root: &Path) -> Vec<String> {
+    let mut notes = Vec::new();
+
+    let codex_auth_rel_targets = [
+        r".codex\auth.json",
+        r".codex\auth.json.lock",
+        r".codex\auth.lock",
+        r".codex\installation_id",
+        r".codex\cap_sid",
+        r".codex\models_cache.json",
+        r".codex\.codex-global-state.json",
+        r".codex\.codex-global-state.json.bak",
+        r".codex\.codex-global-state.sqlite",
+        r".codex\.codex-global-state.sqlite-shm",
+        r".codex\.codex-global-state.sqlite-wal",
+        r".codex\secrets",
+        r".codex\.sandbox-secrets",
+        r".codex\mcp-oauth-locks",
+        r".codex\app-server-control",
+        r".codex\app-server-daemon",
+        r".codex\process_manager",
+    ];
+    for rel in codex_auth_rel_targets {
+        let p = user_root.join(rel);
+        safe_remove_sandbox_path(user_root, &p, rel, &mut notes);
+    }
+
+    let desktop_state_dirs = [
+        r"AppData\Roaming\Codex",
+        r"AppData\Roaming\ChatGPT",
+        r"AppData\Roaming\OpenAI",
+    ];
+    for rel in desktop_state_dirs {
+        let p = user_root.join(rel);
+        safe_remove_sandbox_path(user_root, &p, rel, &mut notes);
+    }
+
+    let msix_session_subdirs = [
+        r"LocalCache\Roaming\Codex",
+        r"LocalCache\Roaming\ChatGPT",
+        r"LocalCache\Local\Codex",
+        r"LocalCache\Local\ChatGPT",
+        r"AC\INetCookies",
+        r"AC\INetCache",
+    ];
+    let packages_dir = user_root.join(r"AppData\Local\Packages");
+    if matches!(
+        path_has_reparse_point_between(user_root, &packages_dir),
+        Ok(false)
+    ) {
+        if let Ok(entries) = fs::read_dir(&packages_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with("openai.codex_") || lower.starts_with("openai.chatgpt_") {
+                    let pkg_root = entry.path();
+                    for sub in msix_session_subdirs {
+                        let target = pkg_root.join(sub);
+                        let label = format!(r"AppData\Local\Packages\{name}\{sub}");
+                        safe_remove_sandbox_path(user_root, &target, &label, &mut notes);
+                    }
+                }
+            }
+        }
+    }
+
+    notes
+}
+
+/// Runs strictly inside an active Sandboxie sandbox so Sandboxie's kernel driver writes native
+/// deletion tombstones over host `.codex\auth.json` and desktop session directories, preventing
+/// host account copy-on-write bleed into fresh or reset sandboxes.
+pub fn tombstone_openai_auth_files_with_guard(
+    in_sandbox: bool,
+    user_home: &Path,
+) -> Result<(), String> {
+    if !in_sandbox {
+        return Err("安全保护：拒绝在宿主机执行 GPT/Codex 登录态文件隔断。".to_string());
+    }
+    let notes = clean_sandbox_gpt_auth_files(user_home);
+    if notes.is_empty() {
+        Ok(())
+    } else {
+        Err(notes.join("；"))
+    }
+}
+
+pub fn reset_box_gpt_auth_isolation(cfg: &AppConfig, box_name: &str) -> Result<String, String> {
+    if !is_valid_box_name(box_name) {
+        return Err(format!("非法沙盒名称: {box_name}"));
+    }
+    if let Some(err) = check_gpt_auth_isolation_error(cfg, box_name) {
+        return Err(err);
+    }
+    let start_exe = cfg.start_exe();
+    if !start_exe.is_file() {
+        return Err(format!("找不到 Start.exe: {}", start_exe.display()));
+    }
+    match stop_box_and_wait(cfg, box_name, 3500) {
+        StopBoxOutcome::Stopped => {}
+        StopBoxOutcome::StillRunning => {
+            return Err(format!(
+                "沙箱 [{box_name}] 仍有进程在运行，无法安全重置 GPT/Codex 登录态，请先关闭该沙盒进程。"
+            ));
+        }
+        StopBoxOutcome::ProbeFailed(err) => {
+            return Err(format!(
+                "无法确认沙箱 [{box_name}] 运行状态（{err}），已中止重置 GPT/Codex 登录态。"
+            ));
+        }
+    }
+
+    let box_data_dir = resolve_box_data_dir_best_effort(cfg, box_name);
+    let box_user = box_data_dir.join(r"user\current");
+    let mut notes: Vec<String> = Vec::new();
+
+    let chrome = cfg.chrome_exe.trim();
+    let apply_chrome = is_safe_exe_path_str(chrome) && Path::new(chrome).is_file();
+    let progids = if apply_chrome {
+        chrome_profile_target_progids(&winapi::detect_url_progids())
+    } else {
+        Vec::new()
+    };
+
+    let req = PrepareBoxRequest {
+        apply_relay: false,
+        relay_port: None,
+        configured_relay_port: cfg.local_relay_port,
+        fallback_enable: 0,
+        fallback_server: String::new(),
+        fallback_override: String::new(),
+        apply_chrome,
+        chrome_exe: chrome.to_string(),
+        chrome_profile: cfg.get_box_chrome_profile(box_name).map(|s| s.to_string()),
+        progids,
+        clear_wincred: false,
+        clear_openai_wincred: true,
+        clear_openai_auth_files: true,
+        launch_exe: None,
+        launch_args: Vec::new(),
+        theme_vbs: None,
+    };
+
+    let warn_bits = spawn_in_box_prepare(cfg, box_name, &req, 6000)?;
+    if (warn_bits & PREPARE_BIT_WINCRED_FAILED) != 0 {
+        return Err(format!(
+            "沙箱 [{box_name}] 内写入 OpenAI/GPT 凭据与登录态文件隔断标记失败。"
+        ));
+    }
+    write_openai_wincred_tombstone_marker(&box_user);
+    write_openai_auth_files_tombstone_marker(&box_user);
+    remove_codex_auth_binding_marker(&box_user)?;
+
+    if apply_chrome && (warn_bits & PREPARE_BIT_CHROME_FAILED) != 0 {
+        notes.push("重写入 Chrome Profile 失败".to_string());
+    }
+
+    let note_suffix = if notes.is_empty() {
+        String::new()
+    } else {
+        format!("（注意：{}）", notes.join("；"))
+    };
+
+    Ok(format!(
+        "已重置沙盒 [{box_name}] 的 GPT / Codex 桌面端与 CLI 本地登录态并写入凭据与文件隔断标记（不影响宿主机及其他沙盒）。请点击「GPT 独立登录」或启动桌面端重新登录目标账号。{note_suffix}"
+    ))
+}
+
+fn codex_profile_file_path(cfg: &AppConfig, profile_id: &str) -> Result<PathBuf, String> {
+    let trimmed = profile_id.trim();
+    if !is_valid_codex_profile_id(trimmed) {
+        return Err(format!(
+            "非法 Codex 认证档案名 \"{trimmed}\"：仅支持 1-48 位英文字母、数字、下划线或短横线。"
+        ));
+    }
+    Ok(cfg.codex_auth_profiles_dir().join(format!("{trimmed}.json")))
+}
+
+fn validate_codex_auth_json_bytes(bytes: &[u8]) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("Codex 认证文件为空（或为 Sandboxie 删除墓碑），不包含有效登录态。".to_string());
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "Codex 认证文件不是合法的 UTF-8 JSON 文本。".to_string())?;
+    if text.trim().is_empty() {
+        return Err("Codex 认证文件内容为空白。".to_string());
+    }
+    agents::probe_codex_auth_json_display(text).ok_or_else(|| {
+        "文件不是有效的 Codex auth.json（需要合法的 JSON 对象，包含 tokens 或 OPENAI_API_KEY）。"
+            .to_string()
+    })
+}
+
+fn extract_codex_last_refresh(raw: &str) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')).ok()?;
+    v.get("last_refresh")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn write_file_atomic_checked(
+    base_root: &Path,
+    target_path: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if path_has_reparse_point_between(base_root, target_path)? {
+        return Err(format!(
+            "安全中止：检测到路径包含符号链接或 NTFS 重解析点 ({})",
+            target_path.display()
+        ));
+    }
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目标目录失败 ({}): {e}", parent.display()))?;
+    }
+    if path_has_reparse_point_between(base_root, target_path)? {
+        return Err(format!(
+            "安全中止：目标目录包含符号链接或 NTFS 重解析点 ({})",
+            target_path.display()
+        ));
+    }
+    let (tmp_path, mut f) = winapi::create_unique_temp_file(target_path)
+        .map_err(|e| format!("创建临时文件失败 ({}): {e}", target_path.display()))?;
+    if let Err(e) = f.write_all(bytes) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入临时文件失败: {e}"));
+    }
+    let _ = f.sync_all();
+    drop(f);
+    if let Err(e) = winapi::atomic_replace_file(&tmp_path, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("原子替换文件失败 ({}): {e}", target_path.display()));
+    }
+    Ok(())
+}
+
+fn read_codex_auth_binding_marker(box_user: &Path) -> Option<String> {
+    let marker = box_user.join(CODEX_AUTH_BINDING_MARKER_FILE);
+    if path_has_reparse_point_between(box_user, &marker).unwrap_or(true) {
+        return None;
+    }
+    let raw = fs::read_to_string(marker).ok()?;
+    let trimmed = raw.trim();
+    if is_valid_codex_auth_binding(trimmed) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn write_codex_auth_binding_marker(box_user: &Path, binding: &str) -> Result<(), String> {
+    let marker = box_user.join(CODEX_AUTH_BINDING_MARKER_FILE);
+    write_file_atomic_checked(box_user, &marker, binding.as_bytes())
+}
+
+fn remove_codex_auth_binding_marker(box_user: &Path) -> Result<(), String> {
+    let marker = box_user.join(CODEX_AUTH_BINDING_MARKER_FILE);
+    if !marker.exists() {
+        return Ok(());
+    }
+    if path_has_reparse_point_between(box_user, &marker)? {
+        return Err("安全中止：绑定标记路径包含重解析点。".to_string());
+    }
+    fs::remove_file(&marker).map_err(|e| format!("移除 Codex 绑定标记失败: {e}"))
+}
+
+/// Checks if a live `auth.json` (in a sandbox or on host) is a legitimately newer token refresh
+/// of the same account stored in `vault_path`, so switching away preserves refreshed OAuth tokens.
+fn check_live_auth_newer_than_vault(live_path: &Path, vault_path: &Path) -> Option<Vec<u8>> {
+    let live_bytes = fs::read(live_path).ok()?;
+    let vault_bytes = fs::read(vault_path).ok()?;
+    if live_bytes.is_empty() || live_bytes == vault_bytes {
+        return None;
+    }
+    let live_str = std::str::from_utf8(&live_bytes).ok()?;
+    let vault_str = std::str::from_utf8(&vault_bytes).ok()?;
+    let live_disp = agents::probe_codex_auth_json_display(live_str)?;
+    let vault_disp = agents::probe_codex_auth_json_display(vault_str)?;
+
+    match (
+        agents::normalize_account_identity_for_dedup(&live_disp),
+        agents::normalize_account_identity_for_dedup(&vault_disp),
+    ) {
+        (Some(live_id), Some(vault_id)) if live_id == vault_id => {}
+        _ => return None,
+    }
+
+    match (
+        extract_codex_last_refresh(live_str),
+        extract_codex_last_refresh(vault_str),
+    ) {
+        (Some(lr), Some(vr)) => {
+            if lr > vr {
+                return Some(live_bytes);
+            }
+            return None;
+        }
+        (Some(_), None) => return Some(live_bytes),
+        (None, Some(_)) => return None,
+        (None, None) => {}
+    }
+
+    let live_mtime = fs::metadata(live_path).ok()?.modified().ok()?;
+    let vault_mtime = fs::metadata(vault_path).ok()?.modified().ok()?;
+    if live_mtime > vault_mtime {
+        Some(live_bytes)
+    } else {
+        None
+    }
+}
+
+fn sync_back_live_auth_to_vault_profile(
+    cfg: &AppConfig,
+    live_base: &Path,
+    live_auth_path: &Path,
+    profile_id: &str,
+) -> bool {
+    if !is_valid_codex_profile_id(profile_id) {
+        return false;
+    }
+    if path_has_reparse_point_between(live_base, live_auth_path).unwrap_or(true) {
+        return false;
+    }
+    let vault_dir = cfg.codex_auth_profiles_dir();
+    let Ok(vault_path) = codex_profile_file_path(cfg, profile_id) else {
+        return false;
+    };
+    if !vault_path.is_file() || path_has_reparse_point_between(&vault_dir, &vault_path).unwrap_or(true)
+    {
+        return false;
+    }
+    let Some(newer_bytes) = check_live_auth_newer_than_vault(live_auth_path, &vault_path) else {
+        return false;
+    };
+    write_file_atomic_checked(&vault_dir, &vault_path, &newer_bytes).is_ok()
+}
+
+pub fn list_codex_auth_profiles(cfg: &AppConfig) -> Vec<crate::config::CodexAuthProfileInfo> {
+    let vault_dir = cfg.codex_auth_profiles_dir();
+    let Ok(entries) = fs::read_dir(&vault_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
+            continue;
+        }
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_valid_codex_profile_id(stem) {
+            continue;
+        }
+        let account_display = match fs::read_to_string(&path) {
+            Ok(raw) if !raw.trim().is_empty() => agents::probe_codex_auth_json_display(&raw)
+                .unwrap_or_else(|| "无效 JSON 认证".to_string()),
+            _ => "空认证文件".to_string(),
+        };
+        out.push(crate::config::CodexAuthProfileInfo {
+            id: stem.to_string(),
+            account_display,
+            file_path: path,
+        });
+    }
+    out.sort_by_key(|a| a.id.to_ascii_lowercase());
+    out
+}
+
+pub fn suggest_codex_profile_id(
+    fallback_prefix: &str,
+    account_display: &str,
+    existing_ids: &[String],
+) -> String {
+    let sanitize = |raw: &str| -> String {
+        let mut out = String::new();
+        let mut prev_sep = false;
+        for ch in raw.chars() {
+            if ch.is_ascii_alphanumeric() {
+                out.push(ch.to_ascii_lowercase());
+                prev_sep = false;
+            } else if (ch == '_' || ch == '-' || ch == '.' || ch == ' ') && !prev_sep && !out.is_empty()
+            {
+                out.push('_');
+                prev_sep = true;
+            }
+        }
+        out.trim_matches('_').to_string()
+    };
+
+    let mut base = String::new();
+    let trimmed = account_display.trim();
+    if let Some((identity_raw, plan_tail)) = trimmed.rsplit_once(" (") {
+        let plan = plan_tail.trim_end_matches(')').trim();
+        let id_part = identity_raw
+            .split('@')
+            .next()
+            .unwrap_or(identity_raw)
+            .trim();
+        let s_id = sanitize(id_part);
+        let s_plan = sanitize(plan);
+        if !s_id.is_empty() && !matches!(identity_raw.trim(), "已配置认证" | "API Key 认证") {
+            base = if s_plan.is_empty() {
+                s_id
+            } else {
+                format!("{s_id}_{s_plan}")
+            };
+        }
+    } else if !trimmed.is_empty() && !matches!(trimmed, "已配置认证" | "API Key 认证") {
+        let id_part = trimmed.split('@').next().unwrap_or(trimmed).trim();
+        base = sanitize(id_part);
+    }
+
+    if base.is_empty() {
+        base = sanitize(fallback_prefix);
+    }
+    if base.is_empty() {
+        base = "codex_profile".to_string();
+    }
+    if base.len() > 40 {
+        base.truncate(40);
+        base = base.trim_end_matches('_').to_string();
+        if base.is_empty() {
+            base = "codex_profile".to_string();
+        }
+    }
+
+    let exists = |cand: &str| existing_ids.iter().any(|e| e.eq_ignore_ascii_case(cand));
+    if !exists(&base) {
+        return base;
+    }
+    for n in 2..=999usize {
+        let cand = format!("{base}_{n}");
+        if cand.len() <= 48 && !exists(&cand) {
+            return cand;
+        }
+    }
+    if base.len() > 32 {
+        base.truncate(32);
+        base = base.trim_end_matches('_').to_string();
+        if base.is_empty() {
+            base = "codex_profile".to_string();
+        }
+    }
+    format!("{base}_{}", winapi::local_timestamp_compact())
+}
+
+pub fn import_codex_auth_profile_from_file(
+    cfg: &AppConfig,
+    profile_id: &str,
+    src_path: &Path,
+) -> Result<crate::config::CodexAuthProfileInfo, String> {
+    let bytes = fs::read(src_path)
+        .map_err(|e| format!("读取 Codex 认证源文件失败 ({}): {e}", src_path.display()))?;
+    let account_display = validate_codex_auth_json_bytes(&bytes)?;
+    let trimmed_id = profile_id.trim();
+    let final_id = if trimmed_id.is_empty() {
+        let existing: Vec<String> = list_codex_auth_profiles(cfg)
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let fallback = src_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.eq_ignore_ascii_case("auth"))
+            .unwrap_or("codex_auth");
+        suggest_codex_profile_id(fallback, &account_display, &existing)
+    } else {
+        trimmed_id.to_string()
+    };
+    let dst_path = codex_profile_file_path(cfg, &final_id)?;
+    let vault_dir = cfg.codex_auth_profiles_dir();
+    write_file_atomic_checked(&vault_dir, &dst_path, &bytes)?;
+    Ok(crate::config::CodexAuthProfileInfo {
+        id: final_id,
+        account_display,
+        file_path: dst_path,
+    })
+}
+
+pub fn import_codex_auth_profile_from_host(
+    cfg: &AppConfig,
+    profile_id: &str,
+) -> Result<crate::config::CodexAuthProfileInfo, String> {
+    let home = Path::new(cfg.user_home.trim());
+    if home.as_os_str().is_empty() {
+        return Err("用户目录 (user_home) 为空，无法定位宿主机 .codex\\auth.json。".to_string());
+    }
+    let src = home.join(r".codex\auth.json");
+    if !src.is_file() {
+        return Err(format!(
+            "宿主机未找到 Codex 认证文件：{}",
+            src.display()
+        ));
+    }
+    if path_has_reparse_point_between(home, &src)? {
+        return Err("安全中止：宿主机 .codex\\auth.json 路径包含符号链接或重解析点。".to_string());
+    }
+    import_codex_auth_profile_from_file(cfg, profile_id, &src)
+}
+
+pub fn import_codex_auth_profile_from_box(
+    cfg: &AppConfig,
+    box_name: &str,
+    profile_id: &str,
+) -> Result<crate::config::CodexAuthProfileInfo, String> {
+    if !is_valid_box_name(box_name) {
+        return Err(format!("非法沙盒名称: {box_name}"));
+    }
+    let box_user = resolve_box_data_dir_best_effort(cfg, box_name).join(r"user\current");
+    let src = box_user.join(r".codex\auth.json");
+    if !src.is_file() {
+        return Err(format!(
+            "沙盒 [{box_name}] 当前尚未存在独立的 .codex\\auth.json，请先在该沙盒内完成登录。"
+        ));
+    }
+    if path_has_reparse_point_between(&box_user, &src)? {
+        return Err(format!(
+            "安全中止：沙盒 [{box_name}] 的 .codex\\auth.json 路径包含符号链接或重解析点。"
+        ));
+    }
+    import_codex_auth_profile_from_file(cfg, profile_id, &src)
+}
+
+pub fn delete_codex_auth_profile(cfg: &AppConfig, profile_id: &str) -> Result<(), String> {
+    let trimmed_id = profile_id.trim();
+    let target = codex_profile_file_path(cfg, trimmed_id)?;
+    let vault_dir = cfg.codex_auth_profiles_dir();
+    if !target.exists() {
+        return Err(format!("找不到 Codex 认证档案 [{trimmed_id}]。"));
+    }
+    if path_has_reparse_point_between(&vault_dir, &target)? {
+        return Err("安全中止：认证档案路径包含符号链接或重解析点。".to_string());
+    }
+    fs::remove_file(&target).map_err(|e| format!("删除认证档案 [{trimmed_id}] 失败: {e}"))
+}
+
+fn box_has_codex_auth_write_isolation_rule(cfg: &AppConfig, box_name: &str) -> bool {
+    let u = cfg.user_home.trim().trim_end_matches('\\');
+    if u.is_empty() {
+        return false;
+    }
+    let Ok(lines) = read_ini_lines_auto(&cfg.ini_path()) else {
+        return false;
+    };
+    let Some((b_start, b_end)) = find_section_bounds(&lines, box_name) else {
+        return false;
+    };
+    let target_key = normalize_rule_key(&format!(r"WriteFilePath={u}\.codex\auth.json"));
+    lines[b_start + 1..b_end]
+        .iter()
+        .any(|l| normalize_rule_key(l) == target_key)
+}
+
+/// Before injecting `profile_id` into a sandbox or host, scan other managed sandboxes and host
+/// currently tracking the same profile so any fresher rotated OAuth refresh token is written back
+/// to the Vault first.
+fn sync_back_freshest_codex_profile_across_targets(
+    cfg: &AppConfig,
+    profile_id: &str,
+    skip_box: Option<&str>,
+    skip_host: bool,
+) -> Vec<String> {
+    if !is_valid_codex_profile_id(profile_id) {
+        return Vec::new();
+    }
+    let mut updated_from = Vec::new();
+    if !skip_host
+        && cfg
+            .host_codex_auth_profile
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(profile_id))
+    {
+        let host_home = Path::new(cfg.user_home.trim());
+        if !host_home.as_os_str().is_empty() {
+            let host_auth = host_home.join(r".codex\auth.json");
+            if sync_back_live_auth_to_vault_profile(cfg, host_home, &host_auth, profile_id) {
+                updated_from.push("宿主机".to_string());
+            }
+        }
+    }
+    if let Some(ref managed) = cfg.managed_boxes {
+        for bn in managed {
+            if skip_box.is_some_and(|s| s.eq_ignore_ascii_case(bn)) {
+                continue;
+            }
+            let box_user = resolve_box_data_dir_best_effort(cfg, bn).join(r"user\current");
+            let tracks_profile = cfg
+                .get_box_codex_auth_profile(bn)
+                .is_some_and(|b| b.eq_ignore_ascii_case(profile_id))
+                || read_codex_auth_binding_marker(&box_user)
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case(profile_id));
+            if !tracks_profile {
+                continue;
+            }
+            let box_auth = box_user.join(r".codex\auth.json");
+            if sync_back_live_auth_to_vault_profile(cfg, &box_user, &box_auth, profile_id) {
+                updated_from.push(format!("沙盒 [{bn}]"));
+            }
+        }
+    }
+    updated_from
+}
+
+/// Finds other managed sandboxes or host that are configured to use the same Codex auth profile
+/// (or `@host`), which risks OAuth refresh-token rotation kickout when run concurrently.
+fn find_codex_profile_shared_peers(
+    cfg: &AppConfig,
+    target_binding: &str,
+    skip_box: Option<&str>,
+    skip_host: bool,
+) -> Vec<String> {
+    let mut peers = Vec::new();
+    let host_profile = cfg.host_codex_auth_profile.as_deref();
+    if target_binding == CODEX_AUTH_BIND_HOST {
+        if !skip_host {
+            peers.push("宿主机".to_string());
+        }
+        if let Some(ref managed) = cfg.managed_boxes {
+            for bn in managed {
+                if skip_box.is_some_and(|s| s.eq_ignore_ascii_case(bn)) {
+                    continue;
+                }
+                let bound = cfg.get_box_codex_auth_profile(bn);
+                let shares_host = bound == Some(CODEX_AUTH_BIND_HOST)
+                    || (host_profile.is_some()
+                        && bound.is_some_and(|b| {
+                            host_profile.is_some_and(|h| b.eq_ignore_ascii_case(h))
+                        }));
+                if shares_host {
+                    peers.push(format!("沙盒 [{bn}]"));
+                }
+            }
+        }
+        return peers;
+    }
+
+    if !skip_host && host_profile.is_some_and(|h| h.eq_ignore_ascii_case(target_binding)) {
+        peers.push("宿主机".to_string());
+    }
+    if let Some(ref managed) = cfg.managed_boxes {
+        for bn in managed {
+            if skip_box.is_some_and(|s| s.eq_ignore_ascii_case(bn)) {
+                continue;
+            }
+            let bound = cfg.get_box_codex_auth_profile(bn);
+            let matches_named = bound.is_some_and(|b| b.eq_ignore_ascii_case(target_binding));
+            let matches_via_host = bound == Some(CODEX_AUTH_BIND_HOST)
+                && host_profile.is_some_and(|h| h.eq_ignore_ascii_case(target_binding));
+            if matches_named || matches_via_host {
+                peers.push(format!("沙盒 [{bn}]"));
+            }
+        }
+    }
+    peers
+}
+
+/// Applies (or unbinds) a Codex auth profile for a single sandbox by atomically updating
+/// `<box>\user\current\.codex\auth.json` on the host side. Works while the sandbox is running
+/// (hot-switch, no restart or UAC needed) as well as when stopped (zero SBIE2308).
+pub fn apply_codex_auth_profile_to_box(
+    cfg: &AppConfig,
+    box_name: &str,
+    binding: Option<&str>,
+) -> Result<String, String> {
+    if !is_valid_box_name(box_name) {
+        return Err(format!("非法沙盒名称: {box_name}"));
+    }
+    let normalized_binding = binding.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(b) = normalized_binding {
+        if !is_valid_codex_auth_binding(b) {
+            return Err(format!("非法 Codex 认证绑定值: {b}"));
+        }
+    }
+
+    let box_data_dir = resolve_box_data_dir_best_effort(cfg, box_name);
+    let box_user = box_data_dir.join(r"user\current");
+    let box_auth = box_user.join(r".codex\auth.json");
+
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(prev_binding) = read_codex_auth_binding_marker(&box_user) {
+        if prev_binding != CODEX_AUTH_BIND_HOST
+            && normalized_binding
+                .map(|b| !b.eq_ignore_ascii_case(&prev_binding))
+                .unwrap_or(true)
+        {
+            if sync_back_live_auth_to_vault_profile(cfg, &box_user, &box_auth, &prev_binding) {
+                notes.push(format!("已回写原档案 [{prev_binding}] 刷新后的 Token"));
+            }
+        }
+    }
+
+    let Some(target_binding) = normalized_binding else {
+        remove_codex_auth_binding_marker(&box_user)?;
+        let note_suffix = if notes.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", notes.join("；"))
+        };
+        return Ok(format!(
+            "已取消沙盒 [{box_name}] 的 Codex 认证档案绑定，恢复为沙盒独立管理（现有沙盒内登录态已保留；如需清空请点「重置 GPT 登录态」）。{note_suffix}"
+        ));
+    };
+
+    if target_binding == CODEX_AUTH_BIND_HOST {
+        let host_home = Path::new(cfg.user_home.trim());
+        if host_home.as_os_str().is_empty() {
+            return Err("用户目录 (user_home) 为空，无法读取宿主机 .codex\\auth.json。".to_string());
+        }
+        let host_auth = host_home.join(r".codex\auth.json");
+        if !host_auth.is_file() {
+            return Err(format!(
+                "宿主机尚未登录 Codex（找不到 {}），无法同步宿主机认证。",
+                host_auth.display()
+            ));
+        }
+        if path_has_reparse_point_between(host_home, &host_auth)? {
+            return Err("安全中止：宿主机 .codex\\auth.json 路径包含符号链接或重解析点。".to_string());
+        }
+        let bytes = fs::read(&host_auth)
+            .map_err(|e| format!("读取宿主机 .codex\\auth.json 失败: {e}"))?;
+        let display = validate_codex_auth_json_bytes(&bytes)?;
+        write_file_atomic_checked(&box_user, &box_auth, &bytes)?;
+        write_codex_auth_binding_marker(&box_user, CODEX_AUTH_BIND_HOST)?;
+        if !box_has_codex_auth_write_isolation_rule(cfg, box_name) {
+            notes.push("提示：请先点一次「一键同步托管配置」补齐 WriteFilePath 隔离规则".to_string());
+        }
+        let shared_peers = find_codex_profile_shared_peers(cfg, CODEX_AUTH_BIND_HOST, Some(box_name), false);
+        if !shared_peers.is_empty() {
+            notes.push(format!(
+                "注意：与 {} 共用此 Codex 认证，并发触发 OAuth Token 刷新可能互踢，多开建议分配独立档案",
+                shared_peers.join("、")
+            ));
+        }
+        let note_suffix = if notes.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", notes.join("；"))
+        };
+        return Ok(format!(
+            "已将宿主机当前 Codex 认证 ({display}) 快照注入沙盒 [{box_name}]（运行中沙盒即时生效，不改宿主机）。{note_suffix}"
+        ));
+    }
+
+    let vault_dir = cfg.codex_auth_profiles_dir();
+    let vault_path = codex_profile_file_path(cfg, target_binding)?;
+    if !vault_path.is_file() {
+        return Err(format!(
+            "找不到 Codex 认证档案 [{target_binding}]（预期路径：{}）。",
+            vault_path.display()
+        ));
+    }
+    if path_has_reparse_point_between(&vault_dir, &vault_path)? {
+        return Err("安全中止：认证档案路径包含符号链接或重解析点。".to_string());
+    }
+
+    let fresher_sources = sync_back_freshest_codex_profile_across_targets(
+        cfg,
+        target_binding,
+        Some(box_name),
+        false,
+    );
+    if !fresher_sources.is_empty() {
+        notes.push(format!(
+            "已先从 {} 同步更新的 Token 回档案 [{target_binding}]",
+            fresher_sources.join("、")
+        ));
+    }
+    let shared_peers = find_codex_profile_shared_peers(cfg, target_binding, Some(box_name), false);
+    if !shared_peers.is_empty() {
+        notes.push(format!(
+            "注意：与 {} 共用此 Codex 档案，并发触发 OAuth Token 刷新可能互踢，多开建议分配不同档案",
+            shared_peers.join("、")
+        ));
+    }
+
+    let already_same_binding = read_codex_auth_binding_marker(&box_user)
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case(target_binding));
+    if already_same_binding
+        && sync_back_live_auth_to_vault_profile(cfg, &box_user, &box_auth, target_binding)
+    {
+        notes.push(format!("已保留沙盒内更新的 Token 并同步回档案 [{target_binding}]"));
+    } else {
+        let bytes = fs::read(&vault_path)
+            .map_err(|e| format!("读取 Codex 认证档案 [{target_binding}] 失败: {e}"))?;
+        let display = validate_codex_auth_json_bytes(&bytes)?;
+        write_file_atomic_checked(&box_user, &box_auth, &bytes)?;
+        write_codex_auth_binding_marker(&box_user, target_binding)?;
+        if !box_has_codex_auth_write_isolation_rule(cfg, box_name) {
+            notes.push("提示：请先点一次「一键同步托管配置」补齐 WriteFilePath 隔离规则".to_string());
+        }
+        let note_suffix = if notes.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", notes.join("；"))
+        };
+        return Ok(format!(
+            "已为沙盒 [{box_name}] 启用 Codex 认证档案 [{target_binding}] ({display})（运行中沙盒即时生效）。{note_suffix}"
+        ));
+    }
+
+    let display = fs::read(&vault_path)
+        .ok()
+        .and_then(|b| validate_codex_auth_json_bytes(&b).ok())
+        .unwrap_or_else(|| "已配置认证".to_string());
+    let note_suffix = if notes.is_empty() {
+        String::new()
+    } else {
+        format!("（{}）", notes.join("；"))
+    };
+    Ok(format!(
+        "沙盒 [{box_name}] 已保持启用 Codex 认证档案 [{target_binding}] ({display})。{note_suffix}"
+    ))
+}
+
+/// Applies a Codex auth profile from the managed vault to the HOST (`%USERPROFILE%\.codex\auth.json`),
+/// automatically backing up any untracked existing host auth into the vault or writing back refreshed
+/// tokens to the previously tracked host profile so credentials are never lost.
+pub fn apply_codex_auth_profile_to_host(
+    cfg: &AppConfig,
+    profile_id: &str,
+) -> Result<(String, Option<String>), String> {
+    let trimmed_id = profile_id.trim();
+    let vault_dir = cfg.codex_auth_profiles_dir();
+    let vault_path = codex_profile_file_path(cfg, trimmed_id)?;
+    if !vault_path.is_file() {
+        return Err(format!("找不到 Codex 认证档案 [{trimmed_id}]。"));
+    }
+    if path_has_reparse_point_between(&vault_dir, &vault_path)? {
+        return Err("安全中止：认证档案路径包含符号链接或重解析点。".to_string());
+    }
+    let mut notes: Vec<String> = Vec::new();
+    let mut auto_backup_id: Option<String> = None;
+
+    let fresher_sources = sync_back_freshest_codex_profile_across_targets(
+        cfg,
+        trimmed_id,
+        None,
+        true,
+    );
+    if !fresher_sources.is_empty() {
+        notes.push(format!(
+            "已先从 {} 同步更新的 Token 回档案 [{trimmed_id}]",
+            fresher_sources.join("、")
+        ));
+    }
+
+    let target_bytes = fs::read(&vault_path)
+        .map_err(|e| format!("读取 Codex 认证档案 [{trimmed_id}] 失败: {e}"))?;
+    let target_display = validate_codex_auth_json_bytes(&target_bytes)?;
+
+    let host_home = Path::new(cfg.user_home.trim());
+    if host_home.as_os_str().is_empty() {
+        return Err("用户目录 (user_home) 为空，无法写入宿主机 .codex\\auth.json。".to_string());
+    }
+    let host_auth = host_home.join(r".codex\auth.json");
+
+    if host_auth.is_file() && !path_has_reparse_point_between(host_home, &host_auth)? {
+        if let Ok(cur_bytes) = fs::read(&host_auth) {
+            if let Ok(cur_display) = validate_codex_auth_json_bytes(&cur_bytes) {
+                let mut handled_by_prev_profile = false;
+                if let Some(prev_id) = cfg.host_codex_auth_profile.as_deref() {
+                    if let Ok(prev_path) = codex_profile_file_path(cfg, prev_id) {
+                        if let Ok(prev_bytes) = fs::read(&prev_path) {
+                            if let Ok(prev_display) = validate_codex_auth_json_bytes(&prev_bytes) {
+                                let same_identity = match (
+                                    agents::normalize_account_identity_for_dedup(&cur_display),
+                                    agents::normalize_account_identity_for_dedup(&prev_display),
+                                ) {
+                                    (Some(a), Some(b)) => a == b,
+                                    _ => cur_bytes == prev_bytes,
+                                };
+                                if same_identity {
+                                    handled_by_prev_profile = true;
+                                    if !prev_id.eq_ignore_ascii_case(trimmed_id)
+                                        && sync_back_live_auth_to_vault_profile(
+                                            cfg, host_home, &host_auth, prev_id,
+                                        )
+                                    {
+                                        notes.push(format!(
+                                            "已将宿主机原档案 [{prev_id}] 的最新 Token 回写档案库"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !handled_by_prev_profile {
+                    let already_in_vault = list_codex_auth_profiles(cfg).iter().any(|p| {
+                        fs::read(&p.file_path)
+                            .map(|b| b == cur_bytes)
+                            .unwrap_or(false)
+                    });
+                    if !already_in_vault {
+                        let ts = winapi::local_timestamp_compact();
+                        let mut cand_id = format!("host_backup_{ts}");
+                        let mut seq = 1usize;
+                        while vault_dir.join(format!("{cand_id}.json")).exists() {
+                            cand_id = format!("host_backup_{ts}_{seq}");
+                            seq += 1;
+                        }
+                        let bak_path = vault_dir.join(format!("{cand_id}.json"));
+                        write_file_atomic_checked(&vault_dir, &bak_path, &cur_bytes)?;
+                        notes.push(format!("已自动将宿主机原登录态备份为档案 [{cand_id}]"));
+                        auto_backup_id = Some(cand_id);
+                    }
+                }
+            }
+        }
+    }
+
+    if cfg
+        .host_codex_auth_profile
+        .as_deref()
+        .is_some_and(|h| h.eq_ignore_ascii_case(trimmed_id))
+        && sync_back_live_auth_to_vault_profile(cfg, host_home, &host_auth, trimmed_id)
+    {
+        notes.push(format!("已保留宿主机更新的 Token 并同步回档案 [{trimmed_id}]"));
+    } else {
+        write_file_atomic_checked(host_home, &host_auth, &target_bytes)?;
+    }
+
+    let shared_peers = find_codex_profile_shared_peers(cfg, trimmed_id, None, true);
+    if !shared_peers.is_empty() {
+        notes.push(format!(
+            "注意：与 {} 共用此 Codex 档案，并发触发 OAuth Token 刷新可能互踢，多开建议分配不同档案",
+            shared_peers.join("、")
+        ));
+    }
+
+    let note_suffix = if notes.is_empty() {
+        String::new()
+    } else {
+        format!("（{}）", notes.join("；"))
+    };
+    Ok((
+        format!(
+            "已将宿主机 Codex 认证切换为档案 [{trimmed_id}] ({target_display})。{note_suffix}"
+        ),
+        auto_backup_id,
+    ))
+}
+
+pub(crate) fn apply_box_chrome_profile_smart_with_ops(
+    cfg: &AppConfig,
+    box_name: &str,
+    profile_dir: Option<&str>,
+    ops: &dyn BoxRuntimeOps,
+) -> Result<String, String> {
+    if !is_valid_box_name(box_name) {
+        return Err(format!("非法沙盒名称: {box_name}"));
+    }
+    let chrome = cfg.chrome_exe.trim();
+    if !is_safe_exe_path_str(chrome) || !Path::new(chrome).is_file() {
+        return Err(format!("无效或找不到 Chrome 可执行文件: {chrome}"));
+    }
+
+    let prof_clean = match profile_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => {
+            if !is_valid_chrome_profile_dir(p) {
+                return Err(format!("非法 Chrome Profile 目录名: {p}"));
+            }
+            Some(p)
+        }
+        None => None,
+    };
+
+    match ops.probe_pids(cfg, box_name) {
+        BoxPidProbe::Running { .. } => {
+            let targets = spawn_in_box_chrome_profile_apply(cfg, box_name, prof_clean, true)?;
+            let targets_str = targets.join(", ");
+            match prof_clean {
+                Some(prof) => Ok(format!(
+                    "已保存并在运行中的沙箱 [{box_name}] 即时应用 Chrome Profile [{prof}]（原生 Win32 覆盖 {targets_str}，不影响宿主机）。"
+                )),
+                None => Ok(format!(
+                    "已清除绑定并在运行中的沙箱 [{box_name}] 即时恢复默认 Chrome（覆盖 {targets_str}）。"
+                )),
+            }
+        }
+        BoxPidProbe::Stopped => match prof_clean {
+            Some(prof) => Ok(format!(
+                "已保存沙箱 [{box_name}] → Chrome Profile [{prof}]。该沙盒当前未运行，将在下次启动任意 Agent 时自动生效（零冷启弹窗）。"
+            )),
+            None => Ok(format!(
+                "已清除沙箱 [{box_name}] 的 Chrome Profile 绑定配置；下次启动时将使用默认 Chrome。"
+            )),
+        },
+        BoxPidProbe::Unknown(err) => Err(format!("无法确认沙盒运行状态（{err}），未应用 Chrome 绑定。")),
+    }
 }
 
 pub fn apply_box_chrome_profile_smart(
@@ -1587,55 +4724,60 @@ pub fn apply_box_chrome_profile_smart(
     box_name: &str,
     profile_dir: Option<&str>,
 ) -> Result<String, String> {
-    let chrome = cfg.chrome_exe.trim();
-    if chrome.is_empty() || !Path::new(chrome).exists() {
-        return Err(format!("找不到 Chrome 可执行文件: {chrome}"));
-    }
+    apply_box_chrome_profile_smart_with_ops(cfg, box_name, profile_dir, &RealStartExeOps)
+}
 
-    let prof_clean = profile_dir.map(str::trim).filter(|s| !s.is_empty());
-    let is_running = get_box_running_pid_count(cfg, box_name) > 0;
-
-    if is_running {
-        let targets = spawn_in_box_chrome_profile_apply(cfg, box_name)?;
-        let targets_str = targets.join(", ");
-        match prof_clean {
-            Some(prof) => Ok(format!(
-                "已保存并在运行中的沙箱 [{box_name}] 即时应用 Chrome Profile [{prof}]（原生 Win32 覆盖 {targets_str}，不影响宿主机）。"
-            )),
-            None => Ok(format!(
-                "已清除绑定并在运行中的沙箱 [{box_name}] 即时恢复默认 Chrome（覆盖 {targets_str}）。"
-            )),
-        }
-    } else {
-        match prof_clean {
-            Some(prof) => Ok(format!(
-                "已保存沙箱 [{box_name}] → Chrome Profile [{prof}]。该沙箱当前未运行，将在下次启动任意 Agent 时自动生效（零冷启弹窗）。"
-            )),
-            None => Ok(format!(
-                "已清除沙箱 [{box_name}] 的 Chrome Profile 绑定配置；下次启动时将使用默认 Chrome。"
-            )),
-        }
+pub fn is_safe_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) || trimmed.len() <= 8 {
+        return false;
     }
+    !trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                '&' | '|' | '^' | '<' | '>' | '%' | '"' | '!' | '(' | ')' | ';' | '`' | '\'' | '\\'
+            )
+    })
 }
 
 pub fn test_box_chrome_breakout(cfg: &AppConfig, box_name: &str, url: &str) -> Result<(), String> {
+    if !is_valid_box_name(box_name) {
+        return Err(format!("非法沙盒名称: {box_name}"));
+    }
+    let trimmed_url = url.trim();
+    if !is_safe_http_url(trimmed_url) {
+        return Err("测试链接必须是合法的 http:// 或 https:// URL，且不能包含控制字符或命令行元字符。".to_string());
+    }
     let start_exe = cfg.start_exe();
-    if !start_exe.exists() {
+    if !start_exe.is_file() {
         return Err(format!("找不到 Start.exe: {}", start_exe.display()));
     }
-    if get_box_running_pid_count(cfg, box_name) == 0 {
-        return Err(format!(
-            "沙箱 [{box_name}] 当前未运行。请先在首页启动该沙箱中的任意工具（启动时会自动应用 Chrome Profile 绑定），再点击测试。"
-        ));
+    match probe_box_pids(cfg, box_name) {
+        BoxPidProbe::Running { .. } => {}
+        BoxPidProbe::Stopped => {
+            return Err(format!(
+                "沙箱 [{box_name}] 当前未运行。请先在首页启动该沙箱中的任意工具（启动时会自动应用 Chrome Profile 绑定），再点击测试。"
+            ));
+        }
+        BoxPidProbe::Unknown(err) => {
+            return Err(format!(
+                "无法确认沙箱 [{box_name}] 运行状态（{err}），无法触发测试链接。"
+            ));
+        }
     }
+    let self_exe =
+        std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
     Command::new(&start_exe)
         .args([
             format!("/box:{box_name}"),
-            "cmd.exe".to_string(),
-            "/c".to_string(),
-            "start".to_string(),
-            "".to_string(),
-            url.to_string(),
+            self_exe.to_string_lossy().into_owned(),
+            "--action".to_string(),
+            "open-url-in-box".to_string(),
+            "--url".to_string(),
+            trimmed_url.to_string(),
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
@@ -1643,15 +4785,716 @@ pub fn test_box_chrome_breakout(cfg: &AppConfig, box_name: &str, url: &str) -> R
     Ok(())
 }
 
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn decode_base64_utf8(input: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b' ' | b'\r' | b'\n' | b'\t' => continue,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn normalize_proxy_endpoint(raw: &str, default_scheme: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '`'))
+    {
+        return None;
+    }
+    if t.contains("://") {
+        Some(t.to_string())
+    } else {
+        Some(format!("{default_scheme}://{t}"))
+    }
+}
+
+/// Converts Windows WinINET (`ProxyEnable` + `ProxyServer`) into `(http_proxy, https_proxy, all_proxy)`
+/// URLs suitable for Rust/Node CLI tools (`codex`, `claude`, `gemini`) when the local unified relay is offline.
+pub fn parse_wininet_proxy_for_env(enable: u32, server: &str) -> Option<(String, String, String)> {
+    if enable == 0 {
+        return None;
+    }
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') {
+        let url = normalize_proxy_endpoint(trimmed, "http")?;
+        return Some((url.clone(), url.clone(), url));
+    }
+    let mut http_p: Option<String> = None;
+    let mut https_p: Option<String> = None;
+    let mut socks_p: Option<String> = None;
+    for part in trimmed.split(';') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        match k.trim().to_ascii_lowercase().as_str() {
+            "http" => http_p = normalize_proxy_endpoint(v, "http"),
+            "https" => https_p = normalize_proxy_endpoint(v, "http"),
+            "socks" => socks_p = normalize_proxy_endpoint(v, "socks5"),
+            _ => {}
+        }
+    }
+    let any = https_p
+        .clone()
+        .or_else(|| http_p.clone())
+        .or_else(|| socks_p.clone())?;
+    let http_url = http_p.unwrap_or_else(|| any.clone());
+    let https_url = https_p.unwrap_or_else(|| http_url.clone());
+    let all_url = socks_p.unwrap_or_else(|| https_url.clone());
+    Some((http_url, https_url, all_url))
+}
+
+fn resolve_effective_cli_proxy_urls(
+    active_relay: Option<u16>,
+    fallback_enable: u32,
+    fallback_server: &str,
+) -> Option<(String, String, String)> {
+    if let Some(port) = active_relay.filter(|&p| p > 0) {
+        let url = format!("http://127.0.0.1:{port}");
+        return Some((url.clone(), url.clone(), url));
+    }
+    parse_wininet_proxy_for_env(fallback_enable, fallback_server)
+}
+
+const INET_SETTINGS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+const ENV_KEY: &str = "Environment";
+const AGENTBOX_PROXY_KEY: &str = r"Software\AgentBox";
+const MANAGED_PROXY_ACTIVE_VAL: &str = "ManagedRelayActive";
+const MANAGED_PROXY_PORT_VAL: &str = "ManagedRelayPort";
+const RELAY_BYPASS_WININET: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
+const RELAY_BYPASS_ENV: &str = "localhost,127.0.0.1,::1";
+
+pub fn electron_relay_args(relay_port: Option<u16>) -> Vec<String> {
+    match relay_port {
+        Some(port) if port > 0 => vec![
+            format!("--proxy-server=http://127.0.0.1:{port}"),
+            "--proxy-bypass-list=localhost;127.0.0.1;[::1]".to_string(),
+            "--disable-quic".to_string(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn is_configured_relay_val(val: &str, configured_port: u16) -> bool {
+    if configured_port == 0 {
+        return false;
+    }
+    let trimmed = val.trim().trim_end_matches('/');
+    let host_port = format!("127.0.0.1:{configured_port}");
+    let http_url = format!("http://{host_port}");
+    trimmed.eq_ignore_ascii_case(&host_port) || trimmed.eq_ignore_ascii_case(&http_url)
+}
+
+pub fn apply_relay_proxy_with_guard(
+    in_sandbox: bool,
+    relay_port: Option<u16>,
+    configured_relay_port: u16,
+    fallback_enable: u32,
+    fallback_server: &str,
+    fallback_override: &str,
+) -> Result<(), String> {
+    if !in_sandbox {
+        return Err("拒绝在宿主机进程修改代理注册表".to_string());
+    }
+    if let Some(port) = relay_port.filter(|&p| p > 0) {
+        let server = format!("127.0.0.1:{port}");
+        let proxy_url = format!("http://{server}");
+        winapi::set_hkcu_named_dword(INET_SETTINGS_KEY, "ProxyEnable", 1)?;
+        winapi::set_hkcu_named_str(INET_SETTINGS_KEY, "ProxyServer", &server)?;
+        winapi::set_hkcu_named_str(INET_SETTINGS_KEY, "ProxyOverride", RELAY_BYPASS_WININET)?;
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            winapi::set_hkcu_named_str(ENV_KEY, key, &proxy_url)?;
+        }
+        winapi::set_hkcu_named_str(ENV_KEY, "NO_PROXY", RELAY_BYPASS_ENV)?;
+        winapi::set_hkcu_named_dword(AGENTBOX_PROXY_KEY, MANAGED_PROXY_ACTIVE_VAL, 1)?;
+        winapi::set_hkcu_named_dword(AGENTBOX_PROXY_KEY, MANAGED_PROXY_PORT_VAL, port as u32)?;
+        return Ok(());
+    }
+
+    // Relay is offline or disabled: if AgentBox ever managed this sandbox's proxy (or current value points to our relay),
+    // continuously resync WinINET to the host's latest proxy settings so the sandbox never gets stuck on stale snapshots.
+    let target_port = if configured_relay_port > 0 {
+        configured_relay_port
+    } else {
+        17890
+    };
+    let prev_managed_port = winapi::read_hkcu_named_dword(AGENTBOX_PROXY_KEY, MANAGED_PROXY_PORT_VAL)
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(0);
+    let was_managed =
+        winapi::read_hkcu_named_dword(AGENTBOX_PROXY_KEY, MANAGED_PROXY_ACTIVE_VAL) == Some(1);
+    let matches_relay = winapi::read_hkcu_named_str(INET_SETTINGS_KEY, "ProxyServer")
+        .map(|s| {
+            is_configured_relay_val(&s, target_port)
+                || (prev_managed_port > 0 && is_configured_relay_val(&s, prev_managed_port))
+        })
+        .unwrap_or(false);
+
+    if was_managed || matches_relay {
+        winapi::set_hkcu_named_dword(INET_SETTINGS_KEY, "ProxyEnable", fallback_enable)?;
+        if !fallback_server.trim().is_empty() {
+            winapi::set_hkcu_named_str(
+                INET_SETTINGS_KEY,
+                "ProxyServer",
+                fallback_server.trim(),
+            )?;
+        } else {
+            winapi::set_hkcu_named_str(INET_SETTINGS_KEY, "ProxyServer", "")?;
+        }
+        winapi::set_hkcu_named_str(
+            INET_SETTINGS_KEY,
+            "ProxyOverride",
+            fallback_override.trim(),
+        )?;
+        let _ = winapi::set_hkcu_named_dword(AGENTBOX_PROXY_KEY, MANAGED_PROXY_ACTIVE_VAL, 1);
+    }
+
+    let mut cleared_env = false;
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        if let Some(val) = winapi::read_hkcu_named_str(ENV_KEY, key) {
+            if is_configured_relay_val(&val, target_port)
+                || (prev_managed_port > 0 && is_configured_relay_val(&val, prev_managed_port))
+            {
+                winapi::delete_hkcu_value(ENV_KEY, key)?;
+                cleared_env = true;
+            }
+        }
+    }
+    if cleared_env {
+        if let Some(no_p) = winapi::read_hkcu_named_str(ENV_KEY, "NO_PROXY") {
+            if no_p.trim().eq_ignore_ascii_case(RELAY_BYPASS_ENV) {
+                winapi::delete_hkcu_value(ENV_KEY, "NO_PROXY")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies or clears local relay proxy settings inside the sandbox's virtualized registry hive.
+/// Must ONLY execute inside a Sandboxie process so the host registry is never modified.
+pub fn apply_relay_proxy_in_current_process(
+    relay_port: Option<u16>,
+    configured_relay_port: u16,
+    fallback_enable: u32,
+    fallback_server: &str,
+    fallback_override: &str,
+) -> Result<(), String> {
+    apply_relay_proxy_with_guard(
+        winapi::is_in_sandbox(),
+        relay_port,
+        configured_relay_port,
+        fallback_enable,
+        fallback_server,
+        fallback_override,
+    )
+}
+
+/// Escapes all 5 PowerShell single-quote string delimiters (`'`, `‘`, `’`, `‚`, `‛`)
+/// and strips NUL bytes so arbitrary directory/file paths cannot break out of `'...'`.
+pub fn escape_ps_single_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\0' => {}
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                out.push(ch);
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn build_powershell_encoded_command_with_proxy(
+    box_name: &str,
+    short_tag: &str,
+    workdir: &Path,
+    cli_exe: &Path,
+    proxy_urls: Option<&(String, String, String)>,
+) -> String {
+    let box_esc = escape_ps_single_quoted(box_name);
+    let tag_esc = escape_ps_single_quoted(short_tag);
+    let workdir_esc = escape_ps_single_quoted(&workdir.to_string_lossy());
+    let cli_esc = escape_ps_single_quoted(&cli_exe.to_string_lossy());
+    let proxy_prefix = match proxy_urls {
+        Some((http_p, https_p, all_p)) => format!(
+            "$env:HTTP_PROXY='{}'; $env:HTTPS_PROXY='{}'; $env:ALL_PROXY='{}'; $env:NO_PROXY='{RELAY_BYPASS_ENV}'; ",
+            escape_ps_single_quoted(http_p),
+            escape_ps_single_quoted(https_p),
+            escape_ps_single_quoted(all_p),
+        ),
+        None => String::new(),
+    };
+    let ps_cmd = format!(
+        "{proxy_prefix}$Host.UI.RawUI.WindowTitle = '[{box_esc}] {tag_esc}'; Set-Location -LiteralPath '{workdir_esc}'; & '{cli_esc}'"
+    );
+    let mut utf16le = Vec::with_capacity(ps_cmd.len() * 2);
+    for unit in ps_cmd.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_base64(&utf16le)
+}
+
+#[cfg(test)]
+pub fn build_powershell_encoded_command(
+    box_name: &str,
+    short_tag: &str,
+    workdir: &Path,
+    cli_exe: &Path,
+    relay_port: Option<u16>,
+) -> String {
+    let proxy_urls = resolve_effective_cli_proxy_urls(relay_port, 0, "");
+    build_powershell_encoded_command_with_proxy(
+        box_name,
+        short_tag,
+        workdir,
+        cli_exe,
+        proxy_urls.as_ref(),
+    )
+}
+
+pub fn build_powershell_codex_login_command_with_context(
+    box_name: &str,
+    workdir: &Path,
+    cli_exe: &Path,
+    proxy_urls: Option<&(String, String, String)>,
+    chrome_profile: Option<&str>,
+) -> String {
+    let box_esc = escape_ps_single_quoted(box_name);
+    let workdir_esc = escape_ps_single_quoted(&workdir.to_string_lossy());
+    let cli_esc = escape_ps_single_quoted(&cli_exe.to_string_lossy());
+    let proxy_prefix = match proxy_urls {
+        Some((http_p, https_p, all_p)) => format!(
+            "$env:HTTP_PROXY='{}'; $env:HTTPS_PROXY='{}'; $env:ALL_PROXY='{}'; $env:NO_PROXY='{RELAY_BYPASS_ENV}'; ",
+            escape_ps_single_quoted(http_p),
+            escape_ps_single_quoted(https_p),
+            escape_ps_single_quoted(all_p),
+        ),
+        None => String::new(),
+    };
+    let proxy_note = match proxy_urls {
+        Some((_, https_p, _)) => format!("代理: {}", escape_ps_single_quoted(https_p)),
+        None => "代理: 直连".to_string(),
+    };
+    let chrome_note = match chrome_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => format!("绑定浏览器: Chrome ({})", escape_ps_single_quoted(p)),
+        None => "绑定浏览器: 系统默认 Chrome".to_string(),
+    };
+    let ps_cmd = format!(
+        "{proxy_prefix}$Host.UI.RawUI.WindowTitle = '[{box_esc}] GPT 独立登录 (codex login)'; Set-Location -LiteralPath '{workdir_esc}'; Write-Host '正在沙盒 [{box_esc}] 内发起独立 GPT/Codex OAuth 登录（{chrome_note} · {proxy_note}）' -ForegroundColor Cyan; Write-Host '提示：若需使用其他账号/无痕窗口登录，可直接复制下方 auth.openai.com 链接到目标浏览器打开，回调 localhost:1455 仍会自动写入本沙盒。' -ForegroundColor DarkGray; & '{cli_esc}' login"
+    );
+    let mut utf16le = Vec::with_capacity(ps_cmd.len() * 2);
+    for unit in ps_cmd.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_base64(&utf16le)
+}
+
+#[cfg(test)]
+pub fn build_powershell_codex_login_command(
+    box_name: &str,
+    workdir: &Path,
+    cli_exe: &Path,
+    relay_port: Option<u16>,
+) -> String {
+    let proxy_urls = resolve_effective_cli_proxy_urls(relay_port, 0, "");
+    build_powershell_codex_login_command_with_context(
+        box_name,
+        workdir,
+        cli_exe,
+        proxy_urls.as_ref(),
+        None,
+    )
+}
+
+pub const PREPARE_EXIT_OK: u8 = 0;
+pub const PREPARE_PARTIAL_BASE: u8 = 100;
+pub const PREPARE_BIT_RELAY_FAILED: u8 = 1 << 0;
+pub const PREPARE_BIT_CHROME_FAILED: u8 = 1 << 1;
+pub const PREPARE_BIT_WINCRED_FAILED: u8 = 1 << 2;
+pub const PREPARE_EXIT_LAUNCH_FAILED: u8 = 108;
+pub const PREPARE_EXIT_NOT_IN_SANDBOX: u8 = 109;
+
+#[derive(Debug, Clone, Default)]
+pub struct PrepareBoxRequest {
+    pub apply_relay: bool,
+    pub relay_port: Option<u16>,
+    pub configured_relay_port: u16,
+    pub fallback_enable: u32,
+    pub fallback_server: String,
+    pub fallback_override: String,
+    pub apply_chrome: bool,
+    pub chrome_exe: String,
+    pub chrome_profile: Option<String>,
+    pub progids: Vec<String>,
+    pub clear_wincred: bool,
+    pub clear_openai_wincred: bool,
+    pub clear_openai_auth_files: bool,
+    pub launch_exe: Option<String>,
+    pub launch_args: Vec<String>,
+    pub theme_vbs: Option<String>,
+}
+
+fn apply_or_scrub_relay_env(cmd: &mut Command, req: &PrepareBoxRequest) {
+    if let Some(port) = req.relay_port.filter(|&p| p > 0) {
+        apply_relay_env_to_command(cmd, Some(port));
+    } else if req.apply_relay {
+        if let Some((http_p, https_p, all_p)) =
+            parse_wininet_proxy_for_env(req.fallback_enable, &req.fallback_server)
+        {
+            cmd.env("HTTP_PROXY", &http_p)
+                .env("HTTPS_PROXY", &https_p)
+                .env("ALL_PROXY", &all_p)
+                .env("NO_PROXY", RELAY_BYPASS_ENV);
+            return;
+        }
+        let target_port = if req.configured_relay_port > 0 {
+            req.configured_relay_port
+        } else {
+            17890
+        };
+        let mut removed_any = false;
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            if let Ok(val) = std::env::var(key) {
+                if is_configured_relay_val(&val, target_port) {
+                    cmd.env_remove(key);
+                    removed_any = true;
+                }
+            }
+        }
+        if removed_any {
+            if let Ok(no_p) = std::env::var("NO_PROXY") {
+                if no_p.trim().eq_ignore_ascii_case(RELAY_BYPASS_ENV) {
+                    cmd.env_remove("NO_PROXY");
+                }
+            }
+        }
+    }
+}
+
+pub fn prepare_box_with_guard(in_sandbox: bool, req: &PrepareBoxRequest) -> u8 {
+    if !in_sandbox {
+        return PREPARE_EXIT_NOT_IN_SANDBOX;
+    }
+
+    let mut warn_bits: u8 = 0;
+    if req.apply_relay
+        && apply_relay_proxy_with_guard(
+            true,
+            req.relay_port,
+            req.configured_relay_port,
+            req.fallback_enable,
+            &req.fallback_server,
+            &req.fallback_override,
+        )
+        .is_err()
+    {
+        warn_bits |= PREPARE_BIT_RELAY_FAILED;
+    }
+
+    if req.apply_chrome
+        && apply_chrome_profile_in_current_process(
+            &req.chrome_exe,
+            req.chrome_profile.as_deref(),
+            &req.progids,
+        )
+        .is_err()
+    {
+        warn_bits |= PREPARE_BIT_CHROME_FAILED;
+    }
+
+    if req.clear_wincred && winapi::tombstone_antigravity_wincred_in_sandbox().is_err() {
+        warn_bits |= PREPARE_BIT_WINCRED_FAILED;
+    }
+    if req.clear_openai_wincred && winapi::tombstone_openai_wincred_in_sandbox().is_err() {
+        warn_bits |= PREPARE_BIT_WINCRED_FAILED;
+    }
+
+    if req.clear_openai_auth_files {
+        let user_home = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty());
+        match user_home {
+            Some(home) => {
+                if tombstone_openai_auth_files_with_guard(true, &home).is_err() {
+                    warn_bits |= PREPARE_BIT_WINCRED_FAILED;
+                }
+            }
+            None => {
+                warn_bits |= PREPARE_BIT_WINCRED_FAILED;
+            }
+        }
+    }
+
+    if let Some(ref launch_exe) = req.launch_exe {
+        let exe_trimmed = launch_exe.trim();
+        if !exe_trimmed.is_empty() {
+            let mut cmd = Command::new(exe_trimmed);
+            cmd.args(&req.launch_args);
+            apply_or_scrub_relay_env(&mut cmd, req);
+            if cmd.spawn().is_err() {
+                return PREPARE_EXIT_LAUNCH_FAILED;
+            }
+            if let Some(ref vbs) = req.theme_vbs {
+                let vbs_trimmed = vbs.trim();
+                if !vbs_trimmed.is_empty() && Path::new(vbs_trimmed).exists() {
+                    let _ = Command::new("wscript.exe")
+                        .arg(vbs_trimmed)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
+            }
+        }
+    }
+
+    if warn_bits == 0 {
+        PREPARE_EXIT_OK
+    } else {
+        PREPARE_PARTIAL_BASE + warn_bits
+    }
+}
+
+pub fn prepare_box_in_current_process(req: &PrepareBoxRequest) -> u8 {
+    prepare_box_with_guard(winapi::is_in_sandbox(), req)
+}
+
+fn spawn_in_box_prepare(
+    cfg: &AppConfig,
+    box_name: &str,
+    req: &PrepareBoxRequest,
+    timeout_ms: u64,
+) -> Result<u8, String> {
+    if !is_valid_box_name(box_name) {
+        return Err(format!("非法沙盒名称: {box_name}"));
+    }
+    let start_exe = cfg.start_exe();
+    if !start_exe.is_file() {
+        return Err(format!("找不到 Start.exe: {}", start_exe.display()));
+    }
+    let self_exe =
+        std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+
+    let mut args = vec![
+        format!("/box:{box_name}"),
+        "/wait".to_string(),
+        self_exe.to_string_lossy().into_owned(),
+        "--action".to_string(),
+        "prepare-box-in-box".to_string(),
+        "--box".to_string(),
+        box_name.to_string(),
+    ];
+
+    if req.apply_relay {
+        args.push("--apply-relay".to_string());
+        args.push("--relay-port".to_string());
+        args.push(req.relay_port.unwrap_or(0).to_string());
+        args.push("--configured-relay-port".to_string());
+        args.push(req.configured_relay_port.to_string());
+        args.push("--fallback-enable".to_string());
+        args.push(req.fallback_enable.to_string());
+        if !req.fallback_server.is_empty() {
+            args.push("--fallback-server".to_string());
+            args.push(req.fallback_server.clone());
+        }
+        if !req.fallback_override.is_empty() {
+            args.push("--fallback-override".to_string());
+            args.push(req.fallback_override.clone());
+        }
+    }
+
+    if req.apply_chrome {
+        args.push("--apply-chrome".to_string());
+        args.push("--chrome-b64".to_string());
+        args.push(encode_base64(req.chrome_exe.as_bytes()));
+        if let Some(ref prof) = req.chrome_profile {
+            let p = prof.trim();
+            if !p.is_empty() {
+                args.push("--profile-b64".to_string());
+                args.push(encode_base64(p.as_bytes()));
+            }
+        }
+        if !req.progids.is_empty() {
+            args.push("--progids".to_string());
+            args.push(req.progids.join(","));
+        }
+    }
+
+    if req.clear_wincred {
+        args.push("--clear-wincred".to_string());
+    }
+    if req.clear_openai_wincred {
+        args.push("--clear-openai-wincred".to_string());
+    }
+    if req.clear_openai_auth_files {
+        args.push("--clear-openai-auth-files".to_string());
+    }
+
+    if let Some(ref launch_exe) = req.launch_exe {
+        let exe_trimmed = launch_exe.trim();
+        if !exe_trimmed.is_empty() {
+            args.push("--launch-exe".to_string());
+            args.push(exe_trimmed.to_string());
+            if let Some(ref vbs) = req.theme_vbs {
+                let v = vbs.trim();
+                if !v.is_empty() {
+                    args.push("--theme-vbs".to_string());
+                    args.push(v.to_string());
+                }
+            }
+            if !req.launch_args.is_empty() {
+                args.push("--".to_string());
+                args.extend(req.launch_args.iter().cloned());
+            }
+        }
+    }
+
+    let mut child = Command::new(&start_exe)
+        .args(&args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("在沙箱 [{box_name}] 内拉起预置启动器失败: {e}"))?;
+
+    let code = wait_for_in_box_worker_code(&mut child, box_name, "沙盒预置启动器", timeout_ms)?
+        .unwrap_or(-1);
+
+    if code == PREPARE_EXIT_OK as i32 {
+        Ok(0)
+    } else if code >= PREPARE_PARTIAL_BASE as i32 && code <= (PREPARE_PARTIAL_BASE + 7) as i32 {
+        Ok((code - PREPARE_PARTIAL_BASE as i32) as u8)
+    } else if code == PREPARE_EXIT_LAUNCH_FAILED as i32 {
+        Err(format!("在沙箱 [{box_name}] 内启动目标程序失败。"))
+    } else if code == PREPARE_EXIT_NOT_IN_SANDBOX as i32 {
+        Err(format!("安全保护：沙箱 [{box_name}] 预置启动器未处于沙盒环境，已中止。"))
+    } else {
+        Err(format!(
+            "沙箱 [{box_name}] 内预置启动器执行失败 (退出码: {code})。"
+        ))
+    }
+}
+
+pub fn build_electron_gui_target_args(use_cdp: bool, active_relay: Option<u16>) -> Vec<String> {
+    let mut args = vec!["--no-sandbox".to_string()];
+    if use_cdp {
+        args.push("--remote-debugging-port=0".to_string());
+    }
+    args.extend(electron_relay_args(active_relay));
+    args
+}
+
+pub fn build_electron_gui_start_args(
+    box_name: &str,
+    exe_path: &Path,
+    use_cdp: bool,
+    active_relay: Option<u16>,
+) -> Vec<String> {
+    let mut args = vec![
+        format!("/box:{box_name}"),
+        exe_path.to_string_lossy().into_owned(),
+    ];
+    args.extend(build_electron_gui_target_args(use_cdp, active_relay));
+    args
+}
+
+fn apply_relay_env_to_command(cmd: &mut Command, active_relay: Option<u16>) {
+    if let Some(port) = active_relay {
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        cmd.env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("NO_PROXY", RELAY_BYPASS_ENV);
+    }
+}
+
 /// Launches any configured target (`ag_agent`, `ag_ide`, `cursor`, `windsurf`, `claude_cli`, `codex_cli`, `gemini_cli`)
 /// inside `box_name` via Sandboxie `Start.exe`.
+fn should_clear_openai_wincred_on_launch(
+    cfg: &AppConfig,
+    box_name: &str,
+    box_user: &Path,
+    is_gpt_target: bool,
+    bound_codex_profile: Option<&str>,
+) -> bool {
+    if box_user.join(OPENAI_WINCRED_TOMBSTONE_MARKER_FILE).is_file() {
+        return false;
+    }
+    if is_gpt_target {
+        return bound_codex_profile.is_some()
+            || agents::probe_preset_account("codex", box_user).is_none();
+    }
+    cfg.is_agent_enabled("codex")
+        && check_open_credentials_error(cfg, box_name).is_none()
+        && (bound_codex_profile.is_some()
+            || (agents::probe_preset_account("codex", box_user).is_none()
+                && box_has_codex_auth_write_isolation_rule(cfg, box_name)))
+}
+
+fn should_clear_openai_auth_files_on_launch(
+    box_user: &Path,
+    is_gpt_target: bool,
+    bound_codex_profile: Option<&str>,
+) -> bool {
+    is_gpt_target
+        && bound_codex_profile.is_none()
+        && !box_user.join(OPENAI_AUTH_FILES_TOMBSTONE_MARKER_FILE).is_file()
+        && agents::probe_preset_account("codex", box_user).is_none()
+}
+
 pub fn launch_target_in_box(
     cfg: &AppConfig,
     box_name: &str,
     target_id: &str,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
+    if !is_valid_box_name(box_name) {
+        return Err(format!("非法沙盒名称: {box_name}"));
+    }
     let start_exe = cfg.start_exe();
-    if !start_exe.exists() {
+    if !start_exe.is_file() {
         return Err(format!("找不到 Start.exe: {}", start_exe.display()));
     }
 
@@ -1664,80 +5507,689 @@ pub fn launch_target_in_box(
         )
     })?;
 
-    match spec.kind {
+    if matches!(spec.kind, TargetKind::ElectronGui { .. }) {
+        let running = get_box_running_state(cfg, box_name);
+        if let Some(err) = running.probe_error {
+            return Err(format!(
+                "无法确认沙箱 [{box_name}] 的运行状态（{err}），已阻止启动以防意外双开。"
+            ));
+        }
+        if running.get(target_id).running {
+            return Err(format!(
+                "沙箱 [{box_name}] 中已在运行 {}，无需重复启动。",
+                spec.label
+            ));
+        }
+    }
+
+    let active_relay = cfg.active_relay_port();
+    let box_data_dir = resolve_box_data_dir_best_effort(cfg, box_name);
+    let box_user = box_data_dir.join(r"user\current");
+
+    let apply_relay =
+        cfg.local_relay_port > 0 && (cfg.enable_local_relay || box_data_dir.join("RegHive").is_file());
+    let chrome = cfg.chrome_exe.trim();
+    let apply_chrome = is_safe_exe_path_str(chrome) && Path::new(chrome).is_file();
+
+    let mut isolation_failed = false;
+    let mut preflight_warns: Vec<String> = Vec::new();
+    let want_wincred = (target_id == "ag_agent" || target_id == "ag_ide")
+        && !box_user.join(WINCRED_TOMBSTONE_MARKER_FILE).is_file()
+        && agents::probe_preset_account("antigravity", &box_user).is_none();
+    let clear_wincred = if want_wincred {
+        if let Some(err) = check_open_credentials_error(cfg, box_name) {
+            preflight_warns.push(format!("WinCred 隔断提示: {err}"));
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+
+    let is_gpt_target = target_id == "gpt_desktop" || target_id == "codex_cli";
+    if is_gpt_target {
+        if let Some(err) = check_gpt_auth_isolation_error(cfg, box_name) {
+            return Err(err);
+        }
+    }
+
+    let bound_codex_profile = cfg
+        .get_box_codex_auth_profile(box_name)
+        .map(|s| s.to_string());
+    if let Some(ref binding) = bound_codex_profile {
+        if let Err(err) = apply_codex_auth_profile_to_box(cfg, box_name, Some(binding)) {
+            if is_gpt_target {
+                return Err(format!("应用沙盒绑定的 Codex 认证档案失败：{err}"));
+            }
+            preflight_warns.push(format!("Codex 认证档案同步失败: {err}"));
+        }
+        let shared_peers = find_codex_profile_shared_peers(cfg, binding, Some(box_name), false);
+        if !shared_peers.is_empty() {
+            preflight_warns.push(format!(
+                "Codex 认证 [{binding}] 与 {} 共用，并发刷新 OAuth Token 可能互踢",
+                shared_peers.join("、")
+            ));
+        }
+    }
+
+    let clear_openai_wincred = should_clear_openai_wincred_on_launch(
+        cfg,
+        box_name,
+        &box_user,
+        is_gpt_target,
+        bound_codex_profile.as_deref(),
+    );
+    let clear_openai_auth_files = should_clear_openai_auth_files_on_launch(
+        &box_user,
+        is_gpt_target,
+        bound_codex_profile.as_deref(),
+    );
+
+    let (launch_exe, launch_args, theme_vbs, is_gui) = match spec.kind {
         TargetKind::ElectronGui { supports_cdp_theme } => {
-            let running = get_box_running_state(cfg, box_name);
-            if running.get(target_id).running {
-                return Err(format!(
-                    "沙箱 [{box_name}] 中已在运行 {}，无需重复启动。",
-                    spec.label
-                ));
-            }
-
-            let mut args = vec![
-                format!("/box:{box_name}"),
-                exe_path.to_string_lossy().into_owned(),
-                "--no-sandbox".to_string(),
-            ];
             let use_cdp = supports_cdp_theme && cfg.enable_cdp_theme_daemon;
-            if use_cdp {
-                args.push("--remote-debugging-port=0".to_string());
-            }
-
-            Command::new(&start_exe)
-                .args(&args)
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .map_err(|e| format!("启动 {} 失败: {e}", spec.label))?;
-
-            if use_cdp {
-                let theme_vbs = Path::new(&cfg.user_home)
+            let theme_vbs = if use_cdp {
+                let p = Path::new(&cfg.user_home)
                     .join(r".gemini\antigravity\theme-patch\AntigravityThemeDaemon.vbs");
-                if theme_vbs.exists() {
-                    let _ = Command::new(&start_exe)
-                        .args([
-                            format!("/box:{box_name}"),
-                            "wscript.exe".to_string(),
-                            theme_vbs.to_string_lossy().into_owned(),
-                        ])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn();
+                if p.exists() {
+                    Some(p.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (
+                exe_path.to_string_lossy().into_owned(),
+                build_electron_gui_target_args(use_cdp, active_relay),
+                theme_vbs,
+                true,
+            )
+        }
+        TargetKind::TerminalCli => {
+            let workdir = cfg.default_cli_workdir();
+            let (fb_enable, fb_server) = if active_relay.is_none() {
+                winapi::read_host_inet_proxy()
+            } else {
+                (0, String::new())
+            };
+            let cli_proxy = resolve_effective_cli_proxy_urls(active_relay, fb_enable, &fb_server);
+            let encoded = build_powershell_encoded_command_with_proxy(
+                box_name,
+                spec.short_tag,
+                &workdir,
+                &exe_path,
+                cli_proxy.as_ref(),
+            );
+            (
+                "powershell.exe".to_string(),
+                vec![
+                    "-NoExit".to_string(),
+                    "-EncodedCommand".to_string(),
+                    encoded,
+                ],
+                None,
+                false,
+            )
+        }
+    };
+
+    if apply_relay || apply_chrome || clear_wincred || clear_openai_wincred || clear_openai_auth_files
+    {
+        let (fb_enable, fb_server) = if apply_relay {
+            winapi::read_host_inet_proxy()
+        } else {
+            (0, String::new())
+        };
+        let fb_override = if apply_relay {
+            winapi::read_host_inet_proxy_override()
+        } else {
+            String::new()
+        };
+        let progids = if apply_chrome {
+            chrome_profile_target_progids(&winapi::detect_url_progids())
+        } else {
+            Vec::new()
+        };
+
+        let req = PrepareBoxRequest {
+            apply_relay,
+            relay_port: active_relay,
+            configured_relay_port: cfg.local_relay_port,
+            fallback_enable: fb_enable,
+            fallback_server: fb_server,
+            fallback_override: fb_override,
+            apply_chrome,
+            chrome_exe: chrome.to_string(),
+            chrome_profile: cfg.get_box_chrome_profile(box_name).map(|s| s.to_string()),
+            progids,
+            clear_wincred,
+            clear_openai_wincred,
+            clear_openai_auth_files,
+            launch_exe: Some(launch_exe),
+            launch_args,
+            theme_vbs,
+        };
+
+        let warn_bits = spawn_in_box_prepare(cfg, box_name, &req, 6000)?;
+        if (warn_bits & PREPARE_BIT_RELAY_FAILED) != 0 {
+            preflight_warns.push("中继代理写入失败".to_string());
+        }
+        if (warn_bits & PREPARE_BIT_CHROME_FAILED) != 0 {
+            preflight_warns.push("Chrome Profile 预写入失败".to_string());
+        }
+        if clear_wincred || clear_openai_wincred || clear_openai_auth_files {
+            if (warn_bits & PREPARE_BIT_WINCRED_FAILED) != 0 {
+                isolation_failed = true;
+                preflight_warns.push("凭据/登录态隔断写入失败".to_string());
+            } else {
+                if clear_wincred {
+                    write_wincred_tombstone_marker(&box_user);
+                }
+                if clear_openai_wincred {
+                    write_openai_wincred_tombstone_marker(&box_user);
+                }
+                if clear_openai_auth_files {
+                    write_openai_auth_files_tombstone_marker(&box_user);
                 }
             }
         }
-        TargetKind::TerminalCli => {
-            let workdir = cfg
-                .default_cli_workdir()
-                .to_string_lossy()
-                .replace('\'', "''");
-            let cli_escaped = exe_path.to_string_lossy().replace('\'', "''");
-            let ps_cmd = format!(
-                "$Host.UI.RawUI.WindowTitle = '[{}] {}'; Set-Location -LiteralPath '{}'; & '{}'",
-                box_name, spec.short_tag, workdir, cli_escaped
-            );
+    } else if is_gui {
+        let mut cmd = Command::new(&start_exe);
+        cmd.arg(format!("/box:{box_name}"))
+            .arg(&launch_exe)
+            .args(&launch_args)
+            .creation_flags(CREATE_NO_WINDOW);
+        apply_relay_env_to_command(&mut cmd, active_relay);
+        cmd.spawn()
+            .map_err(|e| format!("启动 {} 失败: {e}", spec.label))?;
 
-            Command::new(&start_exe)
+        if let Some(ref vbs) = theme_vbs {
+            let _ = Command::new(&start_exe)
                 .args([
                     format!("/box:{box_name}"),
-                    "powershell.exe".to_string(),
-                    "-NoExit".to_string(),
-                    "-Command".to_string(),
-                    ps_cmd,
+                    "wscript.exe".to_string(),
+                    vbs.clone(),
                 ])
-                .spawn()
-                .map_err(|e| format!("在沙箱终端中启动 {} 失败: {e}", spec.label))?;
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+    } else {
+        let mut cmd = Command::new(&start_exe);
+        cmd.arg(format!("/box:{box_name}"))
+            .arg(&launch_exe)
+            .args(&launch_args);
+        apply_relay_env_to_command(&mut cmd, active_relay);
+        cmd.spawn()
+            .map_err(|e| format!("在沙箱终端中启动 {} 失败: {e}", spec.label))?;
+    }
+
+    let mut msg = match active_relay {
+        Some(port) => format!(
+            "已在沙箱 [{box_name}] 中启动 {}（已接入统一中继 127.0.0.1:{port}）。",
+            spec.label
+        ),
+        None if cfg.enable_local_relay => format!(
+            "已在沙箱 [{box_name}] 中启动 {}（未检测到统一中继 :{}，已回退默认网络）。",
+            spec.label, cfg.local_relay_port
+        ),
+        None => format!("已在沙箱 [{box_name}] 中启动 {}。", spec.label),
+    };
+    if !preflight_warns.is_empty() {
+        msg.push_str(&format!("（{}）", preflight_warns.join("；")));
+    }
+    Ok((msg, isolation_failed))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VaultCodexLoginSession {
+    pub runner_box: String,
+    pub login_chrome_profile: Option<String>,
+    pub box_user_dir: PathBuf,
+    pub auth_file_path: PathBuf,
+    pub prev_auth_backup_path: Option<PathBuf>,
+    pub started_at: u64,
+    #[serde(skip)]
+    pub status_note: String,
+    #[serde(skip)]
+    pub isolation_failed: bool,
+}
+
+pub fn login_timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn pending_login_path(cfg: &AppConfig) -> PathBuf {
+    cfg.codex_auth_profiles_dir().with_file_name("pending_vault_codex_login.json")
+}
+
+fn login_backup_path(cfg: &AppConfig) -> PathBuf {
+    cfg.codex_auth_profiles_dir().join("pending_login.bak")
+}
+
+fn validate_login_session(cfg: &AppConfig, session: &VaultCodexLoginSession) -> Result<(), String> {
+    if cfg.user_home.trim().is_empty()
+        || !is_valid_box_name(&session.runner_box)
+        || !cfg.is_box_managed(&session.runner_box)
+        || session.box_user_dir != resolve_box_data_dir_best_effort(cfg, &session.runner_box).join("user").join("current")
+        || session.auth_file_path != session.box_user_dir.join(".codex").join("auth.json")
+        || session.prev_auth_backup_path.as_ref().is_some_and(|p| p != &login_backup_path(cfg))
+        || path_has_any_reparse_point_from_root(&session.auth_file_path)
+        || path_has_any_reparse_point_from_root(&login_backup_path(cfg))
+        || path_has_any_reparse_point_from_root(&pending_login_path(cfg))
+    {
+        return Err("登录恢复记录与当前托管沙盒或本地路径不符，已停止操作。".into());
+    }
+    Ok(())
+}
+
+pub fn load_pending_login(cfg: &AppConfig) -> Result<Option<VaultCodexLoginSession>, String> {
+    let raw = match fs::read(pending_login_path(cfg)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("无法读取登录恢复记录：{e}")),
+    };
+    let session = serde_json::from_slice(&raw).map_err(|e| format!("登录恢复记录损坏：{e}"))?;
+    validate_login_session(cfg, &session)?;
+    Ok(Some(session))
+}
+
+pub fn clear_invalid_pending_login(cfg: &AppConfig) -> Result<(), String> {
+    if cfg.user_home.trim().is_empty() {
+        return Err("用户目录 (user_home) 为空，无法清理登录恢复记录。".into());
+    }
+    let pending = pending_login_path(cfg);
+    let backup = login_backup_path(cfg);
+    if path_has_any_reparse_point_from_root(&pending)
+        || path_has_any_reparse_point_from_root(&backup)
+    {
+        return Err("安全拦截：登录恢复记录路径包含重解析点，已拒绝自动清理。".into());
+    }
+    if let Err(e) = fs::remove_file(&backup) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(format!("清理登录备份失败：{e}"));
         }
     }
+    if let Err(e) = fs::remove_file(&pending) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(format!("清理登录恢复记录失败：{e}"));
+        }
+    }
+    Ok(())
+}
 
-    // Auto-apply & self-heal Chrome Profile binding inside this sandbox
-    if !cfg.chrome_exe.trim().is_empty()
-        && Path::new(cfg.chrome_exe.trim()).exists()
-        && cfg.get_box_chrome_profile(box_name).is_some()
+fn save_pending_login(
+    cfg: &AppConfig,
+    session: &VaultCodexLoginSession,
+    previous: Option<&[u8]>,
+) -> Result<(), String> {
+    validate_login_session(cfg, session)?;
+    let path = pending_login_path(cfg);
+    if path.try_exists().map_err(|e| e.to_string())? {
+        return Err("存在未完成的登录，请先处理顶部恢复提示。".into());
+    }
+    let data = serde_json::to_vec(session).map_err(|e| e.to_string())?;
+    let home = Path::new(&cfg.user_home);
+    let backup_path = login_backup_path(cfg);
+    if let Some(bytes) = previous {
+        write_file_atomic_checked(home, &backup_path, bytes)?;
+    } else if let Err(e) = fs::remove_file(&backup_path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(format!("清理残留登录备份失败：{e}"));
+        }
+    }
+    if let Err(e) = write_file_atomic_checked(home, &path, &data) {
+        if let Some(backup) = &session.prev_auth_backup_path {
+            let _ = fs::remove_file(backup);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Only borrow a confirmed idle, signed-out managed sandbox.
+pub fn pick_codex_login_runner_box(
+    sandboxes: &[SandboxInfo],
+    eligible: impl Fn(&str) -> bool,
+) -> Option<String> {
+    sandboxes
+        .iter()
+        .find(|s| {
+            s.running_pids == 0
+                && s.probe_error.is_none()
+                && !s.preset_accounts.contains_key("codex")
+                && eligible(&s.name)
+        })
+        .map(|s| s.name.clone())
+}
+
+/// Checks whether a newly-written valid `.codex\auth.json` has appeared for an active vault login session.
+pub fn is_vault_codex_login_auth_ready(session: &VaultCodexLoginSession) -> bool {
+    if !matches!(
+        path_has_reparse_point_between(&session.box_user_dir, &session.auth_file_path),
+        Ok(false)
+    ) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(&session.auth_file_path) else {
+        return false;
+    };
+    if !meta.is_file() || is_reparse_point_or_symlink(&meta) {
+        return false;
+    }
+    let len = meta.len();
+    if len < 20 {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&session.auth_file_path) else {
+        return false;
+    };
+    !raw.trim().is_empty() && agents::probe_codex_auth_json_display(&raw).is_some()
+}
+
+/// Restores the temporary runner sandbox's original `.codex\auth.json` and Chrome Profile binding
+/// so vault login never pollutes an existing sandbox.
+pub fn restore_codex_login_runner_box(
+    cfg: &AppConfig,
+    session: &VaultCodexLoginSession,
+) -> Result<(), String> {
+    if path_has_reparse_point_between(&session.box_user_dir, &session.auth_file_path)? {
+        return Err(format!(
+            "安全拦截：还原沙盒 [{}] 的 auth.json 路径包含重解析点。",
+            session.runner_box
+        ));
+    }
+    validate_login_session(cfg, session)?;
+    // Stop any still-running login terminal / codex login inside the runner sandbox before restoring
+    // so localhost:1455 is released immediately and a cancelled login cannot write auth.json back later.
+    if cfg.start_exe().is_file()
+        && matches!(probe_box_pids(cfg, &session.runner_box), BoxPidProbe::Running { .. })
     {
-        let _ = spawn_in_box_chrome_profile_apply(cfg, box_name);
+        match stop_box_and_wait(cfg, &session.runner_box, 4000) {
+            StopBoxOutcome::Stopped => {}
+            StopBoxOutcome::StillRunning => {
+                return Err(format!(
+                    "无法停止登录沙盒 [{}] 内的运行进程，请先手动关闭该沙盒窗口后点击「重试还原」。",
+                    session.runner_box
+                ));
+            }
+            StopBoxOutcome::ProbeFailed(err) => {
+                return Err(format!(
+                    "停止登录沙盒 [{}] 后无法确认状态（{err}），请重试还原。",
+                    session.runner_box
+                ));
+            }
+        }
+    }
+    let previous = session.prev_auth_backup_path.as_ref()
+        .map(fs::read)
+        .transpose()
+        .map_err(|e| format!("读取登录备份失败：{e}"))?;
+    if let Some(bytes) = &previous {
+        write_file_atomic_checked(&session.box_user_dir, &session.auth_file_path, bytes)?;
+    } else {
+        if let Err(e) = fs::remove_file(&session.auth_file_path) {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(format!("清理临时登录文件失败：{e}"));
+            }
+        }
+        // Removing sandbox auth.json also removes its Sandboxie deletion tombstone, so clear the
+        // auth-files tombstone marker to ensure the next fresh login / GPT launch re-isolates host auth.
+        remove_wincred_marker_file(&session.box_user_dir, OPENAI_AUTH_FILES_TOMBSTONE_MARKER_FILE);
+    }
+    let original_prof = cfg.get_box_chrome_profile(&session.runner_box);
+    let chrome = cfg.chrome_exe.trim();
+    let has_valid_chrome = is_safe_exe_path_str(chrome) && Path::new(chrome).is_file();
+    if has_valid_chrome
+        && session.login_chrome_profile.as_deref().is_some_and(|p| {
+            !original_prof.is_some_and(|original| original.eq_ignore_ascii_case(p))
+        })
+    {
+        apply_box_chrome_profile_smart(cfg, &session.runner_box, original_prof)?;
+    }
+    // Remove pending record first so a crash before removing the backup never leaves a dangling
+    // pending record pointing at a missing backup file.
+    let path = pending_login_path(cfg);
+    if let Err(e) = fs::remove_file(&path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(format!("清理登录恢复记录失败：{e}"));
+        }
+    }
+    if let Some(ref backup) = session.prev_auth_backup_path {
+        if let Err(e) = fs::remove_file(backup) {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(format!("清理登录备份失败：{e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub struct VaultCodexLoginFinalizeResult {
+    pub imported: crate::config::CodexAuthProfileInfo,
+    pub restore_error: Option<String>,
+}
+
+/// Imports the newly completed login from `session` into the Codex Auth Vault with auto-naming,
+/// then restores the temporary runner sandbox cleanly.
+pub fn finalize_vault_codex_login(
+    cfg: &AppConfig,
+    session: &VaultCodexLoginSession,
+) -> Result<VaultCodexLoginFinalizeResult, String> {
+    validate_login_session(cfg, session)?;
+    let imported = import_codex_auth_profile_from_file(cfg, "", &session.auth_file_path)?;
+    let restore_error = restore_codex_login_runner_box(cfg, session).err();
+    Ok(VaultCodexLoginFinalizeResult { imported, restore_error })
+}
+
+/// Starts an isolated `codex login` in an auto-selected managed sandbox for adding a new Codex
+/// profile to the vault without polluting any existing sandbox's `.codex\auth.json` or Chrome binding.
+pub fn start_vault_codex_login(
+    cfg: &AppConfig,
+    sandboxes: &[SandboxInfo],
+    login_chrome_profile: Option<&str>,
+) -> Result<VaultCodexLoginSession, String> {
+    let clean_login_prof = match login_chrome_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => {
+            if !is_valid_chrome_profile_dir(p) {
+                return Err(format!("非法 Chrome Profile 目录名: {p}"));
+            }
+            Some(p.to_string())
+        }
+        None => None,
+    };
+    let runner_box = pick_codex_login_runner_box(sandboxes, |bn| {
+        cfg.is_box_managed(bn)
+            && check_gpt_auth_isolation_error(cfg, bn).is_none()
+            && matches!(probe_box_pids(cfg, bn), BoxPidProbe::Stopped)
+    })
+    .ok_or_else(|| {
+        "没有确认已停止、无 Codex 账号且隔离规则合格的托管沙盒。请在「沙盒与规则」新建空闲或登录专用沙盒，启用 Codex 并同步规则。不会借用运行中、状态未知或已有账号的沙盒。".to_string()
+    })?;
+
+    if !cfg.start_exe().is_file() {
+        return Err(format!("找不到 Start.exe: {}", cfg.start_exe().display()));
+    }
+    if cfg.resolve_target_exe("codex_cli").is_none() {
+        return Err(
+            "未在本机检测到 Codex CLI (codex.exe / codex.cmd)，请先在「工具与系统」手动指定路径。"
+                .to_string(),
+        );
     }
 
-    Ok(format!("已在沙箱 [{box_name}] 中启动 {}。", spec.label))
+    let box_user = resolve_box_data_dir_best_effort(cfg, &runner_box).join("user").join("current");
+    let auth_file_path = box_user.join(r".codex\auth.json");
+    if path_has_reparse_point_between(&box_user, &auth_file_path)? {
+        return Err(format!(
+            "安全拦截：沙盒 [{runner_box}] 的 .codex\\auth.json 路径包含重解析点。"
+        ));
+    }
+
+    // Recheck the file after selection in case the UI snapshot is stale.
+    let prev_auth_bytes = match fs::read(&auth_file_path) {
+        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Some(bytes),
+        Ok(_) => return Err(format!("沙盒 [{runner_box}] 已有认证文件，请使用空闲的登录专用沙盒。")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("无法确认沙盒 [{runner_box}] 登录状态：{e}")),
+    };
+
+    let mut session = VaultCodexLoginSession {
+        runner_box,
+        login_chrome_profile: clean_login_prof,
+        box_user_dir: box_user,
+        auth_file_path,
+        prev_auth_backup_path: prev_auth_bytes.as_ref().map(|_| login_backup_path(cfg)),
+        started_at: login_timestamp(),
+        status_note: String::new(),
+        isolation_failed: false,
+    };
+    save_pending_login(cfg, &session, prev_auth_bytes.as_deref())?;
+    match launch_codex_login_in_box_with_override(
+        cfg,
+        &session.runner_box,
+        session.login_chrome_profile.as_deref(),
+    ) {
+        Ok((note, isolation_failed)) => {
+            session.status_note = note;
+            session.isolation_failed = isolation_failed;
+            Ok(session)
+        }
+        Err(e) => match restore_codex_login_runner_box(cfg, &session) {
+            Ok(()) => Err(e),
+            Err(restore) => Err(format!("{e}，还原失败：{restore}")),
+        },
+    }
+}
+
+/// Launches `codex login` inside an isolated sandboxed PowerShell terminal after applying
+/// the box's Chrome Profile binding (or explicit override), relay proxy, and OpenAI WinCred isolation.
+fn launch_codex_login_in_box_with_override(
+    cfg: &AppConfig,
+    box_name: &str,
+    chrome_profile_override: Option<&str>,
+) -> Result<(String, bool), String> {
+    if !is_valid_box_name(box_name) {
+        return Err(format!("非法沙盒名称: {box_name}"));
+    }
+    if let Some(err) = check_gpt_auth_isolation_error(cfg, box_name) {
+        return Err(err);
+    }
+    let start_exe = cfg.start_exe();
+    if !start_exe.is_file() {
+        return Err(format!("找不到 Start.exe: {}", start_exe.display()));
+    }
+    let cli_exe = cfg.resolve_target_exe("codex_cli").ok_or_else(|| {
+        "未在本机检测到 Codex CLI (codex.exe / codex.cmd)，请先在「工具与系统」手动指定路径。"
+            .to_string()
+    })?;
+
+    let active_relay = cfg.active_relay_port();
+    let box_data_dir = resolve_box_data_dir_best_effort(cfg, box_name);
+    let box_user = box_data_dir.join(r"user\current");
+    let apply_relay =
+        cfg.local_relay_port > 0 && (cfg.enable_local_relay || box_data_dir.join("RegHive").is_file());
+    let chrome = cfg.chrome_exe.trim();
+    let apply_chrome = is_safe_exe_path_str(chrome) && Path::new(chrome).is_file();
+
+    let mut isolation_failed = false;
+    let mut preflight_warns: Vec<String> = Vec::new();
+    let no_codex_acc = agents::probe_preset_account("codex", &box_user).is_none();
+    let clear_openai_wincred =
+        no_codex_acc && !box_user.join(OPENAI_WINCRED_TOMBSTONE_MARKER_FILE).is_file();
+    let clear_openai_auth_files =
+        no_codex_acc && !box_user.join(OPENAI_AUTH_FILES_TOMBSTONE_MARKER_FILE).is_file();
+
+    let (fb_enable, fb_server) = winapi::read_host_inet_proxy();
+    let cli_proxy = resolve_effective_cli_proxy_urls(active_relay, fb_enable, &fb_server);
+    let effective_chrome_prof = chrome_profile_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg.get_box_chrome_profile(box_name));
+    let workdir = cfg.default_cli_workdir();
+    let encoded = build_powershell_codex_login_command_with_context(
+        box_name,
+        &workdir,
+        &cli_exe,
+        cli_proxy.as_ref(),
+        effective_chrome_prof,
+    );
+    let launch_args = vec![
+        "-NoExit".to_string(),
+        "-EncodedCommand".to_string(),
+        encoded,
+    ];
+
+    if apply_relay || apply_chrome || clear_openai_wincred || clear_openai_auth_files {
+        let fb_override = if apply_relay {
+            winapi::read_host_inet_proxy_override()
+        } else {
+            String::new()
+        };
+        let progids = if apply_chrome {
+            chrome_profile_target_progids(&winapi::detect_url_progids())
+        } else {
+            Vec::new()
+        };
+        let req = PrepareBoxRequest {
+            apply_relay,
+            relay_port: active_relay,
+            configured_relay_port: cfg.local_relay_port,
+            fallback_enable: fb_enable,
+            fallback_server: fb_server,
+            fallback_override: fb_override,
+            apply_chrome,
+            chrome_exe: chrome.to_string(),
+            chrome_profile: effective_chrome_prof.map(|s| s.to_string()),
+            progids,
+            clear_wincred: false,
+            clear_openai_wincred,
+            clear_openai_auth_files,
+            launch_exe: Some("powershell.exe".to_string()),
+            launch_args,
+            theme_vbs: None,
+        };
+        let warn_bits = spawn_in_box_prepare(cfg, box_name, &req, 6000)?;
+        if (warn_bits & PREPARE_BIT_RELAY_FAILED) != 0 {
+            preflight_warns.push("中继代理写入失败".to_string());
+        }
+        if (warn_bits & PREPARE_BIT_CHROME_FAILED) != 0 {
+            preflight_warns.push("Chrome Profile 预写入失败".to_string());
+        }
+        if clear_openai_wincred || clear_openai_auth_files {
+            if (warn_bits & PREPARE_BIT_WINCRED_FAILED) != 0 {
+                isolation_failed = true;
+                preflight_warns.push("凭据/登录态隔断写入失败".to_string());
+            } else {
+                if clear_openai_wincred {
+                    write_openai_wincred_tombstone_marker(&box_user);
+                }
+                if clear_openai_auth_files {
+                    write_openai_auth_files_tombstone_marker(&box_user);
+                }
+            }
+        }
+    } else {
+        let mut cmd = Command::new(&start_exe);
+        cmd.arg(format!("/box:{box_name}"))
+            .arg("powershell.exe")
+            .args(&launch_args);
+        apply_relay_env_to_command(&mut cmd, active_relay);
+        cmd.spawn()
+            .map_err(|e| format!("在沙箱 [{box_name}] 中启动 codex login 失败: {e}"))?;
+    }
+
+    let prof_desc = effective_chrome_prof.unwrap_or("默认 Chrome");
+    let mut msg = format!(
+        "已通过隔离沙盒 [{box_name}] 发起 Codex 登录（浏览器: {prof_desc}），完成授权后将自动提取入库并还原沙盒状态。"
+    );
+    if !preflight_warns.is_empty() {
+        msg.push_str(&format!("（{}）", preflight_warns.join("；")));
+    }
+    Ok((msg, isolation_failed))
 }
 
 pub fn wake_target_in_box(
@@ -1745,9 +6197,17 @@ pub fn wake_target_in_box(
     box_name: &str,
     target_id: &str,
 ) -> Result<String, String> {
+    if !is_valid_box_name(box_name) {
+        return Err(format!("非法沙盒名称: {box_name}"));
+    }
     let spec = agents::get_target_spec(target_id)
         .ok_or_else(|| format!("未知目标: {target_id}"))?;
     let running = get_box_running_state(cfg, box_name);
+    if let Some(err) = running.probe_error {
+        return Err(format!(
+            "无法确认沙箱 [{box_name}] 运行状态（{err}），请先刷新后重试。"
+        ));
+    }
     let st = running.get(target_id);
 
     if !st.running {
@@ -1772,14 +6232,19 @@ pub fn wake_target_in_box(
         return Err("找不到 Start.exe。".to_string());
     }
 
-    Command::new(&start_exe)
-        .args([
-            format!("/box:{box_name}"),
-            exe_path.to_string_lossy().into_owned(),
-            "--no-sandbox".to_string(),
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
+    let active_relay = cfg.active_relay_port();
+    let use_cdp = matches!(
+        spec.kind,
+        TargetKind::ElectronGui {
+            supports_cdp_theme: true
+        }
+    ) && cfg.enable_cdp_theme_daemon;
+    let args = build_electron_gui_start_args(box_name, &exe_path, use_cdp, active_relay);
+
+    let mut cmd = Command::new(&start_exe);
+    cmd.args(&args).creation_flags(CREATE_NO_WINDOW);
+    apply_relay_env_to_command(&mut cmd, active_relay);
+    cmd.spawn()
         .map_err(|e| format!("唤起后台 {} 失败: {e}", spec.label))?;
 
     Ok(format!(
@@ -1788,9 +6253,475 @@ pub fn wake_target_in_box(
     ))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ChromeExtDataSyncResult {
+    pub profiles: Vec<(String, ProfileSyncStatus)>,
+    pub registration_error: Option<String>,
+    pub extensions_registered: usize,
+    pub target_profiles_synced: usize,
+    pub extensions_synced: usize,
+    pub dirs_copied: usize,
+    pub files_copied: usize,
+    pub backup_root: Option<PathBuf>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProfileSyncStatus {
+    Completed,
+    Failed { error: String, completed_dirs: usize, rollback: Option<Result<(), String>> },
+    NotRun(String),
+}
+
+fn selected_store_ids(extensions: &[crate::config::ChromeExtensionInfo], ids: &[String]) -> Vec<String> {
+    extensions.iter()
+        .filter(|ext| ext.is_web_store() && ids.iter().any(|id| id.eq_ignore_ascii_case(&ext.id)))
+        .map(|ext| ext.id.clone())
+        .collect()
+}
+
+/// Fail-closed check whether any `chrome.exe` process is currently running.
+pub fn is_chrome_process_running() -> Result<bool, String> {
+    let mut cmd = Command::new("tasklist");
+    cmd.args(["/FI", "IMAGENAME eq chrome.exe", "/NH", "/FO", "CSV"])
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = run_command_output_with_timeout(&mut cmd, 2500, "检测 Chrome 进程")?;
+    if !out.status.success() {
+        return Err("检测 Chrome 运行状态失败（tasklist 返回非零退出码）。".to_string());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let running = stdout.lines().any(|line| {
+        let trimmed = line.trim().to_ascii_lowercase();
+        trimmed.starts_with("\"chrome.exe\",")
+    });
+    Ok(running)
+}
+
+fn chrome_extension_data_rel_paths(ext_id: &str) -> [PathBuf; 4] {
+    [
+        PathBuf::from("Local Extension Settings").join(ext_id),
+        PathBuf::from("Sync Extension Settings").join(ext_id),
+        PathBuf::from("IndexedDB").join(format!("chrome-extension_{ext_id}_0.indexeddb.leveldb")),
+        PathBuf::from("IndexedDB").join(format!("chrome-extension_{ext_id}_0.indexeddb.blob")),
+    ]
+}
+
+fn is_path_reparse_or_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| is_reparse_point_or_symlink(&m))
+}
+
+fn copy_ext_data_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
+    if is_path_reparse_or_symlink(src) {
+        return Err(format!("拒绝跟随源路径重解析点: {}", src.display()));
+    }
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("创建目标扩展数据目录失败 ({}): {e}", dst.display()))?;
+    let mut files = 0usize;
+    let entries = fs::read_dir(src)
+        .map_err(|e| format!("读取源扩展数据目录失败 ({}): {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("遍历源扩展数据目录失败: {e}"))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.eq_ignore_ascii_case("LOCK") {
+            continue;
+        }
+        let sp = entry.path();
+        let meta = fs::symlink_metadata(&sp)
+            .map_err(|e| format!("读取扩展文件信息失败 ({}): {e}", sp.display()))?;
+        if is_reparse_point_or_symlink(&meta) {
+            continue;
+        }
+        let dp = dst.join(&name);
+        if meta.is_dir() {
+            files += copy_ext_data_dir_recursive(&sp, &dp)?;
+        } else if meta.is_file() {
+            fs::copy(&sp, &dp)
+                .map_err(|e| format!("复制扩展数据文件失败 ({}): {e}", dp.display()))?;
+            files += 1;
+        }
+    }
+    Ok(files)
+}
+
+fn is_ext_sync_backup_dir_name(name: &str) -> bool {
+    // Matches `YYYYMMDD-HHMMSS` or `YYYYMMDD-HHMMSS-<digits>`
+    let (base, seq_ok) = match name.split_once('-') {
+        Some((date, rest)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => {
+            match rest.split_once('-') {
+                Some((time, seq)) => (
+                    time,
+                    !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()),
+                ),
+                None => (rest, true),
+            }
+        }
+        _ => return false,
+    };
+    seq_ok && base.len() == 6 && base.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn rotate_ext_sync_backups(backup_container: &Path, keep: usize) {
+    if is_path_reparse_or_symlink(backup_container) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(backup_container) else {
+        return;
+    };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if is_path_reparse_or_symlink(&p) || !p.is_dir() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            if !is_ext_sync_backup_dir_name(&name) {
+                return None;
+            }
+            Some((name, p))
+        })
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old_dir) in dirs.into_iter().skip(keep) {
+        let _ = fs::remove_dir_all(&old_dir);
+    }
+}
+
+/// Strict whitelist sync of Chrome extension data ONLY (`Local Extension Settings`, `Sync Extension Settings`,
+/// and `IndexedDB/chrome-extension_<id>_0.indexeddb.{leveldb,blob}`).
+/// Structurally never touches Cookies, Login Data, Web Data, Local/Session Storage, Preferences, or Bookmarks.
+pub fn sync_chrome_extension_data_in_root(
+    user_data_dir: &Path,
+    source_profile: &str,
+    target_profiles: &[String],
+    extension_ids: &[String],
+) -> Result<ChromeExtDataSyncResult, String> {
+    sync_extension_data_with_copy(
+        user_data_dir, source_profile, target_profiles, extension_ids, copy_ext_data_dir_recursive,
+    )
+}
+
+fn sync_extension_data_with_copy(
+    user_data_dir: &Path,
+    source_profile: &str,
+    target_profiles: &[String],
+    extension_ids: &[String],
+    copy: impl Fn(&Path, &Path) -> Result<usize, String>,
+) -> Result<ChromeExtDataSyncResult, String> {
+    let src_prof = source_profile.trim();
+    if !is_valid_chrome_profile_dir(src_prof) {
+        return Err(format!("非法源 Chrome Profile 名称: {source_profile}"));
+    }
+    if !user_data_dir.is_dir() || is_path_reparse_or_symlink(user_data_dir) {
+        return Err(format!(
+            "Chrome User Data 目录无效或为重解析点: {}",
+            user_data_dir.display()
+        ));
+    }
+
+    let mut clean_exts = Vec::new();
+    let mut seen_exts = HashSet::new();
+    for raw in extension_ids {
+        let id = raw.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            continue;
+        }
+        if !crate::config::is_valid_chrome_extension_id(&id) {
+            return Err(format!("非法 Chrome 扩展 ID: {raw}"));
+        }
+        if seen_exts.insert(id.clone()) {
+            clean_exts.push(id);
+        }
+    }
+    if clean_exts.is_empty() {
+        return Err("请至少勾选 1 个需要复用数据的 Chrome 扩展。".to_string());
+    }
+
+    let mut clean_targets = Vec::new();
+    let mut seen_targets = HashSet::new();
+    let mut result = ChromeExtDataSyncResult::default();
+    for raw in target_profiles {
+        let tp = raw.trim();
+        if tp.is_empty() {
+            continue;
+        }
+        if !is_valid_chrome_profile_dir(tp) {
+            return Err(format!("非法目标 Chrome Profile 名称: {raw}"));
+        }
+        if tp.eq_ignore_ascii_case(src_prof) {
+            result.profiles.push((tp.into(), ProfileSyncStatus::NotRun("与源相同".into())));
+            continue;
+        }
+        let key = tp.to_ascii_lowercase();
+        if seen_targets.insert(key) {
+            clean_targets.push(tp.to_string());
+        }
+    }
+    if clean_targets.is_empty() {
+        return Err(format!(
+            "没有可同步的目标 Chrome Profile（请先为沙盒绑定不同于 [{src_prof}] 的 Chrome Profile）。"
+        ));
+    }
+
+    let source_dir = user_data_dir.join(src_prof);
+    if !source_dir.is_dir() || is_path_reparse_or_symlink(&source_dir) {
+        return Err(format!(
+            "找不到源 Chrome Profile 目录或包含重解析点: {}",
+            source_dir.display()
+        ));
+    }
+
+    let backup_container = user_data_dir.join("AgentBoxExtSyncBackup");
+    let ts_base = winapi::local_timestamp_compact();
+    let mut run_backup_root = backup_container.join(&ts_base);
+    let mut seq = 1usize;
+    while run_backup_root.exists() {
+        run_backup_root = backup_container.join(format!("{ts_base}-{seq}"));
+        seq += 1;
+    }
+    let mut synced_ext_ids: HashSet<String> = HashSet::new();
+
+    let mut failed = false;
+    for target_prof in clean_targets {
+        let target_dir = user_data_dir.join(&target_prof);
+        if failed || !target_dir.is_dir() {
+            let reason = if failed { "前一目标失败" } else { "目标目录不存在" };
+            result.profiles.push((target_prof, ProfileSyncStatus::NotRun(reason.into())));
+            continue;
+        }
+        let before = result.dirs_copied;
+        let mut rollback = None;
+        let outcome = (|| -> Result<(), String> {
+            if is_path_reparse_or_symlink(&target_dir) {
+                return Err("目标 Profile 目录为重解析点".into());
+            }
+            for ext_id in &clean_exts {
+                let mut ext_replaced: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+                let mut ext_copied_dirs = 0usize;
+                let mut ext_copied_files = 0usize;
+                for rel in chrome_extension_data_rel_paths(ext_id) {
+                    let src_sub = source_dir.join(&rel);
+                    if !src_sub.try_exists().map_err(|e| e.to_string())? {
+                        continue;
+                    }
+                    if path_has_reparse_point_between(&source_dir, &src_sub)? || !src_sub.is_dir() {
+                        if !ext_replaced.is_empty() {
+                            rollback = Some(rollback_extension_dirs(&target_dir, &ext_replaced));
+                        }
+                        return Err(format!("源扩展数据路径异常或为重解析点：{}", rel.display()));
+                    }
+                    let dst_sub = target_dir.join(&rel);
+                    if path_has_reparse_point_between(&target_dir, &dst_sub)? {
+                        if !ext_replaced.is_empty() {
+                            rollback = Some(rollback_extension_dirs(&target_dir, &ext_replaced));
+                        }
+                        return Err(format!("目标扩展数据路径含重解析点：{}", rel.display()));
+                    }
+                    let backup = run_backup_root.join(&target_prof).join(&rel);
+                    let existed = dst_sub.try_exists().map_err(|e| e.to_string())?;
+                    if existed {
+                        if path_has_reparse_point_between(user_data_dir, &backup)? {
+                            if !ext_replaced.is_empty() {
+                                rollback = Some(rollback_extension_dirs(&target_dir, &ext_replaced));
+                            }
+                            return Err("扩展备份目录含重解析点".into());
+                        }
+                        let backup_parent = backup
+                            .parent()
+                            .ok_or_else(|| "扩展备份路径缺少父目录".to_string())?;
+                        fs::create_dir_all(backup_parent)
+                            .map_err(|e| format!("创建扩展备份目录失败：{e}"))?;
+                        fs::rename(&dst_sub, &backup)
+                            .map_err(|e| format!("备份 {} 失败：{e}", dst_sub.display()))?;
+                        result.backup_root = Some(run_backup_root.clone());
+                    }
+                    let backup_opt = existed.then_some(backup);
+                    match copy(&src_sub, &dst_sub) {
+                        Ok(count) => {
+                            ext_replaced.push((dst_sub, backup_opt));
+                            ext_copied_dirs += 1;
+                            ext_copied_files += count;
+                        }
+                        Err(e) => {
+                            ext_replaced.push((dst_sub, backup_opt));
+                            rollback = Some(rollback_extension_dirs(&target_dir, &ext_replaced));
+                            return Err(format!("复制 {} 失败：{e}", rel.display()));
+                        }
+                    }
+                }
+                if ext_copied_dirs > 0 {
+                    result.dirs_copied += ext_copied_dirs;
+                    result.files_copied += ext_copied_files;
+                    synced_ext_ids.insert(ext_id.clone());
+                }
+            }
+            Ok(())
+        })();
+        let status = match outcome {
+            Ok(()) => {
+                result.target_profiles_synced += 1;
+                ProfileSyncStatus::Completed
+            }
+            Err(error) => {
+                failed = true;
+                ProfileSyncStatus::Failed {
+                    error,
+                    completed_dirs: result.dirs_copied - before,
+                    rollback,
+                }
+            }
+        };
+        result.profiles.push((target_prof, status));
+    }
+
+    result.extensions_synced = synced_ext_ids.len();
+    if !failed && result.backup_root.is_some() {
+        rotate_ext_sync_backups(&backup_container, 3);
+    }
+    Ok(result)
+}
+
+fn rollback_extension_dirs(
+    root: &Path,
+    replaced: &[(PathBuf, Option<PathBuf>)],
+) -> Result<(), String> {
+    let mut errs = Vec::new();
+    for (dst, backup) in replaced.iter().rev() {
+        if let Err(e) = restore_extension_dir(root, dst, backup.as_deref()) {
+            errs.push(e);
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("；"))
+    }
+}
+
+fn restore_extension_dir(root: &Path, dst: &Path, backup: Option<&Path>) -> Result<(), String> {
+    if path_has_reparse_point_between(root, dst)? {
+        return Err("目标目录已变为重解析点，无法自动清理".into());
+    }
+    if dst.try_exists().map_err(|e| e.to_string())? {
+        fs::remove_dir_all(dst).map_err(|e| format!("清理残缺目录失败：{e}"))?;
+    }
+    if let Some(old) = backup {
+        fs::rename(old, dst).map_err(|e| format!("移回备份 {} 失败：{e}", old.display()))?;
+    }
+    Ok(())
+}
+
+pub fn sync_chrome_extensions_and_data(
+    cfg: &AppConfig,
+    target_profiles: &[String],
+) -> Result<ChromeExtDataSyncResult, String> {
+    if winapi::is_in_sandbox() {
+        return Err(
+            "安全保护：当前运行在沙盒内，拒绝修改宿主机 Chrome Profile 数据。请从宿主机运行 AgentBox.exe。"
+                .to_string(),
+        );
+    }
+    if is_chrome_process_running()? {
+        return Err(
+            "检测到 Chrome 正在运行。为防止扩展数据库（LevelDB）锁冲突或损坏，请先完全关闭所有 Chrome 窗口（含系统托盘后台图标）后再重试。"
+                .to_string(),
+        );
+    }
+    let user_data = crate::config::chrome_user_data_dir(&cfg.user_home);
+    let mut res = sync_chrome_extension_data_in_root(
+        &user_data,
+        &cfg.chrome_ext_source_profile,
+        target_profiles,
+        &cfg.chrome_shared_extension_ids,
+    )?;
+    if res.profiles.iter().any(|(_, s)| matches!(s, ProfileSyncStatus::Failed { .. }))
+        || res.target_profiles_synced == 0
+    {
+        res.warnings.push("未执行商店扩展注册。".into());
+        return Ok(res);
+    }
+    let extensions = crate::config::list_chrome_extensions_in_root(&user_data, &cfg.chrome_ext_source_profile);
+    for id in selected_store_ids(&extensions, &cfg.chrome_shared_extension_ids) {
+        match winapi::register_chrome_external_extensions_additive(std::slice::from_ref(&id)) {
+            Ok(count) => res.extensions_registered += count,
+            Err(e) => {
+                res.registration_error = Some(format!("注册 [{id}] 失败，后续未注册：{e}"));
+                break;
+            }
+        }
+    }
+    Ok(res)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockRuntimeOps {
+        probe: BoxPidProbe,
+        reload_err: Option<String>,
+        terminate_calls: AtomicUsize,
+    }
+
+    impl MockRuntimeOps {
+        fn stopped() -> Self {
+            Self {
+                probe: BoxPidProbe::Stopped,
+                reload_err: None,
+                terminate_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn running(pids: Vec<u32>) -> Self {
+            let n = pids.len();
+            Self {
+                probe: BoxPidProbe::Running {
+                    total_pids: n,
+                    pids,
+                },
+                reload_err: None,
+                terminate_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn unknown(msg: &str) -> Self {
+            Self {
+                probe: BoxPidProbe::Unknown(msg.to_string()),
+                reload_err: None,
+                terminate_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn with_reload_err(mut self, msg: &str) -> Self {
+            self.reload_err = Some(msg.to_string());
+            self
+        }
+
+        fn terminate_count(&self) -> usize {
+            self.terminate_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl BoxRuntimeOps for MockRuntimeOps {
+        fn probe_pids(&self, _cfg: &AppConfig, _box_name: &str) -> BoxPidProbe {
+            self.probe.clone()
+        }
+
+        fn terminate_box(&self, _cfg: &AppConfig, _box_name: &str) -> Result<(), String> {
+            self.terminate_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn reload(&self, _cfg: &AppConfig) -> Result<(), String> {
+            match &self.reload_err {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
+            }
+        }
+    }
 
     fn make_temp_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1815,6 +6746,24 @@ mod tests {
         assert!(!is_valid_box_name("bad name"));
         assert!(is_valid_hex_color("#00cc66"));
         assert!(!is_valid_hex_color("00cc66"));
+    }
+
+    #[test]
+    fn only_existing_legacy_config_adopts_existing_boxes() {
+        let tmp = make_temp_test_dir("fresh_whitelist");
+        let path = tmp.join("config.json");
+        let lines = vec!["[GlobalSettings]".into(), "[ThirdParty]".into()];
+        let mut cfg = AppConfig::load(&path, None);
+        ensure_managed_boxes_migrated(&mut cfg, &path, &lines);
+        assert_eq!(cfg.managed_boxes, Some(Vec::new()));
+        assert!(!path.exists());
+
+        fs::write(&path, "{}").unwrap();
+        let mut legacy = AppConfig::load(&path, None);
+        assert!(legacy.managed_boxes.is_none() && legacy.load_error.is_none());
+        ensure_managed_boxes_migrated(&mut legacy, &path, &lines);
+        assert!(AppConfig::load(&path, None).is_box_managed("ThirdParty"));
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
@@ -1894,10 +6843,17 @@ mod tests {
             removed_project_dirs: vec![r"E:\OldRemoved".to_string()],
             managed_boxes: Some(vec!["box1".to_string()]),
             conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![],
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: true,
             protect_install_dirs: false,
+            enable_local_relay: true,
+            local_relay_port: 17890,
             box_chrome_profiles: HashMap::new(),
+            chrome_ext_source_profile: "Default".to_string(),
+            chrome_shared_extension_ids: Vec::new(),
+            box_codex_auth_profiles: HashMap::new(),
+            host_codex_auth_profile: None,
             enabled_agents: vec![
                 "antigravity".to_string(),
                 "cursor".to_string(),
@@ -1906,9 +6862,19 @@ mod tests {
             ],
             custom_tool_paths: HashMap::new(),
             load_error: None,
+            load_backup_path: None,
         };
 
-        let res = sync_all_sandboxes(&mut cfg, &cfg_file, Some("box2"), "#3399ff", false).unwrap();
+        let mock_ops = MockRuntimeOps::stopped();
+        let res = sync_all_sandboxes_with_ops(
+            &mut cfg,
+            &cfg_file,
+            Some("box2"),
+            "#3399ff",
+            false,
+            &mock_ops,
+        )
+        .unwrap();
         assert_eq!(res.box_count, 2);
         assert!(res.backup_path.as_ref().unwrap().exists());
 
@@ -1954,11 +6920,20 @@ mod tests {
         );
         assert!(b1_slice.iter().any(|l| l == "LingerProcess=node.exe"));
 
-        update_existing_sandbox(&mut cfg, &cfg_file, "box2", "Box2_New", "#ff9900").unwrap();
+        update_existing_sandbox_with_ops(
+            &mut cfg,
+            &cfg_file,
+            "box2",
+            "Box2_New",
+            "#ff9900",
+            &mock_ops,
+        )
+        .unwrap();
         let lines2 = read_ini_lines_auto(&ini).unwrap();
         assert!(lines2.iter().any(|l| l == "[Box2_New]"));
 
-        remove_existing_sandbox(&mut cfg, &cfg_file, "Box2_New", false).unwrap();
+        remove_existing_sandbox_with_ops(&mut cfg, &cfg_file, "Box2_New", false, &mock_ops)
+            .unwrap();
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -2001,16 +6976,34 @@ mod tests {
             removed_project_dirs: vec![],
             managed_boxes: Some(vec!["box1".to_string()]),
             conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![],
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: false,
             protect_install_dirs: false,
+            enable_local_relay: true,
+            local_relay_port: 17890,
             box_chrome_profiles: HashMap::new(),
+            chrome_ext_source_profile: "Default".to_string(),
+            chrome_shared_extension_ids: Vec::new(),
+            box_codex_auth_profiles: HashMap::new(),
+            host_codex_auth_profile: None,
             enabled_agents: vec!["antigravity".to_string()],
             custom_tool_paths: HashMap::new(),
             load_error: None,
+            load_backup_path: None,
         };
 
-        let res = sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
+        let mock_ops = MockRuntimeOps::stopped();
+        let res = sync_all_sandboxes_with_ops(
+            &mut cfg,
+            &cfg_file,
+            None,
+            "#00cc66",
+            false,
+            &mock_ops,
+        )
+        .unwrap();
+        assert!(res.backfill_failures.is_empty());
         assert_eq!(
             fs::read_to_string(host_cfg_dir.join("config.json")).unwrap(),
             "HOST_CONFIG_ORIGINAL"
@@ -2072,13 +7065,21 @@ mod tests {
             removed_project_dirs: vec![],
             managed_boxes: Some(vec!["box1".into(), "box2".into()]),
             conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![],
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: true,
             protect_install_dirs: false,
+            enable_local_relay: true,
+            local_relay_port: 17890,
             box_chrome_profiles: HashMap::new(),
+            chrome_ext_source_profile: "Default".to_string(),
+            chrome_shared_extension_ids: Vec::new(),
+            box_codex_auth_profiles: HashMap::new(),
+            host_codex_auth_profile: None,
             enabled_agents: vec!["claude_code".to_string()],
             custom_tool_paths: HashMap::new(),
             load_error: None,
+            load_backup_path: None,
         };
 
         let snap = get_sandbox_snapshot(&cfg);
@@ -2114,17 +7115,42 @@ mod tests {
             chrome_exe: fake_chrome.to_string_lossy().into_owned(),
             ..AppConfig::default()
         };
-        let msg = apply_box_chrome_profile_smart(&cfg, "wwcc671", Some("Default")).unwrap();
+        let mock_ops = MockRuntimeOps::stopped();
+        let msg = apply_box_chrome_profile_smart_with_ops(
+            &cfg,
+            "wwcc671",
+            Some("Default"),
+            &mock_ops,
+        )
+        .unwrap();
         assert!(msg.contains("下次启动任意 Agent 时自动生效"));
+        let unknown_msg = apply_box_chrome_profile_smart(&cfg, "wwcc671", Some("Default")).unwrap_err();
+        assert!(unknown_msg.contains("无法确认沙盒运行状态"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn snapshot_reports_ini_read_failure() {
+        let tmp = make_temp_test_dir("ini_error");
+        let cfg = AppConfig {
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            user_home: String::new(),
+            ..AppConfig::default()
+        };
+        assert!(get_sandbox_snapshot(&cfg).ini_read_error.is_some());
+        fs::write(cfg.ini_path(), "[GlobalSettings]").unwrap();
+        assert!(get_sandbox_snapshot(&cfg).ini_read_error.is_none());
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
     fn test_parse_listpids_and_multi_target_status_text() {
         assert_eq!(
-            parse_listpids_output("2\r\n10976\r\n13612\r\n"),
+            parse_listpids_output_strict("2\r\n10976\r\n13612\r\n").unwrap(),
             (2, vec![10976, 13612])
         );
+        assert!(parse_listpids_output_strict("").is_err());
+        assert!(parse_listpids_output_strict("not_a_number\r\n").is_err());
         let mut states = HashMap::new();
         states.insert(
             "ag_agent".to_string(),
@@ -2149,6 +7175,7 @@ mod tests {
             preset_accounts: HashMap::new(),
             account_warning: None,
             running_pids: 12,
+            probe_error: None,
             target_states: states,
             shadow_count: 0,
             missing_count: 0,
@@ -2156,6 +7183,7 @@ mod tests {
             stale_removed_count: 0,
             quarantine_dir: None,
             chrome_profile: None,
+            codex_auth_profile: None,
         };
         assert_eq!(
             info.run_status_text(),
@@ -2196,22 +7224,40 @@ mod tests {
             removed_project_dirs: vec![],
             managed_boxes: Some(vec!["box1".to_string()]),
             conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![],
             chrome_exe: String::new(),
             enable_cdp_theme_daemon: true,
             protect_install_dirs: false,
+            enable_local_relay: true,
+            local_relay_port: 17890,
             box_chrome_profiles: HashMap::new(),
+            chrome_ext_source_profile: "Default".to_string(),
+            chrome_shared_extension_ids: Vec::new(),
+            box_codex_auth_profiles: HashMap::new(),
+            host_codex_auth_profile: None,
             enabled_agents: vec!["antigravity".to_string()],
             custom_tool_paths: HashMap::new(),
             load_error: None,
+            load_backup_path: None,
         };
 
         let snap_before = get_sandbox_snapshot(&cfg);
         assert!(snap_before.managed[0].stale_removed_count >= 6);
         assert_eq!(snap_before.managed[0].shadow_count, 1);
 
-        let res = sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
+        let mock_ops = MockRuntimeOps::stopped();
+        let res = sync_all_sandboxes_with_ops(
+            &mut cfg,
+            &cfg_file,
+            None,
+            "#00cc66",
+            false,
+            &mock_ops,
+        )
+        .unwrap();
         assert_eq!(res.quarantined_conflicts.len(), 0);
         assert_eq!(res.rescued_files, 0);
+        assert!(res.backfill_failures.is_empty());
         assert!(!sb_ag.join("presence").exists());
         assert!(!host_home
             .join(r".gemini\antigravity\presence\dead-conv.lock")
@@ -2236,6 +7282,3052 @@ mod tests {
 
         let snap_after = get_sandbox_snapshot(&cfg);
         assert_eq!(snap_after.managed[0].issue_count(), 0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn decode_base64_utf16le(b64: &str) -> String {
+        let mut bytes = Vec::new();
+        let mut buf: u32 = 0;
+        let mut bits: u8 = 0;
+        for b in b64.bytes() {
+            if b == b'=' {
+                break;
+            }
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => continue,
+            } as u32;
+            buf = (buf << 6) | val;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                bytes.push(((buf >> bits) & 0xFF) as u8);
+            }
+        }
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    #[test]
+    fn test_border_color_non_ascii_does_not_panic() {
+        let tmp = make_temp_test_dir("non_ascii_color");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let sb_root = tmp.join("Sandboxes");
+        fs::create_dir_all(&sb_root).unwrap();
+
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nBorderColor=测试非ASCII颜色值,ttl,6\r\n",
+                sb_root.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: tmp.join("home").to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            ide_exe: String::new(),
+            agent_candidates: vec![],
+            project_dirs: vec![],
+            removed_project_dirs: vec![],
+            managed_boxes: Some(vec!["box1".to_string()]),
+            conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![],
+            chrome_exe: String::new(),
+            enable_cdp_theme_daemon: false,
+            protect_install_dirs: false,
+            enable_local_relay: true,
+            local_relay_port: 17890,
+            box_chrome_profiles: HashMap::new(),
+            chrome_ext_source_profile: "Default".to_string(),
+            chrome_shared_extension_ids: Vec::new(),
+            box_codex_auth_profiles: HashMap::new(),
+            host_codex_auth_profile: None,
+            enabled_agents: vec!["antigravity".to_string()],
+            custom_tool_paths: HashMap::new(),
+            load_error: None,
+            load_backup_path: None,
+        };
+
+        let snap = get_sandbox_snapshot(&cfg);
+        assert_eq!(snap.managed[0].border_color, "#00cc66");
+        sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_rename_box_with_section_file_root_and_reject_system_names() {
+        assert!(validate_box_name_for_manage("DefaultBox").is_err());
+        assert!(validate_box_name_for_manage("GlobalSettings").is_err());
+        assert!(validate_box_name_for_manage("UserSettings_123").is_err());
+        assert!(validate_box_name_for_manage("my_box_1").is_ok());
+
+        let tmp = make_temp_test_dir("sec_fileroot_rename");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let global_root = tmp.join("GlobalRoot");
+        let section_root = tmp.join("SectionCustomRoot");
+        fs::create_dir_all(section_root.join("box1").join("data")).unwrap();
+
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nFileRootPath={}\\%SANDBOX%\r\n",
+                global_root.display(),
+                section_root.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: tmp.join("home").to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: global_root.to_string_lossy().into_owned(),
+            ide_exe: String::new(),
+            agent_candidates: vec![],
+            project_dirs: vec![],
+            removed_project_dirs: vec![],
+            managed_boxes: Some(vec!["box1".to_string()]),
+            conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![],
+            chrome_exe: String::new(),
+            enable_cdp_theme_daemon: false,
+            protect_install_dirs: false,
+            enable_local_relay: true,
+            local_relay_port: 17890,
+            box_chrome_profiles: HashMap::new(),
+            chrome_ext_source_profile: "Default".to_string(),
+            chrome_shared_extension_ids: Vec::new(),
+            box_codex_auth_profiles: HashMap::new(),
+            host_codex_auth_profile: None,
+            enabled_agents: vec!["antigravity".to_string()],
+            custom_tool_paths: HashMap::new(),
+            load_error: None,
+            load_backup_path: None,
+        };
+
+        let mock_ops = MockRuntimeOps::stopped();
+        assert!(sync_all_sandboxes_with_ops(&mut cfg, &cfg_file, Some("DefaultBox"), "#00cc66", false, &mock_ops).is_err());
+        assert!(update_existing_sandbox_with_ops(&mut cfg, &cfg_file, "box1", "GlobalSettings", "#00cc66", &mock_ops).is_err());
+
+        update_existing_sandbox_with_ops(&mut cfg, &cfg_file, "box1", "box1_renamed", "#3399ff", &mock_ops).unwrap();
+        assert!(!section_root.join("box1").exists());
+        assert!(section_root.join("box1_renamed").join("data").exists());
+        assert!(!global_root.join("box1_renamed").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_powershell_encoded_command_roundtrip() {
+        let workdir = Path::new(r"E:\Projects\My 'App' (v2)\src");
+        let cli = Path::new(r"C:\Program Files\NodeJS\claude.cmd");
+        let encoded = build_powershell_encoded_command("box'1", "Claude", workdir, cli, None);
+        assert!(!encoded.contains(' '));
+        assert!(!encoded.contains('"'));
+        let decoded = decode_base64_utf16le(&encoded);
+        assert!(decoded.contains("WindowTitle = '[box''1] Claude'"));
+        assert!(decoded.contains(r"Set-Location -LiteralPath 'E:\Projects\My ''App'' (v2)\src'"));
+        assert!(decoded.contains(r"& 'C:\Program Files\NodeJS\claude.cmd'"));
+    }
+
+    #[test]
+    fn test_cleanup_disabled_preset_and_removed_conflict_dir() {
+        let tmp = make_temp_test_dir("cleanup_disabled");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let host_home = tmp.join("home");
+        let sb_root = tmp.join("Sandboxes");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+
+        let u = host_home.to_string_lossy().into_owned();
+        let initial_ini = format!(
+            "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nWriteFilePath=%AppData%\\Cursor\r\nOpenFilePath={u}\\.cursor\\extensions\r\nOpenFilePath={u}\\.agents\r\nClosedFilePath=D:\\OS\\MacType\\*\r\n",
+            sb_root.display()
+        );
+        fs::write(&ini, initial_ini).unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: u.clone(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            ide_exe: String::new(),
+            agent_candidates: vec![],
+            project_dirs: vec![],
+            removed_project_dirs: vec![],
+            managed_boxes: Some(vec!["box1".to_string()]),
+            conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![r"D:\OS\MacType".to_string()],
+            chrome_exe: String::new(),
+            enable_cdp_theme_daemon: false,
+            protect_install_dirs: false,
+            enable_local_relay: true,
+            local_relay_port: 17890,
+            box_chrome_profiles: HashMap::new(),
+            chrome_ext_source_profile: "Default".to_string(),
+            chrome_shared_extension_ids: Vec::new(),
+            box_codex_auth_profiles: HashMap::new(),
+            host_codex_auth_profile: None,
+            enabled_agents: vec!["antigravity".to_string()],
+            custom_tool_paths: HashMap::new(),
+            load_error: None,
+            load_backup_path: None,
+        };
+
+        let snap_before = get_sandbox_snapshot(&cfg);
+        assert!(snap_before.managed[0].stale_removed_count >= 3);
+
+        sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
+        assert!(cfg.removed_conflict_dll_dirs.is_empty());
+
+        let lines = read_ini_lines_auto(&ini).unwrap();
+        let (s, e) = find_section_bounds(&lines, "box1").unwrap();
+        let sec = &lines[s..e];
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case(r"WriteFilePath=%AppData%\Cursor")));
+        assert!(!sec.iter().any(|l| l.to_ascii_lowercase().contains(r"\.cursor\extensions")));
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case(r"ClosedFilePath=D:\OS\MacType\*")));
+        // `.agents` is shared by antigravity too, so it must stay!
+        assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(r"OpenFilePath={u}\.agents"))));
+
+        let snap_after = get_sandbox_snapshot(&cfg);
+        assert_eq!(snap_after.managed[0].issue_count(), 0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_electron_relay_args_and_powershell_encoding_online_and_offline() {
+        assert!(electron_relay_args(None).is_empty());
+        assert!(electron_relay_args(Some(0)).is_empty());
+        let args = electron_relay_args(Some(17890));
+        assert_eq!(
+            args,
+            vec![
+                "--proxy-server=http://127.0.0.1:17890",
+                "--proxy-bypass-list=localhost;127.0.0.1;[::1]",
+                "--disable-quic",
+            ]
+        );
+
+        let workdir = Path::new(r"E:\Projects");
+        let cli = Path::new(r"E:\Env\nodejs\claude.cmd");
+        let online = decode_base64_utf16le(&build_powershell_encoded_command(
+            "AG_Pro_1",
+            "Claude",
+            workdir,
+            cli,
+            Some(17890),
+        ));
+        assert!(online.contains("$env:HTTP_PROXY='http://127.0.0.1:17890'"));
+        assert!(online.contains("$env:HTTPS_PROXY='http://127.0.0.1:17890'"));
+        assert!(online.contains("$env:ALL_PROXY='http://127.0.0.1:17890'"));
+
+        let offline = decode_base64_utf16le(&build_powershell_encoded_command(
+            "AG_Pro_1",
+            "Claude",
+            workdir,
+            cli,
+            None,
+        ));
+        assert!(!offline.contains("17890"));
+        assert!(!offline.contains("HTTP_PROXY"));
+    }
+
+    #[test]
+    fn test_app_config_legacy_json_defaults_relay_enabled_17890() {
+        let tmp = make_temp_test_dir("legacy_relay_cfg");
+        let cfg_file = tmp.join("config.json");
+        fs::write(&cfg_file, r#"{"userHome":"C:\\Users\\cc"}"#).unwrap();
+        let cfg = AppConfig::load(&cfg_file, None);
+        assert!(cfg.enable_local_relay);
+        assert_eq!(cfg.local_relay_port, 17890);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_apply_relay_proxy_refuses_host_process() {
+        let res = apply_relay_proxy_with_guard(false, Some(17890), 17890, 0, "", "");
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("宿主机"));
+    }
+
+    #[test]
+    fn test_electron_gui_start_args_shared_by_launch_and_wake() {
+        let exe = Path::new(r"C:\Apps\Antigravity\Antigravity.exe");
+        let with_cdp_and_relay = build_electron_gui_start_args("runaanis06", exe, true, Some(17890));
+        assert_eq!(
+            with_cdp_and_relay,
+            vec![
+                "/box:runaanis06",
+                r"C:\Apps\Antigravity\Antigravity.exe",
+                "--no-sandbox",
+                "--remote-debugging-port=0",
+                "--proxy-server=http://127.0.0.1:17890",
+                "--proxy-bypass-list=localhost;127.0.0.1;[::1]",
+                "--disable-quic",
+            ]
+        );
+
+        let plain = build_electron_gui_start_args("wwcc671", exe, false, None);
+        assert_eq!(
+            plain,
+            vec![
+                "/box:wwcc671",
+                r"C:\Apps\Antigravity\Antigravity.exe",
+                "--no-sandbox",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_antigravity_preset_isolates_theme_daemon_temp_files() {
+        let cfg = AppConfig {
+            enabled_agents: vec!["antigravity".to_string()],
+            ..AppConfig::default()
+        };
+        let writes = required_write_paths(&cfg);
+        assert!(writes.iter().any(|p| p == r"%LocalAppData%\Temp\ag-theme-daemon.log"));
+        assert!(writes.iter().any(|p| p == r"%LocalAppData%\Temp\ag-cdp-relaunch-guard.json"));
+        assert!(writes.iter().any(|p| p == r"%LocalAppData%\Temp\ag-win32-lnk-sig.json"));
+    }
+
+    #[test]
+    fn test_wincred_target_matcher_and_host_guard() {
+        assert!(winapi::is_antigravity_wincred_target("gemini:antigravity"));
+        assert!(winapi::is_antigravity_wincred_target("gemini:antigravity-cli"));
+        assert!(winapi::is_antigravity_wincred_target("Antigravity"));
+        assert!(winapi::is_antigravity_wincred_target("jetski_oauth_token"));
+        assert!(!winapi::is_antigravity_wincred_target("WindowsLive:target=virtualapp/didlogical"));
+        assert!(!winapi::is_antigravity_wincred_target("GitHub - https://github.com"));
+
+        let res = winapi::tombstone_antigravity_wincred_with_guard(false);
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("宿主机"));
+    }
+
+    #[test]
+    fn test_account_chrome_profile_mismatch_warning() {
+        let tmp = make_temp_test_dir("chrome_acc_mismatch");
+        let ini = tmp.join("Sandboxie.ini");
+        let host_home = tmp.join("home");
+        let sb_root = tmp.join("Sandboxes");
+
+        let chrome_dir = host_home.join(r"AppData\Local\Google\Chrome\User Data");
+        fs::create_dir_all(&chrome_dir).unwrap();
+        fs::write(
+            chrome_dir.join("Local State"),
+            r#"{"profile":{"info_cache":{"Profile 14":{"name":"Box1","user_name":"expected@gmail.com"}}}}"#,
+        )
+        .unwrap();
+
+        let box_ag_dir = sb_root
+            .join("box1")
+            .join(r"user\current\AppData\Roaming\Antigravity");
+        fs::create_dir_all(&box_ag_dir).unwrap();
+        fs::write(
+            box_ag_dir.join("app_storage.json"),
+            r#"{"agy.onboarding.lastLoginUsername":"other@gmail.com"}"#,
+        )
+        .unwrap();
+
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\n",
+                sb_root.display()
+            ),
+        )
+        .unwrap();
+
+        let mut profiles = HashMap::new();
+        profiles.insert("box1".to_string(), "Profile 14".to_string());
+
+        let cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            ide_exe: String::new(),
+            agent_candidates: vec![],
+            project_dirs: vec![],
+            removed_project_dirs: vec![],
+            managed_boxes: Some(vec!["box1".to_string()]),
+            conflict_dll_dirs: vec![],
+            removed_conflict_dll_dirs: vec![],
+            chrome_exe: String::new(),
+            enable_cdp_theme_daemon: true,
+            protect_install_dirs: false,
+            enable_local_relay: true,
+            local_relay_port: 17890,
+            box_chrome_profiles: profiles,
+            chrome_ext_source_profile: "Default".to_string(),
+            chrome_shared_extension_ids: Vec::new(),
+            box_codex_auth_profiles: HashMap::new(),
+            host_codex_auth_profile: None,
+            enabled_agents: vec!["antigravity".to_string()],
+            custom_tool_paths: HashMap::new(),
+            load_error: None,
+            load_backup_path: None,
+        };
+
+        let snap = get_sandbox_snapshot(&cfg);
+        let warn = snap.managed[0].account_warning.as_deref().unwrap();
+        assert!(warn.contains("不一致"));
+        assert!(warn.contains("other@gmail.com"));
+        assert!(warn.contains("expected@gmail.com"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_remove_existing_sandbox_rejects_empty_and_protects_root() {
+        let tmp = make_temp_test_dir("remove_guard");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let sb_root = tmp.join("Sandboxes");
+        let sentinel = sb_root.join("other_box").join("important.txt");
+        fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        fs::write(&sentinel, b"KEEP_ME").unwrap();
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\n",
+                sb_root.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: tmp.join("home").to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["box1".to_string()]),
+            ..AppConfig::default()
+        };
+
+        assert!(remove_existing_sandbox(&mut cfg, &cfg_file, "", true).is_err());
+        assert!(remove_existing_sandbox(&mut cfg, &cfg_file, "DefaultBox", true).is_err());
+        assert!(remove_existing_sandbox(&mut cfg, &cfg_file, "nonexistent_box", true).is_err());
+        assert!(!is_safe_box_data_dir_to_delete(&sb_root, "box1", &cfg));
+        assert!(!is_safe_box_data_dir_to_delete(Path::new(r"C:\"), "box1", &cfg));
+        assert!(sentinel.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_create_box_refuses_hijacking_existing_unmanaged_box() {
+        let tmp = make_temp_test_dir("no_hijack_unmanaged");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let sb_root = tmp.join("Sandboxes");
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[BrowserThrowaway]\r\nEnabled=y\r\nAutoDelete=y\r\n",
+                sb_root.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: tmp.join("home").to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec![]),
+            ..AppConfig::default()
+        };
+
+        let res = sync_all_sandboxes(&mut cfg, &cfg_file, Some("browserthrowaway"), "#00cc66", false);
+        assert!(res.is_err());
+        assert!(!cfg.is_box_managed("BrowserThrowaway"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_claude_credentials_isolated_and_disabled_gui_read_path_cleaned() {
+        let tmp = make_temp_test_dir("claude_cred_and_readpath");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let host_home = tmp.join("home");
+        let sb_root = tmp.join("Sandboxes");
+        let fake_cursor_dir = tmp.join("Apps").join("Cursor");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::create_dir_all(&fake_cursor_dir).unwrap();
+        let fake_cursor_exe = fake_cursor_dir.join("Cursor.exe");
+        fs::write(&fake_cursor_exe, b"stub").unwrap();
+
+        let mut custom = HashMap::new();
+        custom.insert("cursor".to_string(), fake_cursor_exe.to_string_lossy().into_owned());
+
+        let mut cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["box1".to_string()]),
+            protect_install_dirs: true,
+            enabled_agents: vec!["claude_code".to_string(), "antigravity".to_string()],
+            custom_tool_paths: custom,
+            ..AppConfig::default()
+        };
+
+        let writes = required_write_paths(&cfg);
+        assert!(writes
+            .iter()
+            .any(|p| p.ends_with(r"\.claude\.credentials.json")));
+
+        let u = host_home.to_string_lossy().into_owned();
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nReadFilePath={}\r\nOpenCredentials=y\r\nOpenFilePath={u}\\.agents\r\n",
+                sb_root.display(),
+                fake_cursor_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let snap_before = get_sandbox_snapshot(&cfg);
+        assert!(snap_before.managed[0].stale_removed_count >= 2);
+        assert!(check_open_credentials_error(&cfg, "box1").is_some());
+
+        sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
+        let lines = read_ini_lines_auto(&ini).unwrap();
+        let (s, e) = find_section_bounds(&lines, "box1").unwrap();
+        let sec = &lines[s..e];
+        assert!(!sec
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(&format!("ReadFilePath={}", fake_cursor_dir.display()))));
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case("OpenCredentials=y")));
+        assert!(check_open_credentials_error(&cfg, "box1").is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_case_insensitive_ini_grouping_and_user_home_expansion() {
+        let tmp = make_temp_test_dir("grouping_ci_user");
+        let ini = tmp.join("Sandboxie.ini");
+        let host_home = tmp.join("CustomHomeUser");
+        let sb_root = tmp.join("Sandboxes");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+
+        let mut lines = vec![
+            "[GlobalSettings]".to_string(),
+            format!("FileRootPath={}\\%USER%\\%SANDBOX%", sb_root.display()),
+            "[UserSettings_1234]".to_string(),
+            "boxgrouping=:DefaultBox,(WorkGroup:box1,box2)".to_string(),
+            "[box1]".to_string(),
+            "Enabled=y".to_string(),
+            "bordercolor=#3399ff,ttl".to_string(),
+        ];
+
+        ensure_box_in_grouping(&mut lines, Some("box1"), "box1_v2");
+        assert!(lines
+            .iter()
+            .any(|l| l == "BoxGrouping=:DefaultBox,(WorkGroup:box1_v2,box2)"));
+        remove_box_from_grouping(&mut lines, "box1_v2");
+        assert!(lines
+            .iter()
+            .any(|l| l == "BoxGrouping=:DefaultBox,(WorkGroup:box2)"));
+        remove_box_from_grouping(&mut lines, "box2");
+        assert!(lines.iter().any(|l| l == "BoxGrouping=:DefaultBox"));
+
+        fs::write(&ini, lines.join("\r\n")).unwrap();
+        let cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: tmp.join("Fallback").to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        };
+        let resolved = resolve_box_data_dir(&cfg, &lines, "box1");
+        assert_eq!(resolved, sb_root.join("CustomHomeUser").join("box1"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_corrupt_config_no_duplicate_backup_when_disabled() {
+        let tmp = make_temp_test_dir("corrupt_no_dup");
+        let cfg_file = tmp.join("config.json");
+        fs::write(&cfg_file, "{ broken").unwrap();
+
+        let c1 = AppConfig::load(&cfg_file, None);
+        assert!(c1.load_error.is_some());
+        let c2 = AppConfig::load_with_backup(&cfg_file, None, false);
+        assert!(c2.load_error.is_some());
+
+        let backups: Vec<_> = fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_prepare_box_with_guard_refuses_host() {
+        let req = PrepareBoxRequest {
+            apply_relay: true,
+            relay_port: Some(17890),
+            configured_relay_port: 17890,
+            apply_chrome: true,
+            chrome_exe: r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
+            clear_wincred: true,
+            launch_exe: Some("notepad.exe".to_string()),
+            ..PrepareBoxRequest::default()
+        };
+        assert_eq!(prepare_box_with_guard(false, &req), PREPARE_EXIT_NOT_IN_SANDBOX);
+    }
+
+    #[test]
+    fn test_multiline_box_grouping_rename_create_remove() {
+        // Subgroup line appearing BEFORE root line must still update in-place without duplicating to root
+        let mut lines = vec![
+            "[GlobalSettings]".to_string(),
+            "[UserSettings_1234]".to_string(),
+            "BoxGrouping=Work:box1,box2".to_string(),
+            "BoxGrouping=:DefaultBox,Work".to_string(),
+            "[box1]".to_string(),
+            "Enabled=y".to_string(),
+        ];
+
+        ensure_box_in_grouping(&mut lines, Some("box1"), "box1_v2");
+        assert_eq!(lines[2], "BoxGrouping=Work:box1_v2,box2");
+        assert_eq!(lines[3], "BoxGrouping=:DefaultBox,Work");
+
+        // Creating a new box appends to root line
+        ensure_box_in_grouping(&mut lines, None, "box3");
+        assert_eq!(lines[2], "BoxGrouping=Work:box1_v2,box2");
+        assert_eq!(lines[3], "BoxGrouping=:DefaultBox,Work,box3");
+
+        // Removing a box from subgroup removes it without touching root
+        remove_box_from_grouping(&mut lines, "box1_v2");
+        assert_eq!(lines[2], "BoxGrouping=Work:box2");
+        assert_eq!(lines[3], "BoxGrouping=:DefaultBox,Work,box3");
+
+        // When no root line exists, creating a new box inserts a root BoxGrouping=: line
+        let mut no_root = vec![
+            "[UserSettings_1234]".to_string(),
+            "BoxGrouping=Work:box1".to_string(),
+            "[box1]".to_string(),
+        ];
+        ensure_box_in_grouping(&mut no_root, None, "box_new");
+        assert_eq!(no_root[1], "BoxGrouping=Work:box1");
+        assert_eq!(no_root[2], "BoxGrouping=:box_new");
+    }
+
+    #[test]
+    fn test_open_credentials_truthy_variants_and_global_vs_box_error() {
+        let tmp = make_temp_test_dir("open_cred_variants");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let host_home = tmp.join("home");
+        let sb_root = tmp.join("Sandboxes");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["box1".to_string(), "box2".to_string()]),
+            ..AppConfig::default()
+        };
+
+        // Case 1: GlobalSettings has OpenCredentials=yes -> must tell user to edit [GlobalSettings] manually
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nOpenCredentials=yes\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nOpenCredentials=true\r\n\r\n[box2]\r\nEnabled=y\r\nOpenCredentials=1\r\n",
+                sb_root.display()
+            ),
+        )
+        .unwrap();
+
+        let snap = get_sandbox_snapshot(&cfg);
+        assert!(snap.managed.iter().all(|b| b.stale_removed_count >= 1));
+
+        let err_global_and_box = check_open_credentials_error(&cfg, "box1").unwrap();
+        assert!(err_global_and_box.contains("[GlobalSettings]"));
+        assert!(err_global_and_box.contains("手动"));
+
+        // Sync cleans box1/box2, leaving only GlobalSettings
+        sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
+        let lines = read_ini_lines_auto(&ini).unwrap();
+        let (s1, e1) = find_section_bounds(&lines, "box1").unwrap();
+        assert!(!lines[s1..e1].iter().any(|l| is_truthy_open_credentials_line(l)));
+        let (s2, e2) = find_section_bounds(&lines, "box2").unwrap();
+        assert!(!lines[s2..e2].iter().any(|l| is_truthy_open_credentials_line(l)));
+
+        let err_global_only = check_open_credentials_error(&cfg, "box1").unwrap();
+        assert!(err_global_only.contains("[GlobalSettings]"));
+        assert!(err_global_only.contains("手动"));
+
+        // Case 2: Only box1 has OpenCredentials=yes -> must suggest sync
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nOpenCredentials=yes\r\n",
+                sb_root.display()
+            ),
+        )
+        .unwrap();
+        let err_box_only = check_open_credentials_error(&cfg, "box1").unwrap();
+        assert!(err_box_only.contains("一键同步托管配置"));
+        assert!(!err_box_only.contains("[GlobalSettings]"));
+
+        sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
+        assert!(check_open_credentials_error(&cfg, "box1").is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_clean_sandbox_antigravity_auth_files_corrupt_and_gemini() {
+        let tmp = make_temp_test_dir("clean_auth_files");
+        let box_user = tmp.join(r"box1\user\current");
+        let ag_dir = box_user.join(r"AppData\Roaming\Antigravity");
+        let gemini_dir = box_user.join(".gemini");
+        fs::create_dir_all(&ag_dir).unwrap();
+        fs::create_dir_all(&gemini_dir).unwrap();
+
+        let app_storage = ag_dir.join("app_storage.json");
+        let g_accounts = gemini_dir.join("google_accounts.json");
+        let oauth_creds = gemini_dir.join("oauth_creds.json");
+
+        // Valid app_storage.json + Gemini files
+        fs::write(
+            &app_storage,
+            r#"{"agy.onboarding.lastLoginUsername":"alice@example.com","other":1}"#,
+        )
+        .unwrap();
+        fs::write(&g_accounts, r#"{"active":"alice@example.com"}"#).unwrap();
+        fs::write(&oauth_creds, r#"{"token":"secret"}"#).unwrap();
+
+        let notes = clean_sandbox_antigravity_auth_files(&box_user);
+        assert!(notes.is_empty());
+        let updated: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&app_storage).unwrap()).unwrap();
+        assert!(updated.get("agy.onboarding.lastLoginUsername").is_none());
+        assert_eq!(updated.get("other").and_then(|v| v.as_i64()), Some(1));
+        assert!(!g_accounts.exists());
+        assert!(!oauth_creds.exists());
+
+        // Corrupt app_storage.json must be quarantined to `.corrupt-*` with a warning note instead of deleted
+        fs::write(&app_storage, "{truncated json").unwrap();
+        let notes2 = clean_sandbox_antigravity_auth_files(&box_user);
+        assert_eq!(notes2.len(), 1);
+        assert!(notes2[0].contains(".corrupt-"));
+        assert!(!app_storage.exists());
+        let corrupt_backups: Vec<_> = fs::read_dir(&ag_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("app_storage.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(corrupt_backups.len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_normalize_windows_dir_path_preserves_drive_root() {
+        assert_eq!(normalize_windows_dir_path(r"E:\"), r"E:\");
+        assert_eq!(normalize_windows_dir_path(r"E:\\"), r"E:\");
+        assert_eq!(normalize_windows_dir_path(r" C:\ "), r"C:\");
+        assert_eq!(normalize_windows_dir_path(r"E:\Projects\"), r"E:\Projects");
+        assert_eq!(normalize_windows_dir_path(r"E:\Projects\\"), r"E:\Projects");
+        assert_eq!(normalize_rule_key(r"OpenFilePath=E:\"), r"openfilepath=e:\");
+
+        let tmp = make_temp_test_dir("drive_root_path");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let host_home = tmp.join("home");
+        let sb_root = tmp.join("Sandboxes");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            project_dirs: vec![r"E:\".to_string()],
+            managed_boxes: Some(vec!["box1".to_string()]),
+            ..AppConfig::default()
+        };
+        assert_eq!(required_open_paths(&cfg)[0], r"E:\");
+
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nOpenFilePath=E:\\\r\n",
+                sb_root.display()
+            ),
+        )
+        .unwrap();
+
+        let snap = get_sandbox_snapshot(&cfg);
+        assert_eq!(snap.managed[0].trailing_slash_count, 0);
+
+        sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
+        let lines = read_ini_lines_auto(&ini).unwrap();
+        assert!(lines.iter().any(|l| l == r"OpenFilePath=E:\"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_hide_message_case_insensitive_sync() {
+        let tmp = make_temp_test_dir("hide_msg_ci");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let host_home = tmp.join("home");
+        let sb_root = tmp.join("Sandboxes");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["box1".to_string()]),
+            ..AppConfig::default()
+        };
+
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[UserSettings_1234]\r\nsbiectrl_hidemessage=2205,foo\r\nsbiectrl_hidemessage=2189,bar\r\n\r\n[box1]\r\nEnabled=y\r\n",
+                sb_root.display()
+            ),
+        )
+        .unwrap();
+
+        sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
+        let lines = read_ini_lines_auto(&ini).unwrap();
+        let (us, ue) = find_section_bounds(&lines, "UserSettings_1234").unwrap();
+        let count_2205 = lines[us + 1..ue]
+            .iter()
+            .filter(|l| strip_prefix_ascii_ci(l.trim(), "SbieCtrl_HideMessage=2205").is_some())
+            .count();
+        let count_2189 = lines[us + 1..ue]
+            .iter()
+            .filter(|l| strip_prefix_ascii_ci(l.trim(), "SbieCtrl_HideMessage=2189").is_some())
+            .count();
+        assert_eq!(count_2205, 1);
+        assert_eq!(count_2189, 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_backfill_skips_ntfs_directory_junction() {
+        let tmp = make_temp_test_dir("junction_skip");
+        let external = tmp.join("external_cache");
+        let q_root = tmp.join("quarantine");
+        let q_nm = q_root.join(".gemini").join("config").join("node_modules");
+        let junction_path = q_nm.join("linked_pkg");
+        let host_root = tmp.join("host_home");
+        fs::create_dir_all(&external).unwrap();
+        fs::create_dir_all(&q_nm).unwrap();
+        fs::create_dir_all(&host_root).unwrap();
+        fs::write(external.join("secret.txt"), b"DO_NOT_COPY").unwrap();
+        fs::write(q_nm.join("local.txt"), b"SAFE_LOCAL").unwrap();
+
+        let status = Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction_path.to_string_lossy(),
+                &external.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .expect("failed to run mklink /J");
+        assert!(status.success(), "mklink /J should succeed on local NTFS");
+
+        let meta = fs::symlink_metadata(&junction_path).unwrap();
+        assert!(
+            is_reparse_point_or_symlink(&meta),
+            "NTFS junction must be detected as a reparse point"
+        );
+
+        let mut rescued = 0usize;
+        let mut conflicts = Vec::new();
+        let mut failures = Vec::new();
+        backfill_missing_only_from_quarantine(
+            "box1",
+            &q_root,
+            &q_nm,
+            &host_root,
+            &mut rescued,
+            &mut conflicts,
+            &mut failures,
+        );
+        assert!(failures.is_empty());
+
+        assert_eq!(rescued, 1);
+        assert!(host_root
+            .join(".gemini")
+            .join("config")
+            .join("node_modules")
+            .join("local.txt")
+            .is_file());
+        assert!(!host_root
+            .join(".gemini")
+            .join("config")
+            .join("node_modules")
+            .join("linked_pkg")
+            .join("secret.txt")
+            .exists());
+
+        let _ = fs::remove_dir(&junction_path);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_global_file_root_without_sandbox_var_and_safe_delete_guards() {
+        let tmp = make_temp_test_dir("safe_delete_guards");
+        let sb_root = tmp.join("Sandboxes");
+        let proj_dir = tmp.join("Projects").join("MyRepo");
+        let host_home = tmp.join("Users").join("alice");
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::create_dir_all(&host_home).unwrap();
+
+        let cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.join("Sbie").to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            project_dirs: vec![proj_dir.to_string_lossy().into_owned()],
+            ..AppConfig::default()
+        };
+
+        let lines = vec![
+            "[GlobalSettings]".to_string(),
+            format!("FileRootPath={}\\%USER%", sb_root.display()),
+            "[box1]".to_string(),
+            "Enabled=y".to_string(),
+        ];
+        let resolved = resolve_box_data_dir(&cfg, &lines, "box1");
+        assert_eq!(resolved, sb_root.join("alice").join("box1"));
+
+        // Must block parent traversal, forward-slash system dirs, project dirs, and ancestors of project dirs
+        assert!(!is_safe_box_data_dir_to_delete(
+            &tmp.join("Sandboxes").join("..").join("box1"),
+            "box1",
+            &cfg
+        ));
+        assert!(!is_safe_box_data_dir_to_delete(
+            Path::new("C:/Windows"),
+            "Windows",
+            &cfg
+        ));
+        assert!(!is_safe_box_data_dir_to_delete(&proj_dir, "MyRepo", &cfg));
+        assert!(!is_safe_box_data_dir_to_delete(
+            &tmp.join("Projects"),
+            "Projects",
+            &cfg
+        ));
+        assert!(!is_safe_box_data_dir_to_delete(
+            &tmp.join("RandomFolder"),
+            "box1",
+            &cfg
+        ));
+        assert!(is_safe_box_data_dir_to_delete(
+            &sb_root.join("alice").join("box1"),
+            "box1",
+            &cfg
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_read_ini_lines_auto_decodes_ansi_and_rejects_corrupt_utf8_bom() {
+        let tmp = make_temp_test_dir("ini_encoding");
+        let bom_bad = tmp.join("bad_bom.ini");
+        fs::write(&bom_bad, [0xEF, 0xBB, 0xBF, 0xFF, 0xFE, b'a']).unwrap();
+        assert!(read_ini_lines_auto(&bom_bad).is_err());
+
+        let ansi_ini = tmp.join("ansi.ini");
+        // "Open=中文" in GBK (CP936)
+        fs::write(&ansi_ini, [b'O', b'p', b'e', b'n', b'=', 0xD6, 0xD0, 0xCE, 0xC4]).unwrap();
+        match read_ini_lines_auto(&ansi_ini) {
+            Ok(lines) => {
+                assert!(!lines[0].contains('\u{FFFD}'));
+                assert!(lines[0].starts_with("Open="));
+            }
+            Err(_) => {
+                // On non-GBK ANSI code pages with strict MB_ERR_INVALID_CHARS, rejecting invalid bytes is also safe (no U+FFFD corruption)
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_is_safe_http_url_and_duplicate_section_snapshot() {
+        assert!(is_safe_http_url("https://accounts.google.com"));
+        assert!(is_safe_http_url("http://127.0.0.1:8080/callback"));
+        assert!(!is_safe_http_url("javascript:alert(1)"));
+        assert!(!is_safe_http_url("https://example.com & calc.exe"));
+        assert!(!is_safe_http_url("https://example.com%TEMP%"));
+        assert!(!is_safe_http_url("https://example.com\ncalc"));
+
+        let tmp = make_temp_test_dir("dup_section");
+        let ini = tmp.join("Sandboxie.ini");
+        let sb_root = tmp.join("Sandboxes");
+        let host_home = tmp.join("home");
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::create_dir_all(&host_home).unwrap();
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nBorderColor=#00cc66,ttl\r\n\r\n[BOX1]\r\nFakeAdminRights=y\r\nBorderColor=#ef4444,ttl\r\n",
+                sb_root.display()
+            ),
+        )
+        .unwrap();
+
+        let cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["box1".to_string()]),
+            ..AppConfig::default()
+        };
+
+        let snap = get_sandbox_snapshot(&cfg);
+        assert_eq!(snap.managed.len(), 1);
+        assert_eq!(snap.managed[0].border_color, "#00cc66");
+        assert_eq!(snap.managed[0].stale_removed_count, 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_s01_safe_delete_blocks_protected_subdirs_and_junctions() {
+        let tmp = make_temp_test_dir("s01_safe_delete");
+        let prog_files_sb_root = tmp.join("Program Files").join("Sandbox");
+        let valid_box = prog_files_sb_root.join("box1");
+        let unrelated_pf = tmp.join("Program Files").join("SomeApp");
+        let host_home = tmp.join("Users").join("alice");
+        let home_subdir = host_home.join("box1");
+        let proj_root = tmp.join("Projects");
+        let proj_subdir = proj_root.join("box1");
+        let external_target = tmp.join("ExternalVictim");
+        let junction_box = prog_files_sb_root.join("junc_box");
+
+        fs::create_dir_all(&valid_box).unwrap();
+        fs::create_dir_all(&unrelated_pf).unwrap();
+        fs::create_dir_all(&home_subdir).unwrap();
+        fs::create_dir_all(&proj_subdir).unwrap();
+        fs::create_dir_all(&external_target).unwrap();
+
+        let status = Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction_box.to_string_lossy(),
+                &external_target.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.join("Sbie").to_string_lossy().into_owned(),
+            sandbox_root_dir: prog_files_sb_root.to_string_lossy().into_owned(),
+            project_dirs: vec![proj_root.to_string_lossy().into_owned()],
+            ..AppConfig::default()
+        };
+
+        assert!(is_safe_box_data_dir_to_delete(&valid_box, "box1", &cfg));
+        assert!(!is_safe_box_data_dir_to_delete(&home_subdir, "box1", &cfg));
+        assert!(!is_safe_box_data_dir_to_delete(&proj_subdir, "box1", &cfg));
+        assert!(!is_safe_box_data_dir_to_delete(&unrelated_pf, "SomeApp", &cfg));
+        assert!(!is_safe_box_data_dir_to_delete(
+            Path::new(r"C:\Program Files\box1"),
+            "box1",
+            &cfg
+        ));
+        assert!(!is_safe_box_data_dir_to_delete(
+            Path::new(r"C:\Windows\System32"),
+            "System32",
+            &cfg
+        ));
+        assert!(!is_safe_box_data_dir_to_delete(&junction_box, "junc_box", &cfg));
+
+        assert_eq!(
+            winapi::parse_service_image_exe_path(r#""D:\Program Files\Sandboxie-Plus\SbieSvc.exe""#),
+            Some(PathBuf::from(r"D:\Program Files\Sandboxie-Plus\SbieSvc.exe"))
+        );
+        assert_eq!(
+            winapi::parse_service_image_exe_path(r"\??\C:\Program Files\Sandboxie-Plus\SbieSvc.exe /svc"),
+            Some(PathBuf::from(r"C:\Program Files\Sandboxie-Plus\SbieSvc.exe"))
+        );
+
+        let _ = fs::remove_dir(&junction_box);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_s02_ini_injection_and_dangerous_open_paths_rejected() {
+        let tmp = make_temp_test_dir("s02_ini_inj");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg = AppConfig {
+            user_home: r"C:\Users\alice".to_string(),
+            sandboxie_dir: r"D:\Program Files\Sandboxie-Plus".to_string(),
+            project_dirs: vec![
+                r"E:\SafeProjects".to_string(),
+                "E:\\Bad\r\nOpenCredentials=y".to_string(),
+                r"E:\Wild\*".to_string(),
+                r"%AppData%\Evil".to_string(),
+                r"C:\".to_string(),
+                r"C:\Users\alice".to_string(),
+            ],
+            conflict_dll_dirs: vec![
+                r"D:\OS\MacType".to_string(),
+                "D:\\Bad\n[GlobalSettings]".to_string(),
+            ],
+            ..AppConfig::default()
+        };
+
+        let opens = required_open_paths(&cfg);
+        assert!(opens.iter().any(|p| p == r"E:\SafeProjects"));
+        assert!(!opens.iter().any(|p| p.contains("OpenCredentials")));
+        assert!(!opens.iter().any(|p| p.contains('*')));
+        assert!(!opens.iter().any(|p| p.contains("%AppData%")));
+        assert!(!opens.iter().any(|p| p.eq_ignore_ascii_case(r"C:\")));
+        assert!(!opens.iter().any(|p| p.eq_ignore_ascii_case(r"C:\Users\alice")));
+
+        let closed = required_closed_paths(&cfg);
+        assert!(closed.iter().any(|p| p == r"D:\OS\MacType\*"));
+        assert!(closed
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(CODEX_AUTH_VAULT_CLOSED_RULE)));
+        assert!(!closed.iter().any(|p| p.contains("[GlobalSettings]")));
+
+        assert!(write_ini_lines_atomic(&ini, &["[box1]".to_string(), "OpenFilePath=E:\\x\r\nOpenCredentials=y".to_string()]).is_err());
+        assert!(!ini.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_s03_intermediate_ntfs_junction_blocked_in_quarantine_and_auth_clean() {
+        let tmp = make_temp_test_dir("s03_mid_junction");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let host_home = tmp.join("host_home");
+        let sb_root = tmp.join("Sandboxes");
+        let external_host_dir = tmp.join("VictimHostGemini");
+        let victim_conv = external_host_dir.join("antigravity").join("conversations");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&victim_conv).unwrap();
+        fs::write(victim_conv.join("important.pb"), b"HOST_DATA").unwrap();
+        fs::write(external_host_dir.join("google_accounts.json"), b"{\"active\":\"host@example.com\"}").unwrap();
+
+        let box_user = sb_root.join("box1").join(r"user\current");
+        fs::create_dir_all(&box_user).unwrap();
+        let mid_junction = box_user.join(".gemini");
+        let status = Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &mid_junction.to_string_lossy(),
+                &external_host_dir.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // 1) clean_sandbox_antigravity_auth_files must NOT delete host google_accounts.json through `.gemini` junction
+        let auth_notes = clean_sandbox_antigravity_auth_files(&box_user);
+        assert!(auth_notes.iter().any(|n| n.contains("安全拦截")));
+        assert!(external_host_dir.join("google_accounts.json").is_file());
+
+        // 2) quarantine_and_rescue_shadows must NOT rename host conversations through `.gemini` junction
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\n",
+                sb_root.display()
+            ),
+        )
+        .unwrap();
+        let mut cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["box1".to_string()]),
+            enabled_agents: vec!["antigravity".to_string()],
+            ..AppConfig::default()
+        };
+        let mock_ops = MockRuntimeOps::stopped();
+        let res = sync_all_sandboxes_with_ops(&mut cfg, &cfg_file, None, "#00cc66", false, &mock_ops).unwrap();
+        assert!(!res.backfill_failures.is_empty());
+        assert!(victim_conv.join("important.pb").is_file());
+
+        let _ = fs::remove_dir(&mid_junction);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_s04_chrome_profile_and_progid_validators_reject_injection() {
+        assert!(is_valid_chrome_profile_dir("Default"));
+        assert!(is_valid_chrome_profile_dir("Profile 16"));
+        assert!(!is_valid_chrome_profile_dir(r#"Profile 1" --gpu-launcher="calc"#));
+        assert!(!is_valid_chrome_profile_dir(r"..\Evil"));
+        assert!(!is_valid_chrome_profile_dir("--flag"));
+        assert!(!is_valid_chrome_profile_dir("a\\b"));
+
+        assert!(is_valid_progid("MSEdgeHTM"));
+        assert!(is_valid_progid("ChromeHTML.ABC_1-2"));
+        assert!(!is_valid_progid(r"ChromeHTML\..\..\Evil"));
+        assert!(!is_valid_progid("Bad ProgId"));
+
+        let filtered = chrome_profile_target_progids(&[
+            "MSEdgeHTM".to_string(),
+            r"Bad\Traversal".to_string(),
+        ]);
+        assert_eq!(filtered, vec!["http", "https", "ChromeHTML", "MSEdgeHTM"]);
+    }
+
+    #[test]
+    fn test_s05_powershell_escapes_unicode_smart_single_quotes() {
+        let workdir = Path::new("E:\\Projects\\Alice\u{2019}s;Write-Host PWN");
+        let cli = Path::new("E:\\Bin\\tool\u{2018}v1\u{201A}\u{201B}.cmd");
+        let encoded = build_powershell_encoded_command("box1", "Codex", workdir, cli, None);
+        let decoded = decode_base64_utf16le(&encoded);
+        assert!(decoded.contains("Alice\u{2019}\u{2019}s;Write-Host PWN"));
+        assert!(decoded.contains("tool\u{2018}\u{2018}v1\u{201A}\u{201A}\u{201B}\u{201B}.cmd"));
+    }
+
+    #[test]
+    fn test_s06_open_credentials_fail_closed_and_template_inheritance() {
+        let tmp = make_temp_test_dir("s06_opencred_tpl");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg = AppConfig {
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        };
+        // Missing INI -> Fail-Closed (must return Some error)
+        assert!(check_open_credentials_error(&cfg, "box1").is_some());
+
+        // Template inheritance -> must detect OpenCredentials=y inside referenced template
+        fs::write(
+            &ini,
+            "[GlobalSettings]\r\n\r\n[Template_Local_CustomCred]\r\nOpenCredentials=y\r\n\r\n[box1]\r\nEnabled=y\r\nTemplate=CustomCred\r\n",
+        )
+        .unwrap();
+        let err = check_open_credentials_error(&cfg, "box1").unwrap();
+        assert!(err.contains("Template_Local_CustomCred"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_s07_theme_patch_migrated_to_readonly_and_cdp_default_false() {
+        assert!(!AppConfig::default().enable_cdp_theme_daemon);
+
+        let tmp = make_temp_test_dir("s07_theme_ro");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let host_home = tmp.join("home");
+        let sb_root = tmp.join("Sandboxes");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+        let u = host_home.to_string_lossy().into_owned();
+
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nOpenFilePath={u}\\.gemini\\antigravity\\theme-patch\r\n",
+                sb_root.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: u.clone(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["box1".to_string()]),
+            protect_install_dirs: false,
+            enabled_agents: vec!["antigravity".to_string()],
+            ..AppConfig::default()
+        };
+        let mock_ops = MockRuntimeOps::stopped();
+        sync_all_sandboxes_with_ops(&mut cfg, &cfg_file, None, "#00cc66", false, &mock_ops).unwrap();
+
+        let lines = read_ini_lines_auto(&ini).unwrap();
+        let (s, e) = find_section_bounds(&lines, "box1").unwrap();
+        let sec = &lines[s..e];
+        assert!(!sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(
+            r"OpenFilePath={u}\.gemini\antigravity\theme-patch"
+        ))));
+        assert!(sec.iter().any(|l| l.eq_ignore_ascii_case(&format!(
+            r"ReadFilePath={u}\.gemini\antigravity\theme-patch"
+        ))));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_s08_url_and_box_name_validation() {
+        assert!(!is_safe_http_url("https://example.com/a!b"));
+        assert!(!is_safe_http_url("https://example.com/(test)"));
+        assert!(!is_safe_http_url("https://example.com;calc"));
+        let cfg = AppConfig::default();
+        assert!(matches!(probe_box_pids(&cfg, "bad box"), BoxPidProbe::Unknown(_)));
+        assert!(test_box_chrome_breakout(&cfg, "bad box", "https://accounts.google.com").is_err());
+        assert!(launch_target_in_box(&cfg, "bad box", "ag_agent").is_err());
+    }
+
+    #[test]
+    fn test_b01_corrupt_config_safe_reset_creates_backup_before_overwrite() {
+        let tmp = make_temp_test_dir("b01_safe_reset");
+        let cfg_file = tmp.join("config.json");
+        fs::write(&cfg_file, "{ runtime corruption").unwrap();
+
+        let loaded = AppConfig::load_with_backup(&cfg_file, None, false);
+        assert!(loaded.load_error.is_some());
+        assert!(loaded.load_backup_path.is_none());
+
+        let (fresh, bak) =
+            AppConfig::reset_corrupt_config_safely(&cfg_file, loaded.load_backup_path.as_deref())
+                .unwrap();
+        assert!(fresh.load_error.is_none());
+        assert_eq!(AppConfig::load(&cfg_file, None).managed_boxes, Some(Vec::new()));
+        let bak_path = bak.expect("must create backup before overwriting");
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), "{ runtime corruption");
+        let reloaded = AppConfig::load(&cfg_file, None);
+        assert!(reloaded.load_error.is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_b03_backfill_records_copy_and_reparse_failures() {
+        let tmp = make_temp_test_dir("b03_backfill_fail");
+        let q_root = tmp.join("quarantine");
+        let host_root = tmp.join("host_home");
+        let q_sub = q_root.join(".gemini").join("config");
+        fs::create_dir_all(&q_sub).unwrap();
+        fs::write(q_sub.join("good.json"), b"OK").unwrap();
+
+        // Plant a directory where a file expects a parent that is actually a regular file on host
+        fs::create_dir_all(host_root.join(".gemini")).unwrap();
+        fs::write(host_root.join(".gemini").join("config"), b"FILE_NOT_DIR").unwrap();
+
+        let mut rescued = 0usize;
+        let mut conflicts = Vec::new();
+        let mut failures = Vec::new();
+        backfill_missing_only_from_quarantine(
+            "box1",
+            &q_root,
+            &q_sub,
+            &host_root,
+            &mut rescued,
+            &mut conflicts,
+            &mut failures,
+        );
+        assert_eq!(rescued, 0);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].rel_path.contains("good.json"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_b04_i02_i06_three_state_probe_no_kill_on_config_only_and_reload_error() {
+        let tmp = make_temp_test_dir("b04_i02_i06");
+        let ini = tmp.join("Sandboxie.ini");
+        let cfg_file = tmp.join("config.json");
+        let sb_root = tmp.join("Sandboxes");
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::write(
+            &ini,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\n",
+                sb_root.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: tmp.join("home").to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["box1".to_string()]),
+            ..AppConfig::default()
+        };
+
+        // I-02: config-only delete on a running box must refuse WITHOUT calling terminate
+        let running_ops = MockRuntimeOps::running(vec![1234]);
+        let err = remove_existing_sandbox_with_ops(&mut cfg, &cfg_file, "box1", false, &running_ops)
+            .unwrap_err();
+        assert!(err.contains("不会强行终止"));
+        assert_eq!(running_ops.terminate_count(), 0);
+
+        // B-04: unknown probe state must refuse delete and rename
+        let unknown_ops = MockRuntimeOps::unknown("probe timeout");
+        assert!(remove_existing_sandbox_with_ops(&mut cfg, &cfg_file, "box1", false, &unknown_ops).is_err());
+        assert!(matches!(
+            stop_box_and_wait_with_ops(&cfg, "box1", 500, &unknown_ops),
+            StopBoxOutcome::ProbeFailed(_)
+        ));
+
+        // I-06: reload failure must be surfaced in SyncResult
+        let reload_fail_ops = MockRuntimeOps::stopped().with_reload_err("reload exit 1");
+        let res = sync_all_sandboxes_with_ops(&mut cfg, &cfg_file, None, "#00cc66", false, &reload_fail_ops)
+            .unwrap();
+        assert_eq!(res.reload_error.as_deref(), Some("reload exit 1"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_i04_utf16_strict_decoding_rejects_odd_bytes_and_unpaired_surrogates() {
+        let tmp = make_temp_test_dir("i04_utf16");
+
+        // Valid UTF-16LE
+        let valid_le = tmp.join("valid_le.ini");
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in "[box1]\r\nOpen=中文".encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&valid_le, &bytes).unwrap();
+        let lines = read_ini_lines_auto(&valid_le).unwrap();
+        assert_eq!(lines, vec!["[box1]", "Open=中文"]);
+
+        // Valid UTF-16BE
+        let valid_be = tmp.join("valid_be.ini");
+        let mut bytes_be = vec![0xFE, 0xFF];
+        for u in "[box1]".encode_utf16() {
+            bytes_be.extend_from_slice(&u.to_be_bytes());
+        }
+        fs::write(&valid_be, &bytes_be).unwrap();
+        assert_eq!(read_ini_lines_auto(&valid_be).unwrap(), vec!["[box1]"]);
+
+        // Odd byte count UTF-16LE -> Err
+        let odd_le = tmp.join("odd_le.ini");
+        fs::write(&odd_le, [0xFF, 0xFE, b'a', 0x00, 0x41]).unwrap();
+        assert!(read_ini_lines_auto(&odd_le).is_err());
+
+        // Unpaired surrogate UTF-16LE (0xD800) -> Err
+        let bad_surrogate = tmp.join("bad_surr.ini");
+        fs::write(&bad_surrogate, [0xFF, 0xFE, 0x00, 0xD8]).unwrap();
+        assert!(read_ini_lines_auto(&bad_surrogate).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_i07_backup_rotation_preserves_manual_user_backups() {
+        let tmp = make_temp_test_dir("i07_bak_rotate");
+        let ini = tmp.join("Sandboxie.ini");
+        fs::write(&ini, "[GlobalSettings]\r\n").unwrap();
+
+        let manual = tmp.join("Sandboxie.ini.manual.bak");
+        let custom = tmp.join("Sandboxie.ini.before_upgrade.bak");
+        fs::write(&manual, "MANUAL_KEEP").unwrap();
+        fs::write(&custom, "CUSTOM_KEEP").unwrap();
+
+        for i in 1..=12 {
+            let p = tmp.join(format!("Sandboxie.ini.20260101-1200{:02}.bak", i));
+            fs::write(&p, format!("auto {i}")).unwrap();
+        }
+
+        assert!(is_agentbox_timestamped_backup_name(
+            "Sandboxie.ini.20260101-120001.bak",
+            "Sandboxie.ini"
+        ));
+        assert!(is_agentbox_timestamped_backup_name(
+            "Sandboxie.ini.20260101-120001-2.bak",
+            "Sandboxie.ini"
+        ));
+        assert!(!is_agentbox_timestamped_backup_name(
+            "Sandboxie.ini.manual.bak",
+            "Sandboxie.ini"
+        ));
+
+        backup_ini_timestamped(&ini).unwrap();
+        assert!(manual.is_file());
+        assert!(custom.is_file());
+
+        let auto_count = fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| is_agentbox_timestamped_backup_name(n, "Sandboxie.ini"))
+                    .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(auto_count, 10);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_i05_command_timeout_kills_hung_process() {
+        let mut cmd = Command::new("ping.exe");
+        cmd.args(["-n", "6", "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW);
+        let started = Instant::now();
+        let err = run_command_output_with_timeout(&mut cmd, 200, "test_ping").unwrap_err();
+        assert!(err.contains("超时"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    fn encode_base64url_nopad(data: &[u8]) -> String {
+        encode_base64(data)
+            .replace('+', "-")
+            .replace('/', "_")
+            .trim_end_matches('=')
+            .to_string()
+    }
+
+    fn make_synthetic_jwt(payload_json: &str) -> String {
+        let header = encode_base64url_nopad(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload = encode_base64url_nopad(payload_json.as_bytes());
+        format!("{header}.{payload}.synthetic_sig_not_secret")
+    }
+
+    #[test]
+    fn test_gpt_jwt_probe_extracts_email_and_plan_without_leaking_tokens() {
+        let jwt_pro = make_synthetic_jwt(
+            r#"{"email":"alice@example.com","https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}}"#,
+        );
+        let raw_pro = format!(
+            r#"{{"OPENAI_API_KEY":"sk-test-secret-999","tokens":{{"id_token":"{jwt_pro}","access_token":"SECRET_ACCESS_TOKEN_XYZ","refresh_token":"SECRET_REFRESH_TOKEN_XYZ"}}}}"#
+        );
+        let disp = agents::probe_codex_auth_json_display(&raw_pro).unwrap();
+        assert_eq!(disp, "alice@example.com (Pro)");
+        assert!(!disp.contains("SECRET_"));
+        assert!(!disp.contains("sk-test-secret"));
+
+        let jwt_no_plan = make_synthetic_jwt(r#"{"email":"bob@example.com"}"#);
+        let raw_no_plan = format!(r#"{{"tokens":{{"id_token":"{jwt_no_plan}"}}}}"#);
+        assert_eq!(
+            agents::probe_codex_auth_json_display(&raw_no_plan).as_deref(),
+            Some("bob@example.com")
+        );
+
+        assert_eq!(
+            agents::probe_codex_auth_json_display(r#"{"OPENAI_API_KEY":"sk-live-xxx"}"#).as_deref(),
+            Some("API Key 认证")
+        );
+        // 0-byte Sandboxie deletion tombstone or corrupt JSON must yield None
+        assert_eq!(agents::probe_codex_auth_json_display(""), None);
+        assert_eq!(agents::probe_codex_auth_json_display("{bad"), None);
+
+        // Verify 0-byte Sandboxie deletion tombstone on disk is treated as logged-out (None)
+        let tmp = make_temp_test_dir("gpt_tombstone_probe");
+        fs::create_dir_all(tmp.join(".codex")).unwrap();
+        fs::write(tmp.join(r".codex\auth.json"), b"").unwrap();
+        assert_eq!(agents::probe_preset_account("codex", &tmp), None);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_gpt_duplicate_account_detection_normalizes_plan_suffix() {
+        assert_eq!(
+            agents::normalize_account_identity_for_dedup("Alice@Example.com (Pro)").as_deref(),
+            Some("alice@example.com")
+        );
+        assert_eq!(
+            agents::normalize_account_identity_for_dedup("API Key 认证"),
+            None
+        );
+
+        let tmp = make_temp_test_dir("gpt_dedup");
+        let host_home = tmp.join("HostHome");
+        let sb_root = tmp.join("Sandboxes");
+        let sbie_dir = tmp.join("Sbie");
+        fs::create_dir_all(host_home.join(".codex")).unwrap();
+        fs::create_dir_all(&sbie_dir).unwrap();
+
+        let jwt_alice_pro = make_synthetic_jwt(
+            r#"{"email":"alice@example.com","https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}}"#,
+        );
+        let jwt_alice_plus = make_synthetic_jwt(
+            r#"{"email":"ALICE@example.com","https://api.openai.com/auth":{"chatgpt_plan_type":"plus"}}"#,
+        );
+        let jwt_bob_plus = make_synthetic_jwt(
+            r#"{"email":"bob@example.com","https://api.openai.com/auth":{"chatgpt_plan_type":"plus"}}"#,
+        );
+
+        fs::write(
+            host_home.join(r".codex\auth.json"),
+            format!(r#"{{"tokens":{{"id_token":"{jwt_alice_pro}"}}}}"#),
+        )
+        .unwrap();
+
+        for (bname, jwt) in [
+            ("gpt1", &jwt_alice_plus),
+            ("gpt2", &jwt_bob_plus),
+            ("gpt3", &jwt_bob_plus),
+        ] {
+            let u = sb_root.join(bname).join(r"user\current\.codex");
+            fs::create_dir_all(&u).unwrap();
+            fs::write(
+                u.join("auth.json"),
+                format!(r#"{{"tokens":{{"id_token":"{jwt}"}}}}"#),
+            )
+            .unwrap();
+        }
+
+        fs::write(
+            sbie_dir.join("Sandboxie.ini"),
+            "[GlobalSettings]\r\n[gpt1]\r\nEnabled=y\r\n[gpt2]\r\nEnabled=y\r\n[gpt3]\r\nEnabled=y\r\n",
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.sandboxie_dir = sbie_dir.to_string_lossy().into_owned();
+        cfg.sandbox_root_dir = sb_root.to_string_lossy().into_owned();
+        cfg.user_home = host_home.to_string_lossy().into_owned();
+        cfg.enabled_agents = vec!["codex".to_string()];
+        cfg.managed_boxes = Some(vec![
+            "gpt1".to_string(),
+            "gpt2".to_string(),
+            "gpt3".to_string(),
+        ]);
+
+        let snap = get_sandbox_snapshot(&cfg);
+        assert_eq!(
+            snap.host_accounts.get("codex").map(String::as_str),
+            Some("alice@example.com (Pro)")
+        );
+        let b1 = snap.managed.iter().find(|b| b.name == "gpt1").unwrap();
+        let b2 = snap.managed.iter().find(|b| b.name == "gpt2").unwrap();
+        let b3 = snap.managed.iter().find(|b| b.name == "gpt3").unwrap();
+        assert!(b1
+            .account_warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("GPT 与宿主机账号重复"));
+        assert!(b2
+            .account_warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("GPT 与其他沙箱账号重复"));
+        assert!(b3
+            .account_warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("GPT 与其他沙箱账号重复"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_codex_preset_isolates_desktop_and_cli_runtime_state() {
+        let tmp = make_temp_test_dir("codex_preset_rules");
+        let winapps_dir = tmp.join(r"AppData\Local\Microsoft\WindowsApps\OpenAI.Codex_2p2nqsd0c76g0");
+        fs::create_dir_all(&winapps_dir).unwrap();
+        assert!(!is_safe_install_dir(
+            &winapps_dir,
+            &tmp.to_string_lossy()
+        ));
+        assert!(!is_safe_install_dir(
+            winapps_dir.parent().unwrap(),
+            &tmp.to_string_lossy()
+        ));
+
+        let mut cfg = AppConfig::default();
+        cfg.user_home = r"C:\Users\demo".to_string();
+        cfg.enabled_agents = vec!["codex".to_string()];
+
+        let opens = required_open_paths(&cfg);
+        let writes = required_write_paths(&cfg);
+
+        for shared in [
+            r"C:\Users\demo\.codex\AGENTS.md",
+            r"C:\Users\demo\.codex\config.toml",
+            r"C:\Users\demo\.codex\skills",
+            r"C:\Users\demo\.codex\rules",
+            r"C:\Users\demo\.codex\plugins",
+        ] {
+            assert!(
+                opens.iter().any(|p| p.eq_ignore_ascii_case(shared)),
+                "missing shared OpenFilePath: {shared}"
+            );
+        }
+        for must_not_share in [
+            r"C:\Users\demo\.codex\sessions",
+            r"C:\Users\demo\.codex\archived_sessions",
+            r"C:\Users\demo\.codex\memories",
+            r"C:\Users\demo\.codex\history.jsonl",
+        ] {
+            assert!(
+                !opens.iter().any(|p| p.eq_ignore_ascii_case(must_not_share)),
+                "multi-sandbox conflicting path must not be OpenFilePath: {must_not_share}"
+            );
+        }
+
+        for isolated in [
+            r"C:\Users\demo\.codex\auth.json",
+            r"C:\Users\demo\.codex\auth.json.*",
+            r"C:\Users\demo\.codex\.agentbox_codex_profile",
+            r"C:\Users\demo\.codex\sessions",
+            r"C:\Users\demo\.codex\archived_sessions",
+            r"C:\Users\demo\.codex\memories",
+            r"C:\Users\demo\.codex\history.jsonl",
+            r"C:\Users\demo\.codex\models_cache.json",
+            r"C:\Users\demo\.codex\app-server-daemon",
+            r"C:\Users\demo\.codex\.codex-global-state.json*",
+            r"C:\Users\demo\.codex\*.sqlite*",
+            r"C:\Users\demo\.codex\.sqlite-maintenance.lock",
+            r"C:\Users\demo\.codex\memories_*.sqlite*",
+            r"C:\Users\demo\.codex\state_*.sqlite*",
+            r"C:\Users\demo\.codex\slash_command_usage.lock",
+            r"C:\Users\demo\.codex\tui-thread-reference-capabilities",
+            r"C:\Users\demo\.codex\node_repl",
+            r"C:\Users\demo\.codex\.sandbox",
+            r"%AppData%\Codex",
+            r"%AppData%\ChatGPT",
+            r"%AppData%\OpenAI",
+            r"%LocalAppData%\OpenAI\Codex",
+            r"%LocalAppData%\Packages\OpenAI.Codex_*",
+            r"%LocalAppData%\Packages\OpenAI.ChatGPT_*",
+        ] {
+            assert!(
+                writes.iter().any(|p| p.eq_ignore_ascii_case(isolated)),
+                "missing isolated WriteFilePath: {isolated}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_gpt_auth_isolation_preflight_fail_closed() {
+        let tmp = make_temp_test_dir("gpt_preflight");
+        let ini_path = tmp.join("Sandboxie.ini");
+        let mut cfg = AppConfig::default();
+        cfg.sandboxie_dir = tmp.to_string_lossy().into_owned();
+        cfg.user_home = r"C:\Users\demo".to_string();
+
+        // 1. Missing GPT WriteFilePath rules -> Fail-Closed
+        fs::write(&ini_path, "[GlobalSettings]\r\n[gpt1]\r\nEnabled=y\r\n").unwrap();
+        let err = check_gpt_auth_isolation_error(&cfg, "gpt1").unwrap();
+        assert!(err.contains("尚未同步完整的 GPT/Codex"));
+
+        // 2. Properly synced rules with legitimate shared OpenFilePath -> Allowed (None)
+        let valid_box = "\
+[GlobalSettings]\r\n\
+[gpt1]\r\n\
+Enabled=y\r\n\
+OpenFilePath=C:\\Users\\demo\\.codex\\AGENTS.md\r\n\
+OpenFilePath=C:\\Users\\demo\\.codex\\config.toml\r\n\
+OpenFilePath=C:\\Users\\demo\\.codex\\skills\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\auth.json\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\models_cache.json\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\sessions\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\memories\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\history.jsonl\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\*.sqlite*\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\app-server-daemon\r\n\
+WriteFilePath=%AppData%\\Codex\r\n\
+WriteFilePath=%AppData%\\ChatGPT\r\n\
+WriteFilePath=%AppData%\\OpenAI\r\n\
+WriteFilePath=%LocalAppData%\\Packages\\OpenAI.Codex_*\r\n\
+WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n";
+        fs::write(&ini_path, valid_box).unwrap();
+        assert_eq!(check_gpt_auth_isolation_error(&cfg, "gpt1"), None);
+
+        // 2b. Legacy shared OpenFilePath on .codex\sessions or memories -> Blocked until re-synced
+        fs::write(
+            &ini_path,
+            format!("{valid_box}OpenFilePath=C:\\Users\\demo\\.codex\\sessions\r\n"),
+        )
+        .unwrap();
+        assert!(check_gpt_auth_isolation_error(&cfg, "gpt1")
+            .unwrap()
+            .contains("OpenFilePath"));
+
+        // 3. Conflicting OpenFilePath on whole .codex directory -> Blocked
+        fs::write(
+            &ini_path,
+            format!("{valid_box}OpenFilePath=C:\\Users\\demo\\.codex\r\n"),
+        )
+        .unwrap();
+        assert!(check_gpt_auth_isolation_error(&cfg, "gpt1")
+            .unwrap()
+            .contains("OpenFilePath"));
+
+        // 4. Conflicting process-scoped OpenFilePath inherited from referenced Template -> Blocked
+        fs::write(
+            &ini_path,
+            format!(
+                "{valid_box}Template=CustomGpt\r\n[Template_CustomGpt]\r\nOpenFilePath=codex.exe,%LocalAppData%\\Packages\\OpenAI.Codex_*\r\n"
+            ),
+        )
+        .unwrap();
+        assert!(check_gpt_auth_isolation_error(&cfg, "gpt1")
+            .unwrap()
+            .contains("Template_CustomGpt"));
+
+        // 5. OpenCredentials=y -> Blocked
+        fs::write(&ini_path, format!("{valid_box}OpenCredentials=y\r\n")).unwrap();
+        assert!(check_gpt_auth_isolation_error(&cfg, "gpt1")
+            .unwrap()
+            .contains("OpenCredentials"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_clean_and_tombstone_gpt_auth_files_preserves_shared_and_blocks_junction() {
+        let tmp = make_temp_test_dir("gpt_clean_auth");
+        let root = tmp.join("user_current");
+        let victim = tmp.join("ExternalVictim");
+        fs::create_dir_all(&victim).unwrap();
+        let victim_file = victim.join("keep_me.txt");
+        fs::write(&victim_file, "DO_NOT_DELETE").unwrap();
+
+        // Populate auth/session files that SHOULD be removed
+        fs::create_dir_all(root.join(r".codex\app-server-daemon")).unwrap();
+        fs::create_dir_all(root.join(r"AppData\Roaming\Codex")).unwrap();
+        fs::create_dir_all(
+            root.join(r"AppData\Local\Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Roaming\Codex"),
+        )
+        .unwrap();
+        fs::create_dir_all(
+            root.join(r"AppData\Local\Packages\OpenAI.Codex_2p2nqsd0c76g0\AC\INetCookies"),
+        )
+        .unwrap();
+        fs::write(root.join(r".codex\auth.json"), r#"{"tokens":{}}"#).unwrap();
+        fs::write(root.join(r".codex\models_cache.json"), "{}").unwrap();
+        fs::write(root.join(r".codex\.codex-global-state.json"), "{}").unwrap();
+        fs::write(root.join(r".codex\app-server-daemon\pid"), "1234").unwrap();
+        fs::write(root.join(r"AppData\Roaming\Codex\Local State"), "{}").unwrap();
+        fs::write(
+            root.join(
+                r"AppData\Local\Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Roaming\Codex\Cookies",
+            ),
+            "cookie",
+        )
+        .unwrap();
+        fs::write(
+            root.join(r"AppData\Local\Packages\OpenAI.Codex_2p2nqsd0c76g0\AC\INetCookies\c.dat"),
+            "c",
+        )
+        .unwrap();
+
+        // Populate shared/runtime files that MUST be preserved
+        fs::create_dir_all(root.join(r".codex\skills\demo")).unwrap();
+        fs::create_dir_all(root.join(r".codex\sessions")).unwrap();
+        fs::create_dir_all(root.join(r"AppData\Local\OpenAI\Codex\bin")).unwrap();
+        fs::create_dir_all(
+            root.join(r"AppData\Local\Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Local\node"),
+        )
+        .unwrap();
+        fs::create_dir_all(
+            root.join(r"AppData\Local\Packages\OpenAI.Codex_2p2nqsd0c76g0\Settings"),
+        )
+        .unwrap();
+        fs::write(root.join(r".codex\AGENTS.md"), "# rules").unwrap();
+        fs::write(root.join(r".codex\config.toml"), "model = 'gpt'").unwrap();
+        fs::write(root.join(r".codex\skills\demo\SKILL.md"), "skill").unwrap();
+        fs::write(root.join(r".codex\sessions\s1.jsonl"), "{}").unwrap();
+        fs::write(root.join(r"AppData\Local\OpenAI\Codex\bin\codex.exe"), "bin").unwrap();
+        fs::write(
+            root.join(
+                r"AppData\Local\Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Local\node\keep.txt",
+            ),
+            "ok",
+        )
+        .unwrap();
+        fs::write(
+            root.join(r"AppData\Local\Packages\OpenAI.Codex_2p2nqsd0c76g0\Settings\settings.dat"),
+            "ok",
+        )
+        .unwrap();
+
+        // Host guard must refuse when in_sandbox == false
+        assert!(tombstone_openai_auth_files_with_guard(false, &root).is_err());
+        assert!(root.join(r".codex\auth.json").is_file());
+
+        // In-sandbox clean removes auth/session files and preserves shared/helper files
+        tombstone_openai_auth_files_with_guard(true, &root).unwrap();
+        assert!(!root.join(r".codex\auth.json").exists());
+        assert!(!root.join(r".codex\models_cache.json").exists());
+        assert!(!root.join(r".codex\.codex-global-state.json").exists());
+        assert!(!root.join(r".codex\app-server-daemon").exists());
+        assert!(!root.join(r"AppData\Roaming\Codex").exists());
+        assert!(!root
+            .join(r"AppData\Local\Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Roaming\Codex")
+            .exists());
+        assert!(!root
+            .join(r"AppData\Local\Packages\OpenAI.Codex_2p2nqsd0c76g0\AC\INetCookies")
+            .exists());
+
+        assert!(root.join(r".codex\AGENTS.md").is_file());
+        assert!(root.join(r".codex\config.toml").is_file());
+        assert!(root.join(r".codex\skills\demo\SKILL.md").is_file());
+        assert!(root.join(r".codex\sessions\s1.jsonl").is_file());
+        assert!(root.join(r"AppData\Local\OpenAI\Codex\bin\codex.exe").is_file());
+        assert!(root
+            .join(
+                r"AppData\Local\Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Local\node\keep.txt"
+            )
+            .is_file());
+        assert!(root
+            .join(r"AppData\Local\Packages\OpenAI.Codex_2p2nqsd0c76g0\Settings\settings.dat")
+            .is_file());
+
+        // NTFS junction placed at .codex\secrets must be intercepted without touching external victim
+        let junction_path = root.join(r".codex\secrets");
+        let status = Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction_path.to_string_lossy(),
+                &victim.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let notes = clean_sandbox_gpt_auth_files(&root);
+        assert!(notes.iter().any(|n| n.contains("安全拦截")));
+        assert!(victim_file.is_file());
+
+        let _ = fs::remove_dir(&junction_path);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_powershell_codex_login_command_and_openai_wincred_guard() {
+        let encoded = build_powershell_codex_login_command(
+            "gpt'1\u{2019}box",
+            Path::new(r"E:\Proj's\Demo"),
+            Path::new(r"C:\Users\cc\codex.exe"),
+            Some(17890),
+        );
+        let decoded = decode_base64_utf16le(&encoded);
+        assert!(decoded.contains("HTTP_PROXY='http://127.0.0.1:17890'"));
+        assert!(decoded.contains("& 'C:\\Users\\cc\\codex.exe' login"));
+        assert!(decoded.contains("gpt''1\u{2019}\u{2019}box"));
+        assert!(decoded.contains("E:\\Proj''s\\Demo"));
+
+        assert!(winapi::is_openai_wincred_target("Codex Auth"));
+        assert!(winapi::is_openai_wincred_target("ChatGPT Desktop Session"));
+        assert!(winapi::is_openai_wincred_target("https://auth.openai.com/oauth"));
+        assert!(!winapi::is_openai_wincred_target("Antigravity"));
+        assert!(!winapi::is_openai_wincred_target("WindowsLive:target=virtualapp"));
+
+        assert!(winapi::tombstone_openai_wincred_with_guard(false).is_err());
+
+        // Verify base64 UTF-8 roundtrip for spaced Chrome path & Profile name (Start.exe safety)
+        let chrome_path = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let prof_name = "Profile 14";
+        assert_eq!(
+            decode_base64_utf8(&encode_base64(chrome_path.as_bytes())).as_deref(),
+            Some(chrome_path)
+        );
+        assert_eq!(
+            decode_base64_utf8(&encode_base64(prof_name.as_bytes())).as_deref(),
+            Some(prof_name)
+        );
+
+        // Verify WinINET system proxy fallback parsing for offline relay
+        assert_eq!(parse_wininet_proxy_for_env(0, "127.0.0.1:7897"), None);
+        assert_eq!(
+            parse_wininet_proxy_for_env(1, "127.0.0.1:7897"),
+            Some((
+                "http://127.0.0.1:7897".to_string(),
+                "http://127.0.0.1:7897".to_string(),
+                "http://127.0.0.1:7897".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_wininet_proxy_for_env(
+                1,
+                "http=127.0.0.1:7897;https=127.0.0.1:7898;socks=127.0.0.1:7899"
+            ),
+            Some((
+                "http://127.0.0.1:7897".to_string(),
+                "http://127.0.0.1:7898".to_string(),
+                "socks5://127.0.0.1:7899".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_wininet_proxy_for_env(1, "127.0.0.1:7897'; evil"),
+            None
+        );
+
+        // Verify codex login command inherits WinINET fallback proxy + displays bound Chrome profile
+        let fb_proxy = parse_wininet_proxy_for_env(1, "127.0.0.1:7897");
+        let enc_fb = build_powershell_codex_login_command_with_context(
+            "runaanis06",
+            Path::new(r"E:\Projects"),
+            Path::new(r"E:\Env\nodejs\codex.cmd"),
+            fb_proxy.as_ref(),
+            Some("Profile 14"),
+        );
+        let dec_fb = decode_base64_utf16le(&enc_fb);
+        assert!(dec_fb.contains("HTTPS_PROXY='http://127.0.0.1:7897'"));
+        assert!(dec_fb.contains("NO_PROXY='localhost,127.0.0.1,::1'"));
+        assert!(dec_fb.contains("Profile 14"));
+    }
+
+    #[test]
+    fn test_codex_auth_vault_crud_validation_and_config_refs() {
+        let tmp = make_temp_test_dir("codex_vault_crud");
+        let host_home = tmp.join("HostHome");
+        let sb_root = tmp.join("Sandboxes");
+        let sbie_dir = tmp.join("Sbie");
+        fs::create_dir_all(host_home.join(".codex")).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::create_dir_all(&sbie_dir).unwrap();
+
+        let jwt_host = make_synthetic_jwt(
+            r#"{"email":"host_codex@example.com","https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}}"#,
+        );
+        let raw_host = format!(
+            r#"{{"tokens":{{"id_token":"{jwt_host}"}},"last_refresh":"2026-12-14T10:00:00Z"}}"#
+        );
+        fs::write(host_home.join(r".codex\auth.json"), &raw_host).unwrap();
+
+        let box1_codex = sb_root.join(r"box1\user\current\.codex");
+        fs::create_dir_all(&box1_codex).unwrap();
+        let jwt_box1 = make_synthetic_jwt(
+            r#"{"email":"box1_codex@example.com","https://api.openai.com/auth":{"chatgpt_plan_type":"plus"}}"#,
+        );
+        let raw_box1 = format!(
+            r#"{{"tokens":{{"id_token":"{jwt_box1}"}},"last_refresh":"2026-12-14T11:00:00Z"}}"#
+        );
+        fs::write(box1_codex.join("auth.json"), &raw_box1).unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: sbie_dir.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["box1".to_string()]),
+            enabled_agents: vec!["antigravity".to_string(), "codex".to_string()],
+            ..AppConfig::default()
+        };
+
+        // Invalid profile IDs & empty/corrupt source files must be rejected
+        assert!(!is_valid_codex_profile_id(""));
+        assert!(!is_valid_codex_profile_id("../escape"));
+        assert!(!is_valid_codex_profile_id("@host"));
+        assert!(is_valid_codex_auth_binding("@host"));
+        assert!(is_valid_codex_auth_binding("work_pro-1"));
+
+        let bad_file = tmp.join("bad.json");
+        fs::write(&bad_file, b"").unwrap();
+        assert!(import_codex_auth_profile_from_file(&cfg, "empty_one", &bad_file).is_err());
+        fs::write(&bad_file, b"{not json").unwrap();
+        assert!(import_codex_auth_profile_from_file(&cfg, "bad_one", &bad_file).is_err());
+
+        // Import from host & sandbox
+        let p_host = import_codex_auth_profile_from_host(&cfg, "host_main").unwrap();
+        assert_eq!(p_host.id, "host_main");
+        assert_eq!(p_host.account_display, "host_codex@example.com (Pro)");
+
+        let p_box = import_codex_auth_profile_from_box(&cfg, "box1", "box1_plus").unwrap();
+        assert_eq!(p_box.id, "box1_plus");
+        assert_eq!(p_box.account_display, "box1_codex@example.com (Plus)");
+
+        let listed = list_codex_auth_profiles(&cfg);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "box1_plus");
+        assert_eq!(listed[1].id, "host_main");
+
+        // Independent Google x Codex composition survives box rename & delete
+        cfg.set_box_chrome_profile("box1", Some("Profile 14"));
+        cfg.set_box_codex_auth_profile("box1", Some("box1_plus"));
+        cfg.host_codex_auth_profile = Some("box1_plus".to_string());
+        cfg.rename_managed_box("box1", "box1_renamed");
+        assert_eq!(cfg.get_box_chrome_profile("box1_renamed"), Some("Profile 14"));
+        assert_eq!(
+            cfg.get_box_codex_auth_profile("box1_renamed"),
+            Some("box1_plus")
+        );
+
+        delete_codex_auth_profile(&cfg, "box1_plus").unwrap();
+        cfg.remove_codex_auth_profile_refs("box1_plus");
+        assert_eq!(cfg.get_box_codex_auth_profile("box1_renamed"), None);
+        assert_eq!(cfg.host_codex_auth_profile, None);
+        // Chrome profile binding remains untouched
+        assert_eq!(cfg.get_box_chrome_profile("box1_renamed"), Some("Profile 14"));
+
+        // Auto-suggest profile ID when omitted, deduplicating cleanly
+        assert_eq!(
+            suggest_codex_profile_id("host", "Alice.Smith@Example.com (Pro)", &[]),
+            "alice_smith_pro"
+        );
+        assert_eq!(
+            suggest_codex_profile_id(
+                "host",
+                "Alice.Smith@Example.com (Pro)",
+                &["alice_smith_pro".to_string()]
+            ),
+            "alice_smith_pro_2"
+        );
+        assert_eq!(
+            suggest_codex_profile_id("box1_codex", "API Key 认证", &[]),
+            "box1_codex"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_codex_auth_box_switch_writeback_and_host_share_snapshot() {
+        let tmp = make_temp_test_dir("codex_box_switch");
+        let host_home = tmp.join("HostHome");
+        let sb_root = tmp.join("Sandboxes");
+        let sbie_dir = tmp.join("Sbie");
+        fs::create_dir_all(host_home.join(".codex")).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::create_dir_all(&sbie_dir).unwrap();
+
+        let ini_path = sbie_dir.join("Sandboxie.ini");
+        fs::write(
+            &ini_path,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nWriteFilePath={}\\.codex\\auth.json\r\n",
+                sb_root.display(),
+                host_home.display()
+            ),
+        )
+        .unwrap();
+
+        let jwt_a = make_synthetic_jwt(
+            r#"{"email":"alpha@example.com","https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}}"#,
+        );
+        let jwt_b = make_synthetic_jwt(
+            r#"{"email":"beta@example.com","https://api.openai.com/auth":{"chatgpt_plan_type":"team"}}"#,
+        );
+        let jwt_host = make_synthetic_jwt(
+            r#"{"email":"host@example.com","https://api.openai.com/auth":{"chatgpt_plan_type":"plus"}}"#,
+        );
+
+        let raw_a_v1 = format!(
+            r#"{{"tokens":{{"id_token":"{jwt_a}","refresh_token":"v1"}},"last_refresh":"2026-12-14T10:00:00Z"}}"#
+        );
+        let raw_a_v2 = format!(
+            r#"{{"tokens":{{"id_token":"{jwt_a}","refresh_token":"v2_refreshed"}},"last_refresh":"2026-12-15T12:00:00Z"}}"#
+        );
+        let raw_b = format!(
+            r#"{{"tokens":{{"id_token":"{jwt_b}","refresh_token":"b1"}},"last_refresh":"2026-12-14T09:00:00Z"}}"#
+        );
+        let raw_host = format!(
+            r#"{{"tokens":{{"id_token":"{jwt_host}","refresh_token":"h1"}},"last_refresh":"2026-12-14T08:00:00Z"}}"#
+        );
+
+        let src_a = tmp.join("a.json");
+        let src_b = tmp.join("b.json");
+        fs::write(&src_a, &raw_a_v1).unwrap();
+        fs::write(&src_b, &raw_b).unwrap();
+        fs::write(host_home.join(r".codex\auth.json"), &raw_host).unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: sbie_dir.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["box1".to_string()]),
+            enabled_agents: vec!["codex".to_string()],
+            ..AppConfig::default()
+        };
+
+        import_codex_auth_profile_from_file(&cfg, "prof_a", &src_a).unwrap();
+        import_codex_auth_profile_from_file(&cfg, "prof_b", &src_b).unwrap();
+
+        // 1) Apply prof_a to box1
+        let msg = apply_codex_auth_profile_to_box(&cfg, "box1", Some("prof_a")).unwrap();
+        assert!(msg.contains("prof_a"));
+        let box_auth = sb_root.join(r"box1\user\current\.codex\auth.json");
+        assert_eq!(fs::read_to_string(&box_auth).unwrap(), raw_a_v1);
+
+        // 2) Simulate in-sandbox OAuth token refresh for alpha@example.com
+        fs::write(&box_auth, &raw_a_v2).unwrap();
+
+        // 3) Switching box1 from prof_a -> prof_b must write back v2_refreshed to prof_a in vault
+        let msg2 = apply_codex_auth_profile_to_box(&cfg, "box1", Some("prof_b")).unwrap();
+        assert!(msg2.contains("回写原档案 [prof_a]"));
+        assert_eq!(fs::read_to_string(&box_auth).unwrap(), raw_b);
+        let vault_a = cfg.codex_auth_profiles_dir().join("prof_a.json");
+        assert_eq!(fs::read_to_string(&vault_a).unwrap(), raw_a_v2);
+
+        // 4) If box1 manually logged into a different account (alpha) while marked prof_b, switching away must NOT overwrite prof_b
+        fs::write(&box_auth, &raw_a_v2).unwrap();
+        apply_codex_auth_profile_to_box(&cfg, "box1", Some(CODEX_AUTH_BIND_HOST)).unwrap();
+        let vault_b = cfg.codex_auth_profiles_dir().join("prof_b.json");
+        assert_eq!(fs::read_to_string(&vault_b).unwrap(), raw_b);
+        assert_eq!(fs::read_to_string(&box_auth).unwrap(), raw_host);
+
+        // 5) Intentional @host binding must NOT trigger false "与宿主机账号重复" warning
+        cfg.set_box_codex_auth_profile("box1", Some(CODEX_AUTH_BIND_HOST));
+        let snap = get_sandbox_snapshot(&cfg);
+        assert_eq!(snap.managed.len(), 1);
+        assert_eq!(
+            snap.managed[0].codex_auth_profile.as_deref(),
+            Some(CODEX_AUTH_BIND_HOST)
+        );
+        assert!(snap.managed[0]
+            .account_warning
+            .as_deref()
+            .map(|w| !w.contains("与宿主机账号重复"))
+            .unwrap_or(true));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_codex_auth_apply_to_host_auto_backup_and_writeback() {
+        let tmp = make_temp_test_dir("codex_host_switch");
+        let host_home = tmp.join("HostHome");
+        let sb_root = tmp.join("Sandboxes");
+        let sbie_dir = tmp.join("Sbie");
+        fs::create_dir_all(host_home.join(".codex")).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::create_dir_all(&sbie_dir).unwrap();
+
+        let jwt_orig = make_synthetic_jwt(r#"{"email":"orig_host@example.com"}"#);
+        let jwt_sb = make_synthetic_jwt(r#"{"email":"sandbox_acct@example.com"}"#);
+        let jwt_alt = make_synthetic_jwt(r#"{"email":"alt_acct@example.com"}"#);
+
+        let raw_orig = format!(
+            r#"{{"tokens":{{"id_token":"{jwt_orig}","refresh_token":"orig"}},"last_refresh":"2026-12-14T08:00:00Z"}}"#
+        );
+        let raw_sb_v1 = format!(
+            r#"{{"tokens":{{"id_token":"{jwt_sb}","refresh_token":"sb_v1"}},"last_refresh":"2026-12-14T09:00:00Z"}}"#
+        );
+        let raw_sb_v2 = format!(
+            r#"{{"tokens":{{"id_token":"{jwt_sb}","refresh_token":"sb_v2"}},"last_refresh":"2026-12-15T12:30:00Z"}}"#
+        );
+        let raw_alt = format!(
+            r#"{{"tokens":{{"id_token":"{jwt_alt}","refresh_token":"alt"}},"last_refresh":"2026-12-14T09:30:00Z"}}"#
+        );
+
+        let host_auth = host_home.join(r".codex\auth.json");
+        fs::write(&host_auth, &raw_orig).unwrap();
+
+        let box_codex = sb_root.join(r"box1\user\current\.codex");
+        fs::create_dir_all(&box_codex).unwrap();
+        fs::write(box_codex.join("auth.json"), &raw_sb_v1).unwrap();
+
+        let alt_src = tmp.join("alt.json");
+        fs::write(&alt_src, &raw_alt).unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: sbie_dir.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["box1".to_string()]),
+            enabled_agents: vec!["codex".to_string()],
+            ..AppConfig::default()
+        };
+
+        // Export sandbox auth to vault, plus import alt
+        import_codex_auth_profile_from_box(&cfg, "box1", "from_box1").unwrap();
+        import_codex_auth_profile_from_file(&cfg, "alt_prof", &alt_src).unwrap();
+
+        // First switch on host: must auto-backup orig_host into vault before replacing
+        let (msg1, bak_id) = apply_codex_auth_profile_to_host(&cfg, "from_box1").unwrap();
+        assert!(msg1.contains("from_box1"));
+        let bak_id = bak_id.expect("untracked host auth must be auto-backed up");
+        assert!(bak_id.starts_with("host_backup_"));
+        assert_eq!(
+            fs::read_to_string(cfg.codex_auth_profiles_dir().join(format!("{bak_id}.json")))
+                .unwrap(),
+            raw_orig
+        );
+        assert_eq!(fs::read_to_string(&host_auth).unwrap(), raw_sb_v1);
+        cfg.host_codex_auth_profile = Some("from_box1".to_string());
+
+        // Host refreshes token while running on from_box1, then switches to alt_prof -> must write back sb_v2
+        fs::write(&host_auth, &raw_sb_v2).unwrap();
+        let (msg2, bak2) = apply_codex_auth_profile_to_host(&cfg, "alt_prof").unwrap();
+        assert!(bak2.is_none());
+        assert!(msg2.contains("回写档案库"));
+        assert_eq!(fs::read_to_string(&host_auth).unwrap(), raw_alt);
+        assert_eq!(
+            fs::read_to_string(cfg.codex_auth_profiles_dir().join("from_box1.json")).unwrap(),
+            raw_sb_v2
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_codex_auth_apply_blocks_ntfs_junction_and_sync_cleans_unsafe_home_open_rule() {
+        let tmp = make_temp_test_dir("codex_junction_and_stale");
+        let host_home = tmp.join("HostHome");
+        let sb_root = tmp.join("Sandboxes");
+        let sbie_dir = tmp.join("Sbie");
+        let victim = tmp.join("VictimExternal");
+        fs::create_dir_all(host_home.join(".codex")).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::create_dir_all(&sbie_dir).unwrap();
+        fs::create_dir_all(&victim).unwrap();
+
+        let jwt = make_synthetic_jwt(r#"{"email":"safe@example.com"}"#);
+        let raw = format!(r#"{{"tokens":{{"id_token":"{jwt}"}}}}"#);
+        let src = tmp.join("safe.json");
+        fs::write(&src, &raw).unwrap();
+
+        let cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: sbie_dir.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            project_dirs: vec![host_home.to_string_lossy().into_owned()],
+            managed_boxes: Some(vec!["box1".to_string()]),
+            enabled_agents: vec!["codex".to_string()],
+            ..AppConfig::default()
+        };
+        import_codex_auth_profile_from_file(&cfg, "safe_p", &src).unwrap();
+
+        // Place an NTFS junction at box1\user\current\.codex -> VictimExternal
+        let box_user = sb_root.join(r"box1\user\current");
+        fs::create_dir_all(&box_user).unwrap();
+        let junction_codex = box_user.join(".codex");
+        let status = Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction_codex.to_string_lossy(),
+                &victim.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let err = apply_codex_auth_profile_to_box(&cfg, "box1", Some("safe_p")).unwrap_err();
+        assert!(err.contains("重解析点"));
+        assert!(!victim.join("auth.json").exists());
+
+        // Verify stale_managed_rule_keys marks legacy unsafe OpenFilePath=<user_home> for removal
+        let req_open = required_open_paths(&cfg);
+        let req_write = required_write_paths(&cfg);
+        let req_read = required_read_paths(&cfg);
+        let req_closed = required_closed_paths(&cfg);
+        let req_linger = required_linger_processes(&cfg);
+        let stale = stale_managed_rule_keys(
+            &cfg,
+            &req_open,
+            &req_write,
+            &req_read,
+            &req_closed,
+            &req_linger,
+        );
+        assert!(stale.contains(&normalize_rule_key(&format!(
+            "OpenFilePath={}",
+            host_home.display()
+        ))));
+
+        let _ = fs::remove_dir(&junction_codex);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_chrome_extension_scanner_and_forcelist_policy_merge() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agent_box_test_chrome_ext_scan_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let prof = tmp.join("Default");
+
+        // 1. Valid extension with localized name and multiple versions
+        let ext_ok = "pfnededegaaopdmhkdmcofjmoldfiped";
+        let old_ver = prof.join("Extensions").join(ext_ok).join("3.4.0_0");
+        let new_ver = prof.join("Extensions").join(ext_ok).join("3.10.2_0");
+        fs::create_dir_all(old_ver.join("_locales/zh_CN")).unwrap();
+        fs::create_dir_all(new_ver.join("_locales/zh_CN")).unwrap();
+        fs::write(
+            old_ver.join("manifest.json"),
+            r#"{"name":"OldName","update_url":"https://clients2.google.com/service/update2/crx"}"#,
+        )
+        .unwrap();
+        fs::write(
+            new_ver.join("manifest.json"),
+            r#"{"name":"__MSG_extName__","default_locale":"en","update_url":"https://clients2.google.com/service/update2/crx"}"#,
+        )
+        .unwrap();
+        fs::write(
+            new_ver.join("_locales/zh_CN/messages.json"),
+            r#"{"extname":{"message":"ZeroOmega 中文名"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(prof.join("Local Extension Settings").join(ext_ok)).unwrap();
+        fs::create_dir_all(
+            prof.join("IndexedDB")
+                .join(format!("chrome-extension_{ext_ok}_0.indexeddb.leveldb")),
+        )
+        .unwrap();
+
+        // 2. Built-in Chrome payments helper should be skipped automatically
+        let builtin = prof
+            .join("Extensions")
+            .join("nmmhkkegccagdldgiimedpiccmgmieda")
+            .join("1.0.0.6_0");
+        fs::create_dir_all(&builtin).unwrap();
+        fs::write(builtin.join("manifest.json"), r#"{"name":"Payments"}"#).unwrap();
+
+        // 3. Invalid Temp folder should be skipped
+        fs::create_dir_all(prof.join("Extensions").join("Temp")).unwrap();
+
+        let exts = crate::config::list_chrome_extensions_in_root(&tmp, "Default");
+        assert_eq!(exts.len(), 1);
+        assert_eq!(exts[0].id, ext_ok);
+        assert_eq!(exts[0].name, "ZeroOmega 中文名");
+        assert_eq!(exts[0].version, "3.10.2_0");
+        assert!(exts[0].is_web_store());
+        let mut local = exts[0].clone();
+        local.id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+        local.update_url.clear();
+        let mut unchecked = exts[0].clone();
+        unchecked.id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
+        let selected = vec![ext_ok.to_string(), local.id.clone()];
+        assert_eq!(selected_store_ids(&[local, unchecked, exts[0].clone()], &selected), [ext_ok]);
+        assert!(exts[0].has_local_settings);
+        assert!(!exts[0].has_sync_settings);
+        assert!(exts[0].has_indexed_db);
+
+        // Additive-only ID validation & deduplication (never removes existing keys)
+        let it_ext = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let normalized = winapi::normalize_chrome_extension_ids(&[
+            ext_ok.to_string(),
+            ext_ok.to_uppercase(),
+            it_ext.to_string(),
+        ])
+        .unwrap();
+        assert_eq!(normalized, vec![ext_ok.to_string(), it_ext.to_string()]);
+        assert!(
+            winapi::normalize_chrome_extension_ids(&["not-an-id;http://evil".into()]).is_err()
+        );
+        assert!(
+            winapi::normalize_chrome_extension_ids(&["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".into()])
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extension_copy_failure_restores_only_failed_directory() {
+        let tmp = make_temp_test_dir("ext_rollback");
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let rel = chrome_extension_data_rel_paths(id)[0].clone();
+        for name in ["Default", "Profile 1", "Profile 2", "Profile 3"] {
+            let dir = tmp.join(name).join(&rel);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("data"), name).unwrap();
+        }
+        let res = sync_extension_data_with_copy(
+            &tmp, "Default",
+            &["Profile 1".into(), "Profile 2".into(), "Profile 3".into()],
+            &[id.into()],
+            |src, dst| {
+                if dst.starts_with(tmp.join("Profile 2")) {
+                    fs::create_dir_all(dst).unwrap();
+                    fs::write(dst.join("partial"), "incomplete").unwrap();
+                    return Err("injected failure".into());
+                }
+                copy_ext_data_dir_recursive(src, dst)
+            },
+        ).unwrap();
+        assert_eq!(res.target_profiles_synced, 1);
+        assert!(matches!(res.profiles[0].1, ProfileSyncStatus::Completed));
+        assert!(matches!(res.profiles[1].1, ProfileSyncStatus::Failed { rollback: Some(Ok(())), .. }));
+        assert!(matches!(res.profiles[2].1, ProfileSyncStatus::NotRun(_)));
+        let data = |name: &str| fs::read_to_string(tmp.join(name).join(&rel).join("data")).unwrap();
+        assert_eq!(data("Profile 1"), "Default");
+        assert_eq!(data("Profile 2"), "Profile 2");
+        assert!(!tmp.join("Profile 2").join(&rel).join("partial").exists());
+        assert_eq!(data("Profile 3"), "Profile 3");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn test_chrome_extension_data_whitelist_sync_excludes_login_state_and_blocks_junction() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agent_box_test_chrome_ext_sync_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let user_data = tmp.join("User Data");
+        let victim = tmp.join("ExternalVictim");
+        fs::create_dir_all(&victim).unwrap();
+
+        let ext_id = "dhdgffkkebhmkfjojejmpbldmpobfkfo";
+        let src_prof = user_data.join("Default");
+        let dst_prof = user_data.join("Profile 14");
+
+        // Populate source extension data + LOCK file + sensitive login state & Bookmarks (must NOT be copied)
+        let src_local = src_prof.join("Local Extension Settings").join(ext_id);
+        let src_sync = src_prof.join("Sync Extension Settings").join(ext_id);
+        let src_idb = src_prof
+            .join("IndexedDB")
+            .join(format!("chrome-extension_{ext_id}_0.indexeddb.leveldb"));
+        fs::create_dir_all(&src_local).unwrap();
+        fs::create_dir_all(&src_sync).unwrap();
+        fs::create_dir_all(&src_idb).unwrap();
+        fs::write(src_local.join("000005.ldb"), b"source-local-db").unwrap();
+        fs::write(src_local.join("LOCK"), b"lock").unwrap();
+        fs::write(src_sync.join("000003.ldb"), b"source-sync-db").unwrap();
+        fs::write(src_idb.join("000009.ldb"), b"source-idb-db").unwrap();
+
+        fs::create_dir_all(src_prof.join("Network")).unwrap();
+        fs::write(src_prof.join("Network/Cookies"), b"HOST_SECRET_COOKIE").unwrap();
+        fs::write(src_prof.join("Login Data"), b"HOST_PASSWORDS").unwrap();
+        fs::write(src_prof.join("Preferences"), b"HOST_PREFS").unwrap();
+        fs::write(src_prof.join("Secure Preferences"), b"HOST_SEC_PREFS").unwrap();
+        fs::write(src_prof.join("Bookmarks"), b"HOST_BOOKMARKS").unwrap();
+
+        // Populate target Profile 14 with existing target login state & old extension data
+        let dst_local = dst_prof.join("Local Extension Settings").join(ext_id);
+        fs::create_dir_all(&dst_local).unwrap();
+        fs::write(dst_local.join("old.ldb"), b"target-old-ext").unwrap();
+        fs::create_dir_all(dst_prof.join("Network")).unwrap();
+        fs::write(dst_prof.join("Network/Cookies"), b"PROFILE14_COOKIE").unwrap();
+        fs::write(dst_prof.join("Preferences"), b"PROFILE14_PREFS").unwrap();
+
+        let res = sync_chrome_extension_data_in_root(
+            &user_data,
+            "Default",
+            &["Default".to_string(), "Profile 14".to_string()],
+            &[ext_id.to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(res.target_profiles_synced, 1);
+        assert_eq!(res.extensions_synced, 1);
+        assert_eq!(res.dirs_copied, 3);
+        assert_eq!(res.files_copied, 3); // LOCK skipped
+        assert!(res.backup_root.is_some());
+        assert_eq!(
+            fs::read(dst_local.join("000005.ldb")).unwrap(),
+            b"source-local-db"
+        );
+        assert!(!dst_local.join("LOCK").exists());
+        assert!(!dst_local.join("old.ldb").exists());
+        assert_eq!(
+            fs::read(
+                dst_prof
+                    .join("Sync Extension Settings")
+                    .join(ext_id)
+                    .join("000003.ldb")
+            )
+            .unwrap(),
+            b"source-sync-db"
+        );
+        assert_eq!(
+            fs::read(
+                dst_prof
+                    .join("IndexedDB")
+                    .join(format!("chrome-extension_{ext_id}_0.indexeddb.leveldb"))
+                    .join("000009.ldb")
+            )
+            .unwrap(),
+            b"source-idb-db"
+        );
+
+        // Old target data safely backed up
+        let backup_old = res
+            .backup_root
+            .unwrap()
+            .join("Profile 14")
+            .join("Local Extension Settings")
+            .join(ext_id)
+            .join("old.ldb");
+        assert_eq!(fs::read(backup_old).unwrap(), b"target-old-ext");
+
+        // Login state & non-extension files strictly untouched / never copied
+        assert_eq!(
+            fs::read(dst_prof.join("Network/Cookies")).unwrap(),
+            b"PROFILE14_COOKIE"
+        );
+        assert_eq!(
+            fs::read(dst_prof.join("Preferences")).unwrap(),
+            b"PROFILE14_PREFS"
+        );
+        assert!(!dst_prof.join("Login Data").exists());
+        assert!(!dst_prof.join("Secure Preferences").exists());
+        assert!(!dst_prof.join("Bookmarks").exists());
+
+        // NTFS junction at target extension data path must be blocked
+        let _ = fs::remove_dir_all(&dst_local);
+        let status = Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &dst_local.to_string_lossy(),
+                &victim.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let err = sync_chrome_extension_data_in_root(
+            &user_data,
+            "Default",
+            &["Profile 14".to_string()],
+            &[ext_id.to_string()],
+        )
+        .unwrap();
+        assert!(matches!(&err.profiles[0].1, ProfileSyncStatus::Failed { error, .. } if error.contains("重解析点")));
+        assert!(!victim.join("000005.ldb").exists());
+
+        let _ = fs::remove_dir(&dst_local);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_sandbox_url_relay_command_and_bound_chrome_args() {
+        assert_eq!(
+            sandbox_url_relay_command_value(r"E:\Projects\AgentBox\AgentBox.exe"),
+            r#""E:\Projects\AgentBox\AgentBox.exe" "%1""#
+        );
+        let with_prof = build_bound_chrome_launch_args(
+            Some("Profile 16"),
+            "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid%20profile%20email",
+        )
+        .unwrap();
+        assert_eq!(
+            with_prof,
+            vec![
+                "--profile-directory=Profile 16",
+                "--",
+                "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid%20profile%20email"
+            ]
+        );
+        let no_prof =
+            build_bound_chrome_launch_args(None, "https://auth.openai.com/login").unwrap();
+        assert_eq!(no_prof, vec!["--", "https://auth.openai.com/login"]);
+        assert!(build_bound_chrome_launch_args(Some("Profile 16"), "file:///C:/a.exe").is_err());
+        assert!(
+            build_bound_chrome_launch_args(Some("Profile 16"), "https://auth.openai.com/a\"b")
+                .is_err()
+        );
+        assert!(
+            build_bound_chrome_launch_args(Some(r#"Profile "bad""#), "https://auth.openai.com")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_vault_codex_login_runner_selection_and_non_polluting_finalize() {
+        let make_box = |name: &str, pids: usize, has_codex: bool| -> SandboxInfo {
+            let mut preset_accounts = HashMap::new();
+            if has_codex {
+                preset_accounts.insert("codex".to_string(), "old@example.com (Plus)".to_string());
+            }
+            SandboxInfo {
+                name: name.to_string(),
+                border_color: "#00cc66".to_string(),
+                account_summary: String::new(),
+                preset_accounts,
+                account_warning: None,
+                running_pids: pids,
+                probe_error: None,
+                target_states: HashMap::new(),
+                shadow_count: 0,
+                missing_count: 0,
+                trailing_slash_count: 0,
+                stale_removed_count: 0,
+                quarantine_dir: None,
+                chrome_profile: None,
+                codex_auth_profile: None,
+            }
+        };
+
+        let mut unknown = make_box("unknown", 0, false);
+        unknown.probe_error = Some("probe failed".into());
+        let boxes = vec![
+            unknown,
+            make_box("running_codex", 2, true),
+            make_box("stopped_codex", 0, true),
+            make_box("stopped_empty", 0, false),
+            make_box("running_empty", 1, false),
+        ];
+        assert_eq!(
+            pick_codex_login_runner_box(&boxes, |_| true).as_deref(),
+            Some("stopped_empty")
+        );
+        assert_eq!(
+            pick_codex_login_runner_box(&boxes, |n| n != "stopped_empty").as_deref(),
+            None
+        );
+        assert_eq!(
+            pick_codex_login_runner_box(&boxes, |n| n.starts_with("running_")).as_deref(),
+            None
+        );
+
+        // Non-polluting finalize: imports new login into vault AND restores runner box's prior auth.json
+        let tmp = std::env::temp_dir().join(format!(
+            "agent_box_test_vault_login_finalize_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let host_home = tmp.join("HostHome");
+        let sb_root = tmp.join("Sandboxes");
+        let box_user = sb_root.join(r"box_runner\user\current");
+        let auth_path = box_user.join(r".codex\auth.json");
+        fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+        let cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.join("Sbie").to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        };
+
+        let make_jwt = |email: &str, plan: &str| {
+            let hdr = encode_base64(br#"{"alg":"none"}"#).replace('=', "");
+            let pay = encode_base64(
+                format!(
+                    r#"{{"email":"{email}","https://api.openai.com/auth":{{"chatgpt_plan_type":"{plan}"}}}}"#
+                )
+                .as_bytes(),
+            )
+            .replace('=', "");
+            format!("{hdr}.{pay}.sig")
+        };
+        let prev_bytes = format!(
+            r#"{{"tokens":{{"id_token":"{}"}}}}"#,
+            make_jwt("existing@example.com", "pro")
+        )
+        .into_bytes();
+        let new_bytes = format!(
+            r#"{{"tokens":{{"id_token":"{}"}}}}"#,
+            make_jwt("fresh_login@example.com", "plus")
+        )
+        .into_bytes();
+
+        let mut cfg = cfg;
+        cfg.add_managed_box("box_runner");
+        let session = VaultCodexLoginSession {
+            runner_box: "box_runner".to_string(),
+            login_chrome_profile: None,
+            box_user_dir: box_user,
+            auth_file_path: auth_path.clone(),
+            prev_auth_backup_path: Some(login_backup_path(&cfg)),
+            started_at: login_timestamp(),
+            status_note: "not persisted".into(),
+            isolation_failed: false,
+        };
+        save_pending_login(&cfg, &session, Some(&prev_bytes)).unwrap();
+        let json = fs::read_to_string(pending_login_path(&cfg)).unwrap();
+        assert!(!json.contains("id_token") && !json.contains("not persisted"));
+        let session = load_pending_login(&cfg).unwrap().unwrap();
+        assert_eq!(session.runner_box, "box_runner");
+        assert_eq!(fs::read(login_backup_path(&cfg)).unwrap(), prev_bytes);
+        assert!(!is_vault_codex_login_auth_ready(&session));
+
+        // Simulate codex login finishing and writing new auth.json
+        fs::write(&auth_path, &new_bytes).unwrap();
+        assert!(is_vault_codex_login_auth_ready(&session));
+
+        // Simulate a missing backup after a successful import.
+        fs::remove_file(login_backup_path(&cfg)).unwrap();
+        let result = finalize_vault_codex_login(&cfg, &session).unwrap();
+        assert!(result.restore_error.is_some());
+        assert!(load_pending_login(&cfg).unwrap().is_some());
+        fs::write(login_backup_path(&cfg), &prev_bytes).unwrap();
+        restore_codex_login_runner_box(&cfg, &session).unwrap();
+        assert!(load_pending_login(&cfg).unwrap().is_none());
+        assert!(!login_backup_path(&cfg).exists());
+        assert_eq!(
+            result.imported.account_display,
+            "fresh_login@example.com (Plus)"
+        );
+        // Vault contains the new account, while runner box's original auth.json is 100% restored!
+        assert_eq!(list_codex_auth_profiles(&cfg).len(), 1);
+        assert_eq!(fs::read(&auth_path).unwrap(), prev_bytes);
+
+        let session = VaultCodexLoginSession { prev_auth_backup_path: None, ..session };
+        save_pending_login(&cfg, &session, None).unwrap();
+        fs::write(&auth_path, new_bytes).unwrap();
+        let result = finalize_vault_codex_login(&cfg, &session).unwrap();
+        assert!(result.restore_error.is_none());
+        assert!(!auth_path.exists());
+        assert!(load_pending_login(&cfg).unwrap().is_none());
+
+        // Corrupted pending record can be cleared safely via clear_invalid_pending_login
+        fs::write(pending_login_path(&cfg), "{corrupt").unwrap();
+        assert!(load_pending_login(&cfg).is_err());
+        clear_invalid_pending_login(&cfg).unwrap();
+        assert!(load_pending_login(&cfg).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_multi_sandbox_codex_wincred_and_cross_target_writeback_and_conflict_warnings() {
+        let tmp = make_temp_test_dir("codex_multi_box");
+        let host_home = tmp.join("HostHome");
+        let sb_root = tmp.join("Sandboxes");
+        let sbie_dir = tmp.join("Sbie");
+        fs::create_dir_all(host_home.join(".codex")).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::create_dir_all(&sbie_dir).unwrap();
+
+        let u = host_home.to_string_lossy().into_owned();
+        let ini_path = sbie_dir.join("Sandboxie.ini");
+        fs::write(
+            &ini_path,
+            format!(
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[boxA]\r\nEnabled=y\r\nWriteFilePath={u}\\.codex\\auth.json\r\n\r\n[boxB]\r\nEnabled=y\r\nWriteFilePath={u}\\.codex\\auth.json\r\n",
+                sb_root.display()
+            ),
+        )
+        .unwrap();
+
+        let jwt_a = make_synthetic_jwt(
+            r#"{"email":"alpha@example.com","https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}}"#,
+        );
+        let raw_v1 = format!(
+            r#"{{"tokens":{{"id_token":"{jwt_a}","refresh_token":"v1"}},"last_refresh":"2026-12-15T08:00:00Z"}}"#
+        );
+        let raw_v2 = format!(
+            r#"{{"tokens":{{"id_token":"{jwt_a}","refresh_token":"v2_rotated"}},"last_refresh":"2026-12-16T09:00:00Z"}}"#
+        );
+        let src = tmp.join("prof_shared.json");
+        fs::write(&src, &raw_v1).unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: u,
+            sandboxie_dir: sbie_dir.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["boxA".into(), "boxB".into()]),
+            enabled_agents: vec!["antigravity".into(), "codex".into()],
+            ..AppConfig::default()
+        };
+        import_codex_auth_profile_from_file(&cfg, "prof_shared", &src).unwrap();
+
+        // 1) Non-GPT target (Antigravity) still triggers OpenAI WinCred tombstoning when Codex is enabled
+        let box_a_user = sb_root.join(r"boxA\user\current");
+        fs::create_dir_all(&box_a_user).unwrap();
+        assert!(should_clear_openai_wincred_on_launch(
+            &cfg,
+            "boxA",
+            &box_a_user,
+            false,
+            Some("prof_shared")
+        ));
+        write_openai_wincred_tombstone_marker(&box_a_user);
+        assert!(!should_clear_openai_wincred_on_launch(
+            &cfg,
+            "boxA",
+            &box_a_user,
+            false,
+            Some("prof_shared")
+        ));
+
+        // 2) boxA binds prof_shared and refreshes its token in-sandbox to v2_rotated
+        apply_codex_auth_profile_to_box(&cfg, "boxA", Some("prof_shared")).unwrap();
+        cfg.set_box_codex_auth_profile("boxA", Some("prof_shared"));
+        let box_a_auth = box_a_user.join(r".codex\auth.json");
+        fs::write(&box_a_auth, &raw_v2).unwrap();
+
+        // 3) Assigning prof_shared to boxB must first write back boxA's fresher v2_rotated to vault
+        //    AND warn about concurrent OAuth refresh token kickout with boxA!
+        let msg_b = apply_codex_auth_profile_to_box(&cfg, "boxB", Some("prof_shared")).unwrap();
+        assert!(msg_b.contains("同步更新的 Token"), "msg_b={msg_b}");
+        assert!(msg_b.contains("沙盒 [boxA]") && msg_b.contains("互踢"), "msg_b={msg_b}");
+        let box_b_auth = sb_root.join(r"boxB\user\current\.codex\auth.json");
+        assert_eq!(fs::read_to_string(&box_b_auth).unwrap(), raw_v2);
+        assert_eq!(
+            fs::read_to_string(cfg.codex_auth_profiles_dir().join("prof_shared.json")).unwrap(),
+            raw_v2
+        );
+
+        // 4) Snapshot reports OAuth concurrent sharing warning when boxA and boxB share prof_shared
+        cfg.set_box_codex_auth_profile("boxB", Some("prof_shared"));
+        let snap = get_sandbox_snapshot(&cfg);
+        assert!(snap
+            .managed
+            .iter()
+            .all(|b| b.account_warning.as_deref().is_some_and(|w| w.contains("互踢"))));
+
+        // 5) Applying prof_shared to host also warns about sandbox peers
+        let (host_msg, _) = apply_codex_auth_profile_to_host(&cfg, "prof_shared").unwrap();
+        assert!(host_msg.contains("互踢"), "host_msg={host_msg}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_review_hardening_markers_vault_identity_preflight_and_ext_rollback() {
+        let tmp = make_temp_test_dir("review_hardening");
+        let host_home = tmp.join("HostHome");
+        let sb_root = tmp.join("Sandboxes");
+        let sbie_dir = tmp.join("Sbie");
+        fs::create_dir_all(host_home.join(".codex")).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::create_dir_all(&sbie_dir).unwrap();
+
+        let u = host_home.to_string_lossy().into_owned();
+        let ini_path = sbie_dir.join("Sandboxie.ini");
+        let base_ini = format!(
+            "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\n\
+             WriteFilePath={u}\\.codex\\auth.json\r\n\
+             WriteFilePath={u}\\.codex\\models_cache.json\r\n\
+             WriteFilePath={u}\\.codex\\sessions\r\n\
+             WriteFilePath={u}\\.codex\\memories\r\n\
+             WriteFilePath={u}\\.codex\\history.jsonl\r\n\
+             WriteFilePath={u}\\.codex\\*.sqlite*\r\n\
+             WriteFilePath={u}\\.codex\\app-server-daemon\r\n\
+             WriteFilePath=%AppData%\\Codex\r\n\
+             WriteFilePath=%AppData%\\ChatGPT\r\n\
+             WriteFilePath=%AppData%\\OpenAI\r\n\
+             WriteFilePath=%LocalAppData%\\Packages\\OpenAI.Codex_*\r\n\
+             WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n",
+            sb_root.display()
+        );
+        fs::write(&ini_path, &base_ini).unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: u.clone(),
+            sandboxie_dir: sbie_dir.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["box1".into()]),
+            enabled_agents: vec!["antigravity".into(), "codex".into()],
+            ..AppConfig::default()
+        };
+
+        // 1) Split WinCred vs auth-files markers: launching Antigravity writes WinCred marker only,
+        //    so subsequent first GPT launch STILL requests clear_openai_auth_files!
+        let box_user = sb_root.join(r"box1\user\current");
+        fs::create_dir_all(box_user.join(".codex")).unwrap();
+        assert!(should_clear_openai_wincred_on_launch(&cfg, "box1", &box_user, false, None));
+        write_openai_wincred_tombstone_marker(&box_user);
+        assert!(should_clear_openai_auth_files_on_launch(&box_user, true, None));
+        write_openai_auth_files_tombstone_marker(&box_user);
+        assert!(!should_clear_openai_auth_files_on_launch(&box_user, true, None));
+
+        // Non-GPT launch must NOT clear WinCred when box already has an independent Codex login
+        let box2_user = sb_root.join(r"box2\user\current");
+        fs::create_dir_all(box2_user.join(".codex")).unwrap();
+        let jwt_indep = make_synthetic_jwt(r#"{"email":"indep@example.com"}"#);
+        fs::write(
+            box2_user.join(r".codex\auth.json"),
+            format!(r#"{{"tokens":{{"id_token":"{jwt_indep}"}}}}"#),
+        )
+        .unwrap();
+        assert!(!should_clear_openai_wincred_on_launch(&cfg, "box1", &box2_user, false, None));
+
+        // 2) check_live_auth_newer_than_vault must reject API Key / {} vs OAuth cross-overwrites
+        let api_key_file = tmp.join("api_key.json");
+        let oauth_file = tmp.join("oauth.json");
+        let empty_obj = tmp.join("empty_obj.json");
+        fs::write(&api_key_file, r#"{"OPENAI_API_KEY":"sk-test-synthetic"}"#).unwrap();
+        fs::write(
+            &oauth_file,
+            format!(r#"{{"tokens":{{"id_token":"{jwt_indep}"}},"last_refresh":"2026-12-16T01:00:00Z"}}"#),
+        )
+        .unwrap();
+        fs::write(&empty_obj, r#"{}"#).unwrap();
+        assert!(check_live_auth_newer_than_vault(&oauth_file, &api_key_file).is_none());
+        assert!(check_live_auth_newer_than_vault(&api_key_file, &oauth_file).is_none());
+        assert!(check_live_auth_newer_than_vault(&empty_obj, &oauth_file).is_none());
+
+        // 3) apply_codex_auth_profile_to_host must auto-backup unbacked-up host login even when
+        //    host_codex_auth_profile points to a different profile
+        let jwt_new = make_synthetic_jwt(r#"{"email":"manual_host@example.com"}"#);
+        let raw_manual = format!(r#"{{"tokens":{{"id_token":"{jwt_new}"}}}}"#);
+        import_codex_auth_profile_from_file(&cfg, "prof_a", &oauth_file).unwrap();
+        cfg.host_codex_auth_profile = Some("prof_a".into());
+        fs::write(host_home.join(r".codex\auth.json"), &raw_manual).unwrap();
+        let (_, bak_id) = apply_codex_auth_profile_to_host(&cfg, "prof_a").unwrap();
+        assert!(bak_id.is_some(), "manual host login must be backed up before overwrite");
+
+        // 4) GPT preflight blocks partial wildcards, spaces before '=', OpenPipePath, and comma/.. INI injection
+        assert!(!is_safe_user_dir_for_ini_rule(r"cmd.exe,C:\Windows", &cfg, true));
+        assert!(!is_safe_user_dir_for_ini_rule(r"E:\Projects\..\Windows", &cfg, true));
+        for bad_rule in [
+            format!("OpenFilePath={u}\\.codex\\auth*\r\n"),
+            "OpenFilePath=%AppData%\\Cod*\r\n".to_string(),
+            format!("OpenFilePath = {u}\\.codex\\sessions\r\n"),
+            format!("OpenPipePath={u}\\.codex\\auth.json\r\n"),
+        ] {
+            fs::write(&ini_path, format!("{base_ini}{bad_rule}")).unwrap();
+            assert!(
+                check_gpt_auth_isolation_error(&cfg, "box1").is_some(),
+                "must block conflicting rule: {bad_rule}"
+            );
+        }
+
+        // 5) Paired IndexedDB (.leveldb + .blob) failure rolls back BOTH dirs, and rotation keeps manual dirs
+        let ext_root = tmp.join("ChromeUserData");
+        let ext_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let rels = chrome_extension_data_rel_paths(ext_id);
+        for prof in ["Default", "Profile 1"] {
+            for rel in [&rels[2], &rels[3]] {
+                let d = ext_root.join(prof).join(rel);
+                fs::create_dir_all(&d).unwrap();
+                fs::write(d.join("v.txt"), prof).unwrap();
+            }
+        }
+        let res = sync_extension_data_with_copy(
+            &ext_root,
+            "Default",
+            &["Profile 1".into()],
+            &[ext_id.into()],
+            |src, dst| {
+                if dst.to_string_lossy().ends_with(".blob") {
+                    return Err("blob copy failed".into());
+                }
+                copy_ext_data_dir_recursive(src, dst)
+            },
+        )
+        .unwrap();
+        assert!(matches!(res.profiles[0].1, ProfileSyncStatus::Failed { rollback: Some(Ok(())), .. }));
+        assert_eq!(
+            fs::read_to_string(ext_root.join("Profile 1").join(&rels[2]).join("v.txt")).unwrap(),
+            "Profile 1"
+        );
+        assert_eq!(
+            fs::read_to_string(ext_root.join("Profile 1").join(&rels[3]).join("v.txt")).unwrap(),
+            "Profile 1"
+        );
+        let manual_keep = ext_root.join("AgentBoxExtSyncBackup").join("my_manual_backup");
+        fs::create_dir_all(&manual_keep).unwrap();
+        for ts_dir in ["20261201-010101", "20261202-010101", "20261203-010101", "20261204-010101"] {
+            fs::create_dir_all(ext_root.join("AgentBoxExtSyncBackup").join(ts_dir)).unwrap();
+        }
+        rotate_ext_sync_backups(&ext_root.join("AgentBoxExtSyncBackup"), 3);
+        assert!(manual_keep.is_dir());
+        assert!(!ext_root.join("AgentBoxExtSyncBackup").join("20261201-010101").exists());
+        assert!(ext_root.join("AgentBoxExtSyncBackup").join("20261204-010101").is_dir());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

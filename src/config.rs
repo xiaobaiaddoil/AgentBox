@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +17,29 @@ pub struct ChromeProfileInfo {
     pub user_email: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromeExtensionInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub update_url: String,
+    pub has_local_settings: bool,
+    pub has_sync_settings: bool,
+    pub has_indexed_db: bool,
+}
+
+impl ChromeExtensionInfo {
+    pub fn is_web_store(&self) -> bool {
+        let lower = self.update_url.trim().to_ascii_lowercase();
+        lower.starts_with("https://clients2.google.com/service/update2/crx")
+            || lower.starts_with("http://clients2.google.com/service/update2/crx")
+    }
+
+    pub fn has_any_data(&self) -> bool {
+        self.has_local_settings || self.has_sync_settings || self.has_indexed_db
+    }
+}
+
 impl ChromeProfileInfo {
     pub fn label(&self) -> String {
         if self.user_email.is_empty() {
@@ -24,6 +49,23 @@ impl ChromeProfileInfo {
                 "{} ({} · {})",
                 self.dir_name, self.display_name, self.user_email
             )
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexAuthProfileInfo {
+    pub id: String,
+    pub account_display: String,
+    pub file_path: PathBuf,
+}
+
+impl CodexAuthProfileInfo {
+    pub fn label(&self) -> String {
+        if self.account_display.is_empty() {
+            self.id.clone()
+        } else {
+            format!("{} ({})", self.id, self.account_display)
         }
     }
 }
@@ -55,21 +97,48 @@ pub struct AppConfig {
     #[serde(default = "default_conflict_dll_dirs")]
     pub conflict_dll_dirs: Vec<String>,
 
+    #[serde(default)]
+    pub removed_conflict_dll_dirs: Vec<String>,
+
     /// Detected/configured Chrome executable path
     #[serde(default = "default_chrome_exe")]
     pub chrome_exe: String,
 
     /// Optional toggle for launching Antigravity Agent with `--remote-debugging-port=0` + theme daemon
-    #[serde(default = "default_true")]
+    #[serde(default = "default_false")]
     pub enable_cdp_theme_daemon: bool,
 
     /// Mark GUI Agent/IDE install directories as ReadFilePath to prevent sandbox-private auto-update copies
     #[serde(default = "default_true")]
     pub protect_install_dirs: bool,
 
+    /// Auto-route sandboxed AI tools through local unified proxy relay (e.g. AIProxyLauncher :17890)
+    #[serde(default = "default_true")]
+    pub enable_local_relay: bool,
+
+    /// Local unified proxy relay TCP port on 127.0.0.1 (defaults to 17890)
+    #[serde(default = "default_relay_port")]
+    pub local_relay_port: u16,
+
     /// Per-box Chrome profile directory name (e.g., "Default", "Profile 14")
     #[serde(default)]
     pub box_chrome_profiles: HashMap<String, String>,
+
+    /// Source Chrome profile used as extension & extension-data template (defaults to "Default")
+    #[serde(default = "default_chrome_ext_source_profile")]
+    pub chrome_ext_source_profile: String,
+
+    /// Checked Chrome extension IDs to register (additive-only HKCU) and/or sync extension data
+    #[serde(default)]
+    pub chrome_shared_extension_ids: Vec<String>,
+
+    /// Per-box Codex auth profile binding (`"@host"` for host snapshot sync, or a profile ID in the managed Codex vault)
+    #[serde(default)]
+    pub box_codex_auth_profiles: HashMap<String, String>,
+
+    /// Host Codex auth profile ID currently applied/tracked for `%USERPROFILE%\.codex\auth.json`
+    #[serde(default)]
+    pub host_codex_auth_profile: Option<String>,
 
     /// v2: Enabled AI Agent preset IDs (defaults to `["antigravity"]` when upgrading from v1 config.json
     /// so existing sandboxes stay 100% compatible without unexpected rule diffs).
@@ -83,10 +152,26 @@ pub struct AppConfig {
     /// Set when existing config.json failed to parse; prevents silent overwrite on save.
     #[serde(skip)]
     pub load_error: Option<String>,
+
+    /// Verified backup path created when corrupt config.json was loaded (if any).
+    #[serde(skip)]
+    pub load_backup_path: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_false() -> bool {
+    false
+}
+
+fn default_relay_port() -> u16 {
+    17890
+}
+
+fn default_chrome_ext_source_profile() -> String {
+    "Default".to_string()
 }
 
 fn default_legacy_enabled_agents() -> Vec<String> {
@@ -188,19 +273,47 @@ impl Default for AppConfig {
             removed_project_dirs: Vec::new(),
             managed_boxes: None,
             conflict_dll_dirs: default_conflict_dll_dirs(),
+            removed_conflict_dll_dirs: Vec::new(),
             chrome_exe: default_chrome_exe(),
-            enable_cdp_theme_daemon: true,
+            enable_cdp_theme_daemon: false,
             protect_install_dirs: true,
+            enable_local_relay: true,
+            local_relay_port: default_relay_port(),
             box_chrome_profiles: HashMap::new(),
+            chrome_ext_source_profile: default_chrome_ext_source_profile(),
+            chrome_shared_extension_ids: Vec::new(),
+            box_codex_auth_profiles: HashMap::new(),
+            host_codex_auth_profile: None,
             enabled_agents,
             custom_tool_paths: HashMap::new(),
             load_error: None,
+            load_backup_path: None,
         }
     }
 }
 
+fn create_corrupt_config_backup(path: &Path) -> Result<PathBuf, String> {
+    let ts = winapi::local_timestamp_compact();
+    let mut backup_path = PathBuf::from(format!("{}.corrupt-{ts}", path.display()));
+    let mut seq = 1usize;
+    while backup_path.exists() {
+        backup_path = PathBuf::from(format!("{}.corrupt-{ts}-{seq}", path.display()));
+        seq += 1;
+    }
+    fs::copy(path, &backup_path).map_err(|e| format!("备份原配置文件失败: {e}"))?;
+    Ok(backup_path)
+}
+
 impl AppConfig {
     pub fn load(path: &Path, user_home_override: Option<&str>) -> Self {
+        Self::load_with_backup(path, user_home_override, true)
+    }
+
+    pub fn load_with_backup(
+        path: &Path,
+        user_home_override: Option<&str>,
+        create_corrupt_backup: bool,
+    ) -> Self {
         let mut cfg = if path.exists() {
             match fs::read_to_string(path) {
                 Ok(raw) => {
@@ -208,14 +321,25 @@ impl AppConfig {
                     match serde_json::from_str::<AppConfig>(trimmed) {
                         Ok(parsed) => parsed,
                         Err(parse_err) => {
-                            let ts = winapi::local_timestamp_compact();
-                            let backup_path =
-                                PathBuf::from(format!("{}.corrupt-{ts}", path.display()));
-                            let bak_note = match fs::copy(path, &backup_path) {
-                                Ok(_) => format!("已自动备份原文件至 {}", backup_path.display()),
-                                Err(be) => format!("备份原文件失败: {be}"),
-                            };
                             let mut def = Self::default();
+                            let bak_note = if create_corrupt_backup {
+                                match create_corrupt_config_backup(path) {
+                                    Ok(backup_path) => {
+                                        let note = format!(
+                                            "已自动备份原文件至 {}",
+                                            backup_path.display()
+                                        );
+                                        def.load_backup_path = Some(backup_path);
+                                        note
+                                    }
+                                    Err(be) => {
+                                        format!("注意：{be}（当前尚未成功备份原文件）")
+                                    }
+                                }
+                            } else {
+                                "后台刷新未创建新备份；若选择重置，程序会先现场备份原文件再覆盖"
+                                    .to_string()
+                            };
                             def.load_error = Some(format!(
                                 "config.json 解析失败 ({parse_err})。{bak_note}。为防止覆盖你的原配置，已禁止自动保存；请修复原文件或在界面中主动选择重置。"
                             ));
@@ -232,7 +356,10 @@ impl AppConfig {
                 }
             }
         } else {
-            Self::default()
+            Self {
+                managed_boxes: Some(Vec::new()),
+                ..Self::default()
+            }
         };
 
         if cfg.user_home.trim().is_empty() {
@@ -252,6 +379,29 @@ impl AppConfig {
         cfg
     }
 
+    /// Safely resets a corrupt config.json: guarantees a verified backup of the existing file
+    /// exists on disk BEFORE writing defaults, and never mutates caller state on failure.
+    pub fn reset_corrupt_config_safely(
+        path: &Path,
+        existing_backup: Option<&Path>,
+    ) -> Result<(Self, Option<PathBuf>), String> {
+        let verified_backup = if path.exists() {
+            if let Some(bak) = existing_backup.filter(|p| p.is_file()) {
+                Some(bak.to_path_buf())
+            } else {
+                Some(create_corrupt_config_backup(path)?)
+            }
+        } else {
+            None
+        };
+        let fresh = Self {
+            managed_boxes: Some(Vec::new()),
+            ..Self::default()
+        };
+        fresh.save(path)?;
+        Ok((fresh, verified_backup))
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(ref err) = self.load_error {
             return Err(format!("配置处于损坏保护状态，拒绝覆盖保存：{err}"));
@@ -259,16 +409,20 @@ impl AppConfig {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("序列化 config.json 失败: {e}"))?;
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建配置目录失败 ({}): {e}", parent.display()))?;
+            }
         }
-        let tmp_path = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
-        {
-            let mut f = fs::File::create(&tmp_path)
-                .map_err(|e| format!("创建临时配置文件失败: {e}"))?;
-            f.write_all(json.as_bytes())
-                .map_err(|e| format!("写入临时配置文件失败: {e}"))?;
-            let _ = f.sync_all();
+        let (tmp_path, mut f) = winapi::create_unique_temp_file(path)
+            .map_err(|e| format!("创建临时配置文件失败: {e}"))?;
+        if let Err(e) = f.write_all(json.as_bytes()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("写入临时配置文件失败: {e}"));
         }
+        let _ = f.sync_all();
+        drop(f);
         if let Err(e) = winapi::atomic_replace_file(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("保存 config.json 失败: {e}"));
@@ -324,6 +478,15 @@ impl AppConfig {
         for k in keys_to_remove {
             self.box_chrome_profiles.remove(&k);
         }
+        let codex_keys_to_remove: Vec<String> = self
+            .box_codex_auth_profiles
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(box_name))
+            .cloned()
+            .collect();
+        for k in codex_keys_to_remove {
+            self.box_codex_auth_profiles.remove(&k);
+        }
     }
 
     pub fn rename_managed_box(&mut self, old_name: &str, new_name: &str) {
@@ -347,6 +510,17 @@ impl AppConfig {
         if let Some(k) = old_key {
             if let Some(val) = self.box_chrome_profiles.remove(&k) {
                 self.box_chrome_profiles.insert(new_name.to_string(), val);
+            }
+        }
+        let old_codex_key = self
+            .box_codex_auth_profiles
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(old_name))
+            .cloned();
+        if let Some(k) = old_codex_key {
+            if let Some(val) = self.box_codex_auth_profiles.remove(&k) {
+                self.box_codex_auth_profiles
+                    .insert(new_name.to_string(), val);
             }
         }
     }
@@ -375,6 +549,49 @@ impl AppConfig {
                 self.box_chrome_profiles
                     .insert(box_name.to_string(), trimmed.to_string());
             }
+        }
+    }
+
+    pub fn codex_auth_profiles_dir(&self) -> PathBuf {
+        Path::new(&self.user_home).join(r"AppData\Local\AgentBox\codex_auth_profiles")
+    }
+
+    pub fn get_box_codex_auth_profile(&self, box_name: &str) -> Option<&str> {
+        self.box_codex_auth_profiles
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(box_name))
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    pub fn set_box_codex_auth_profile(&mut self, box_name: &str, profile: Option<&str>) {
+        let keys_to_remove: Vec<String> = self
+            .box_codex_auth_profiles
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(box_name))
+            .cloned()
+            .collect();
+        for k in keys_to_remove {
+            self.box_codex_auth_profiles.remove(&k);
+        }
+        if let Some(p) = profile {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                self.box_codex_auth_profiles
+                    .insert(box_name.to_string(), trimmed.to_string());
+            }
+        }
+    }
+
+    pub fn remove_codex_auth_profile_refs(&mut self, profile_id: &str) {
+        self.box_codex_auth_profiles
+            .retain(|_, v| !v.eq_ignore_ascii_case(profile_id));
+        if self
+            .host_codex_auth_profile
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(profile_id))
+        {
+            self.host_codex_auth_profile = None;
         }
     }
 
@@ -410,11 +627,11 @@ impl AppConfig {
         fallback
     }
 
-    /// Resolves the executable/wrapper path for any `LaunchTargetSpec` (`ag_agent`, `ag_ide`, `cursor`, `windsurf`, `claude_cli`, `codex_cli`, `gemini_cli`).
+    /// Resolves the executable/wrapper path for any `LaunchTargetSpec` (`ag_agent`, `ag_ide`, `cursor`, `windsurf`, `claude_cli`, `gpt_desktop`, `codex_cli`, `gemini_cli`).
     pub fn resolve_target_exe(&self, target_id: &str) -> Option<PathBuf> {
         if let Some(custom) = self.custom_tool_paths.get(target_id) {
             let trimmed = custom.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            if !trimmed.is_empty() && agents::is_launchable_file(Path::new(trimmed)) {
                 return Some(PathBuf::from(trimmed));
             }
         }
@@ -448,6 +665,25 @@ impl AppConfig {
         }
         PathBuf::from(".")
     }
+
+    pub fn probe_local_relay_port(port: u16) -> bool {
+        if port == 0 {
+            return false;
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+    }
+
+    pub fn active_relay_port(&self) -> Option<u16> {
+        if self.enable_local_relay
+            && self.local_relay_port > 0
+            && Self::probe_local_relay_port(self.local_relay_port)
+        {
+            Some(self.local_relay_port)
+        } else {
+            None
+        }
+    }
 }
 
 pub fn list_chrome_profiles(user_home: &str) -> Vec<ChromeProfileInfo> {
@@ -469,6 +705,7 @@ pub fn list_chrome_profiles(user_home: &str) -> Vec<ChromeProfileInfo> {
     };
     let mut out: Vec<ChromeProfileInfo> = cache
         .iter()
+        .filter(|(dir, _)| crate::sandboxie::is_valid_chrome_profile_dir(dir))
         .map(|(dir, obj)| ChromeProfileInfo {
             dir_name: dir.clone(),
             display_name: obj
@@ -485,4 +722,180 @@ pub fn list_chrome_profiles(user_home: &str) -> Vec<ChromeProfileInfo> {
         .collect();
     out.sort_by(|a, b| a.dir_name.cmp(&b.dir_name));
     out
+}
+
+const CHROME_BUILTIN_EXTENSION_IDS: &[&str] = &[
+    // Chrome Web Store Payments built-in component
+    "nmmhkkegccagdldgiimedpiccmgmieda",
+];
+
+/// Chrome extension IDs are strictly 32 lowercase characters in `'a'..='p'`.
+pub fn is_valid_chrome_extension_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.len() == 32 && trimmed.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
+fn parse_ext_version_key(ver: &str) -> Vec<u64> {
+    ver.split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect()
+}
+
+fn resolve_chrome_manifest_msg(ver_dir: &Path, raw_name: &str, default_locale: Option<&str>) -> String {
+    let trimmed = raw_name.trim();
+    if !(trimmed.starts_with("__MSG_") && trimmed.ends_with("__") && trimmed.len() > 8) {
+        return trimmed.to_string();
+    }
+    let msg_key = &trimmed[6..trimmed.len() - 2];
+    let mut locales: Vec<String> = vec!["zh_CN".to_string(), "zh".to_string()];
+    if let Some(dl) = default_locale.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && s.len() <= 32
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }) {
+        if !locales.iter().any(|l| l.eq_ignore_ascii_case(dl)) {
+            locales.push(dl.to_string());
+        }
+    }
+    for fallback in ["en", "en_US"] {
+        if !locales.iter().any(|l| l.eq_ignore_ascii_case(fallback)) {
+            locales.push(fallback.to_string());
+        }
+    }
+    for loc in locales {
+        let msg_path = ver_dir.join("_locales").join(&loc).join("messages.json");
+        let Ok(raw) = fs::read_to_string(&msg_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        for (k, v) in obj {
+            if k.eq_ignore_ascii_case(msg_key) {
+                if let Some(m) = v.get("message").and_then(|x| x.as_str()) {
+                    let clean = m.trim();
+                    if !clean.is_empty() {
+                        return clean.to_string();
+                    }
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn chrome_user_data_dir(user_home: &str) -> PathBuf {
+    Path::new(user_home).join(r"AppData\Local\Google\Chrome\User Data")
+}
+
+pub fn list_chrome_extensions_in_root(
+    user_data_dir: &Path,
+    profile_dir: &str,
+) -> Vec<ChromeExtensionInfo> {
+    if !crate::sandboxie::is_valid_chrome_profile_dir(profile_dir) {
+        return Vec::new();
+    }
+    let profile_path = user_data_dir.join(profile_dir);
+    let ext_root = profile_path.join("Extensions");
+    let Ok(entries) = fs::read_dir(&ext_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let ext_id = entry.file_name().to_string_lossy().to_string();
+        if !is_valid_chrome_extension_id(&ext_id) {
+            continue;
+        }
+        if CHROME_BUILTIN_EXTENSION_IDS
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(&ext_id))
+        {
+            continue;
+        }
+        let ext_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&ext_path) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let mut versions: Vec<(Vec<u64>, String, PathBuf)> = Vec::new();
+        if let Ok(ver_entries) = fs::read_dir(&ext_path) {
+            for ve in ver_entries.flatten() {
+                let vp = ve.path();
+                if vp.is_dir() && vp.join("manifest.json").is_file() {
+                    let vn = ve.file_name().to_string_lossy().to_string();
+                    versions.push((parse_ext_version_key(&vn), vn, vp));
+                }
+            }
+        }
+        versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let Some((_, version, ver_dir)) = versions.into_iter().next() else {
+            continue;
+        };
+        let manifest_path = ver_dir.join("manifest.json");
+        let (name, update_url) = match fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')).ok())
+        {
+            Some(val) => {
+                let default_locale = val.get("default_locale").and_then(|x| x.as_str());
+                let raw_name = val
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&ext_id);
+                let resolved_name = resolve_chrome_manifest_msg(&ver_dir, raw_name, default_locale);
+                let upd = val
+                    .get("update_url")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                (resolved_name, upd)
+            }
+            None => (ext_id.clone(), String::new()),
+        };
+
+        let has_local_settings = profile_path
+            .join("Local Extension Settings")
+            .join(&ext_id)
+            .is_dir();
+        let has_sync_settings = profile_path
+            .join("Sync Extension Settings")
+            .join(&ext_id)
+            .is_dir();
+        let idb_root = profile_path.join("IndexedDB");
+        let has_indexed_db = idb_root
+            .join(format!("chrome-extension_{ext_id}_0.indexeddb.leveldb"))
+            .is_dir()
+            || idb_root
+                .join(format!("chrome-extension_{ext_id}_0.indexeddb.blob"))
+                .is_dir();
+
+        out.push(ChromeExtensionInfo {
+            id: ext_id,
+            name,
+            version,
+            update_url,
+            has_local_settings,
+            has_sync_settings,
+            has_indexed_db,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+pub fn list_chrome_extensions(user_home: &str, profile_dir: &str) -> Vec<ChromeExtensionInfo> {
+    list_chrome_extensions_in_root(&chrome_user_data_dir(user_home), profile_dir)
 }

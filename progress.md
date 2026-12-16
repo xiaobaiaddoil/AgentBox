@@ -259,3 +259,680 @@
   - `README.md`
   - `progress.md`
 - 回滚方式：`git checkout main` 或 `git revert HEAD`
+
+## 2026-12-07 - Task: 修复代码审查 Blocking 与 Important 项（分支 `fix/code-review-hardening`）
+
+### What was done
+- **消除轮询并发覆盖 `self.cfg` 竞态并降耗（Blocking #1 + Important #4）**：
+  - 在 `src/ui.rs` 为 `BoxManagerApp` 新增单调递增 `config_epoch`，所有配置修改点均递增 `epoch`；`WorkerEvent::SnapshotReady` 携 `epoch` 回传，若已过期则丢弃并触发重刷，避免 1.5s 后台扫描将 UI 新改配置静默回滚；
+  - 新增轻量级 `WorkerEvent::RunningPollReady` 与 `spawn_running_poll`，将 1.5s 后台定时器改为仅轮询沙盒进程/窗口可见状态，不再每 1.5s 重读全量 `Sandboxie.ini`、Chrome `Local State` 与账号 JSON。
+- **CLI Agent 改用 PowerShell `-EncodedCommand`（Blocking #2）**：
+  - 在 `src/sandboxie.rs` 新增纯 Rust Base64 编码与 `build_powershell_encoded_command`，将工作目录切换与 CLI 启动命令以 UTF-16LE Base64 传入 `-EncodedCommand`，彻底规避 `Start.exe` 对含空格/引号参数的二次拆分与转义风险。
+- **Chrome Profile 沙盒内写入结果校验（Blocking #3）**：
+  - 为 `spawn_in_box_chrome_profile_apply` 增加 `wait_verify` 参数；界面点击「保存并应用绑定」时在运行中沙盒内轮询等待退出码（最长 3s），并在 `src/main.rs` 的 `apply-chrome-profile-in-box` 入口校验损坏配置保护（非零退出即向用户明确报错）。
+- **INI 解析防 panic、重命名边界与过时规则自动清理（Important #1/#2/#3/#5 + Minor #1）**：
+  - 修复 `src/sandboxie.rs` 中 `BorderColor=` 使用 `rest.get(..7)` / `rest.get(7..)`，消除非 ASCII 多字节字符切片 panic；
+  - 抽出 `resolve_box_data_dir_with_section`，重命名沙盒时优先继承原段级 `FileRootPath` 计算目标目录；新增 `validate_box_name_for_manage` 前后端统一拒绝 `DefaultBox` / `GlobalSettings` 等系统保留段名；
+  - 在 `src/config.rs` 新增 `removed_conflict_dll_dirs`，在 `src/sandboxie.rs` 新增 `stale_managed_rule_keys` 与同步后清空，使停用 Agent 预设、移除冲突 DLL 目录、关闭安装目录只读保护后能够真正从 `Sandboxie.ini` 清理旧规则；
+  - `is_safe_install_dir` 额外排除用户主目录、`Desktop`、`Downloads`、`Documents`；`ui.rs` 指定 `ag_agent` 路径时先去重再前置插入。
+
+### Testing
+- `cargo test`：**14 passed; 0 failed**（零警告，新增 `test_border_color_non_ascii_does_not_panic`、`test_rename_box_with_section_file_root_and_reject_system_names`、`test_powershell_encoded_command_roundtrip`、`test_cleanup_disabled_preset_and_removed_conflict_dir` 4 项回归测试）。
+- `cargo build --release`：**零错误、零警告**完成编译（生成 `target\release\AgentBox.exe`，`4,424,704` 字节）。
+- **部署提示**：尝试覆盖仓库根目录 `AgentBox.exe` 时因宿主机旧 `AgentBox.exe`（`4,395,008` 字节）正在运行中而报错占用；需用户关闭运行中的 `AgentBox.exe` 后重新复制覆盖即可生效。
+
+### Notes
+- 改动文件清单：
+  - `src/config.rs`: 新增 `removed_conflict_dll_dirs` 字段（`#[serde(default)]` 兼容旧配置）
+  - `src/sandboxie.rs`: 修复上述引擎并发/编码/校验/解析/清理问题并新增 4 个单元测试
+  - `src/main.rs`: `apply-chrome-profile-in-box` 损坏配置保护校验
+  - `src/ui.rs`: `config_epoch` 防覆盖竞态、1.5s 轻量运行态轮询、名称与冲突目录联动校验、`ag_agent` 去重
+  - `progress.md`: 追加本轮修复与验证日志
+- 回滚方式：`git checkout main` 或 `git revert HEAD`
+
+## 2026-12-13 - Task: 全面修复 Code Review 识别的 Blocking / Important / Minor 问题
+
+### What was done
+- **修复沙盒内写入器异步早退与启动竞态（Blocking #1 & #5）**：为 `spawn_in_box_chrome_profile_apply`（`wait_verify` 时）、`spawn_in_box_antigravity_wincred_clear` 与 `spawn_in_box_relay_proxy_apply` 的 `Start.exe` 参数统一补齐 `/wait` 并透传子进程退出码；`wait_for_in_box_worker` 超时清理子进程；`launch_target_in_box` 将 `ElectronGui` 防双开校验提前到前置写入之前，并改用沙盒内 `.agentbox_wincred_tombstoned` 一次性隔断标记，消除 `ag_ide` 每次启动重复清空沙盒 WinCred 凭据问题，同时不再静默吞掉代理/Chrome/WinCred 提示。
+- **修复删除沙盒边界与 CLI 参数注入漏洞（Blocking #2 & #3）**：`remove_existing_sandbox` 强制校验名称合法性、段存在性与 `is_safe_box_data_dir_to_delete` 安全目录拦截，彻底杜绝空沙盒名误删沙盒根目录；`parse_cli_args_from` 遇到 `--` 立即终止参数解析，且宿主机 `antigravity://` 协议拦截命令移除 `-- "%1"` 消除 URI 参数注入面；新增 `delete_hkcu_tree`、`REG_EXPAND_SZ` 支持与 `AgentBoxBackupExisted` 标记以干净恢复宿主机协议项，并在 `ensure_chrome_url_handlers` 增加 `is_in_sandbox()` 防护。
+- **修复统一中继代理回滚锁死问题（Blocking #4）**：在沙盒虚拟注册表 `HKCU\Software\AgentBox` 记录 `ManagedRelayActive` / `ManagedRelayPort` 托管标记，离线或禁用中继时按宿主机最新 `ProxyEnable` / `ProxyServer` / `ProxyOverride` 持续同步回滚，并同时清理当前与历史托管端口对应的环境变量。
+- **补全安全隔离与边界加固（Important & Minor）**：
+  - 在 `claude_code` 预设隔离 `.claude\.credentials.json`；新增 `OpenCredentials=y` 禁用检测与清理并在调用 `CredDeleteW` 前拦截；
+  - `stale_managed_rule_keys` 修复停用 GUI 预设后 `ReadFilePath` 残留；`sync_all_sandboxes` 禁止通过新建同名沙盒静默劫持已有非托管沙盒；
+  - `backfill_missing_only_from_quarantine` 改用 `symlink_metadata` 跳过符号链接/联接点；
+  - `ui.rs` 新增 `pending_refresh` 队列防止 1.5s 轮询丢弃全量刷新，全配置区补充 `!self.is_busy` 互斥、端口框失焦/回车保存、Chrome Profile 保存失败显式告警，以及刷新时不重复生成 `.corrupt-*` 备份；
+  - 优化 `BoxGrouping` 括号分组兼容、大小写不敏感 INI 匹配、`%USER%` 从 `user_home` 展开、`winapi::unique_temp_path` 进程内唯一临时文件、隐藏辅助窗口过滤、`show_message_box` 置顶提示与 `resolve_default_config_path` 路径收敛。
+
+### Testing
+- `cargo test`：**27 passed; 0 failed**（包含新增 6 项回归测试：CLI `--` 截断防注入、空名/系统名删除保护、禁止重名劫持非托管沙盒、`.claude\.credentials.json` 隔离与 `OpenCredentials=y`/停用 `ReadFilePath` 清理、`BoxGrouping` 括号分组与 `%USER%` 展开、损坏配置防重复备份）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：零错误，仅余 2 条 UI 结构建议性 lint（`large_enum_variant`、`too_many_arguments`）。
+- `cargo build --release`：**零错误、零警告**完成编译，产物位于 `target\release\AgentBox.exe`。
+- **验证缺口说明**：`Start.exe /wait` 退出码透传、沙盒内写 `HKCU\Software\Classes` 与 `ManagedRelayActive` 在线/离线切换、以及 Electron 托盘隐藏窗口过滤需在宿主机真实 Sandboxie-Plus 环境下关闭正在运行的旧 `AgentBox.exe` 并替换为最新 `target\release\AgentBox.exe` 后实机验证。
+
+### Notes
+- 改动文件清单：
+  - `src/agents.rs`: 补充隔离 `.claude\.credentials.json`
+  - `src/winapi.rs`: 唯一临时文件路径、`REG_EXPAND_SZ` 支持、`delete_hkcu_tree`、协议拦截去参注入与完整恢复、辅助隐藏窗口过滤、消息框置顶与注册表写入沙盒保护
+  - `src/config.rs`: 新增 `load_with_backup` 防重复损坏备份、`save` 使用唯一临时文件
+  - `src/main.rs`: `parse_cli_args_from` 遇到 `--` 截断、传递 `--fallback-override`、收敛默认配置向上探测范围并新增单测
+  - `src/sandboxie.rs`: `/wait` 同步校验、一次性 WinCred 隔断标记与 `OpenCredentials` 拦截、删除目录安全护栏、中继代理托管标记与完整回滚、防劫持非托管沙盒、符号链接跳过、大小写不敏感匹配与 `BoxGrouping` 分组兼容及回归单测
+  - `src/ui.rs`: `pending_refresh` 队列、`!self.is_busy` 全面互斥、端口失焦/回车保存、显式保存错误处理
+  - `progress.md`: 追加本轮修复与验证记录
+- 回滚方式：`git checkout -- src/ progress.md`（若仅回退本次修复）或 `git checkout main`
+
+## 2026-12-13 - Task: 修复二次深度审查发现的 Blocking #1、Important #1–#6 与 Minor #1–#5 缺陷
+
+### What was done
+- **合并沙盒冷启动前置动作消除 `SBIE2308` 竞态（Blocking #1）**：
+  - 在 `src/sandboxie.rs` 与 `src/main.rs` 新增单次沙盒内预置启动子命令 `--action prepare-box-in-box`（含 `is_in_sandbox()` 硬保护，退出码 `100..=109` 区分部分警告、目标启动失败与宿主机拦截），在同一个沙盒进程内顺序完成「中继代理写入 + Chrome Profile 写入 + 可选 WinCred 隔断」后直接拉起目标程序（`ElectronGui` / `powershell.exe` + 可选 `AntigravityThemeDaemon.vbs`），使沙盒活跃 PID 数保持 `0→1→2→1` 不归零，彻底消除连续 `/wait` 引发的内核对象目录销毁/重建竞态；
+  - `launch_target_in_box` 仅在启用中继或沙盒已存在 `RegHive` 时写入代理（未开启中继的全新沙盒不再额外执行中继预写），`reset_box_antigravity_auth_isolation` 亦合并为单次 `prepare-box-in-box`。
+- **修复多行 `BoxGrouping=` 语法兼容与重命名索引偏移（Important #1）**：
+  - 重写 `ensure_box_in_grouping` 与 `remove_box_from_grouping`，遍历 `[UserSettings_*]` 下全部 `BoxGrouping=` 行并按首个 `:` 解析 `<父组名>:<成员列表>`（同时兼容旧版括号分组语法），重命名/删除子组沙盒时原地更新而不残留死条目或重复追加到根行；调整 `update_existing_sandbox` 先更新 `BorderColor=` 再执行 `ensure_box_in_grouping`，避免上方插入新行导致切片越界。
+- **统一 `OpenCredentials` 校验清理与报错文案（Important #2）**：
+  - 新增 `is_truthy_open_credentials_line` 与 `check_open_credentials_error`，快照检测与同步清理统一覆盖 `y/yes/1/true`，并对 `[GlobalSettings]` 与 `[box]` 命中返回差异化提示（命中 `[GlobalSettings]` 时明确提示手动修改 `Sandboxie.ini`，不再误导用户点击同步）。
+- **补全后台线程 Panic 兜底与异步 UI 状态同步（Important #3 & #4）**：
+  - 在 `src/ui.rs` 新增 `WorkerPanicGuard` RAII 守卫与 `WorkerEvent::RefreshAborted` 事件，覆盖全部 8 处后台线程，异常退出时自动解除 `is_busy` / `refresh_in_flight`；
+  - 将 `edit-box` 目标选中切换与 `create-box` 输入框清空延迟到 `ActionFinished` 成功态后再执行，取消 UAC 或操作失败时保留当前编辑状态。
+- **增强登录态重置容错与路径/窗口边界（Important #5 & #6 + Minor #1–#5）**：
+  - 抽取 `clean_sandbox_antigravity_auth_files`，重置时同步清理沙盒内 `.gemini\google_accounts.json` 与 `.gemini\oauth_creds.json`，遇到损坏的 `app_storage.json` 自动移除并告警继续执行 Chrome Profile 重写；
+  - 新增 `normalize_windows_dir_path` 保留 `E:\` 等盘符根目录尾斜杠；
+  - 修复 `--chrome ""` 空参数回退、沙盒内子进程关闭 `.corrupt-*` 重复备份、`enum_windows_proc` 可见辅助窗口过滤、`SbieCtrl_HideMessage` 大小写不敏感匹配、`backfill_missing_only_from_quarantine` 改用 `symlink_metadata` 检查宿主机路径、以及 `is_busy` 期间锁定编辑/路径表单。
+
+### Testing
+- `cargo test`：**34 passed; 0 failed**（零警告；新增 7 项回归测试覆盖 `prepare-box-in-box` 宿主机拦截与 `--` 透传隔离、多行 `BoxGrouping=` 先子组后根行场景、`OpenCredentials` 真值变体与 `[GlobalSettings]`/`[box]` 提示差异、损坏 `app_storage.json` 与 `.gemini` 凭据清理、`E:\` 盘符根路径归一化、`SbieCtrl_HideMessage` 大小写不敏感同步）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：零错误，仅余 2 条已有 UI 结构建议性 lint（`large_enum_variant`、`too_many_arguments`）。
+- `cargo build --release --target-dir target\release_stage`：零错误、零警告完成编译（因宿主机 `target\release\AgentBox.exe` 进程 PID 17968 正在运行占用，改用临时构建目录编译并成功覆盖部署至根目录 `AgentBox.exe`，`4,570,624` 字节）。
+- **验证缺口说明**：冷沙盒首次启动 `SBIE2308` 零弹窗、统一中继在线/离线切换与托盘隐藏窗口唤起依赖宿主机真实 Sandboxie-Plus 驱动运行态，需关闭宿主机旧版 `target\release\AgentBox.exe` 后直接运行新版根目录 `AgentBox.exe` 实机复核。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: `enum_windows_proc` 在可见/隐藏分支前统一过滤 `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`
+  - `src/sandboxie.rs`: 新增 `prepare-box-in-box`、`normalize_windows_dir_path`、`check_open_credentials_error`、`clean_sandbox_antigravity_auth_files`、多行 `BoxGrouping=` 引擎修复与 6 项单元测试
+  - `src/main.rs`: 新增 `prepare-box-in-box` CLI 分发与 `--` 透传参数解析，修复 `--chrome ""` 空参回退并禁用沙盒内重复备份，新增 1 项单元测试
+  - `src/ui.rs`: 新增 `WorkerPanicGuard`、`ActionFinished` 延迟选框/清输入、`normalize_windows_dir_path` 与 `is_busy` 表单锁定
+  - `progress.md`: 追加本轮修复与验证记录
+- 回滚方式：`git checkout -- src/ progress.md`（若仅回退本次修复）或 `git checkout main`
+
+## 2026-12-13 - Task: 彻底修复全量潜在风险审计发现的 Blocking #1、Important #1–#6 与 Minor #1–#6
+
+### What was done
+- **拦截 Windows NTFS 目录联接点（Blocking #1）**：
+  - 在 `src/sandboxie.rs` 新增 `is_reparse_point_or_symlink`（同时校验 `is_symlink()` 与 `FILE_ATTRIBUTE_REPARSE_POINT = 0x0400`），覆盖 `backfill_missing_only_from_quarantine` 与 `clean_sandbox_antigravity_auth_files`，彻底阻断 `node_modules` 等 NTFS 目录联接点向宿主机回写外部文件或陷入环状递归；`quarantine_and_rescue_shadows` 同步改用 `symlink_metadata().is_ok()` 纳入悬空符号链接。
+- **加固删除目录护栏与 `FileRootPath` 解析（Important #1）**：
+  - `resolve_box_data_dir_with_section` 从 `[GlobalSettings]` 读取 `FileRootPath` 时若模板未含 `%SANDBOX%`，自动追加 `<sandbox>` 防止多个沙盒指向同一父目录；
+  - `is_safe_box_data_dir_to_delete` 升级为校验 `Component::ParentDir`（`..`）、正斜杠统一、保护 `cfg.project_dirs` 及其祖先目录，并要求目录末段匹配沙盒名或包含 `RegHive` / `user\current`。
+- **修复强制终止后竞态与文件系统重试（Important #2）**：
+  - `stop_box_and_wait` 仅在确实存在运行进程时发送 `/terminate`，并在 PID 归零后补充 300ms 驱动卸载稳定等待；重命名与删除沙盒目录接入 `retry_fs_op`（3 次 × 200ms）。
+- **修复 `CredDeleteW` 静默吞错、陈旧代理环境变量残留与 ANSI INI 乱码（Important #3, #4, #5）**：
+  - `src/winapi.rs` 的 `tombstone_antigravity_wincred_with_guard` 区分 `ERROR_NOT_FOUND (1168)` 与真实错误码；新增 `decode_ansi_acp`（`MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS)`）供 `read_ini_lines_auto` 解码无 BOM ANSI/GBK 文件并拒绝坏 UTF-8 BOM 替换字符损坏中文路径；
+  - `src/sandboxie.rs` 新增 `apply_or_scrub_relay_env`，在统一中继关闭或离线时从 `prepare-box-in-box` 子进程环境清理指向已配置中继端口的陈旧 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`。
+- **修复 UI 沙盒内触发防护、保存失败回滚与渲染期磁盘扫描（Important #6 + Minor #1–#6）**：
+  - 在 `src/ui.rs` 新增 `reject_if_in_sandbox` 覆盖全部 5 个非提权触发器，新增 `mutate_and_save_cfg` 在 11 处配置修改点保存失败时自动回滚 `self.cfg` 内存态并弹窗告警，并新增 `resolved_target_exes` 缓存由后台刷新填充；
+  - `src/winapi.rs` `run_elevated_self` 空进程句柄返回 `Err`；`src/main.rs` 提权分支改用 `load_with_backup(..., false)`；`src/sandboxie.rs` 新增 `is_safe_http_url` 校验及 `get_sandbox_snapshot` 同名重复段对齐。
+
+### Testing
+- `cargo test`：**38 passed; 0 failed**（零警告；新增 4 项回归测试：真实 `mklink /J` NTFS 目录联接点跳过测试、`[GlobalSettings]` 缺少 `%SANDBOX%` 与删除护栏测试、非 UTF-8 ANSI 解码与坏 UTF-8 BOM 拒绝测试、`is_safe_http_url` 与重复段快照一致性测试）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：零错误，仅余 2 条已有 UI 结构 lint（`large_enum_variant`、`too_many_arguments`）。
+- `cargo build --release --target-dir target\release_stage`：零错误、零警告完成编译（`4,606,464` 字节）；因宿主机 `AgentBox.exe`（PID `2956`）正在运行占用，暂保留构建产物于 `target\release_stage\release\AgentBox.exe` 待用户关闭旧窗口后替换根目录 `AgentBox.exe`。
+- **验证缺口说明**：宿主机真实 Sandboxie-Plus 驱动冷启动零 `SBIE2308`、运行中重置登录态 `/terminate` 衔接窗口、以及含真实 `pnpm` 联接点的多开沙盒实测需在替换新版 `AgentBox.exe` 后实机复核。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 新增 `decode_ansi_acp`、`CredDeleteW` 非 `ERROR_NOT_FOUND` 报错及 `run_elevated_self` 空句柄拦截
+  - `src/sandboxie.rs`: NTFS 重解析点拦截、`read_ini_lines_auto` 编码安全、`FileRootPath`/删除护栏加固、`/terminate` 稳定等待与 FS 重试、离线清理陈旧代理 env、`is_safe_http_url`、重复段对齐与 4 项单元测试
+  - `src/main.rs`: 提权分支改用 `AppConfig::load_with_backup(..., false)`
+  - `src/ui.rs`: `reject_if_in_sandbox`、`mutate_and_save_cfg` 失败回滚与 `resolved_target_exes` 后台缓存
+  - `progress.md`: 追加本轮修复与验证记录
+- 回滚方式：`git checkout -- src/ progress.md`（若仅回退本次修复）或 `git checkout main`
+
+
+## 2026-12-14 - Task: 全面修复安全审计与 Codex 高思考度审查检出的 20 项漏洞与高风险 Bug（S-01~S-08、B-01~B-05、I-01~I-07）
+
+### What was done
+- **执行调度说明**：先调用本机 `codex exec`（`gpt-6.3-astra`、`high` 思考度、`workspace-write`）下发全量修复规格，因 Codex 远端返回 `401 Unauthorized` 中断，按用户指令自动切换由 Neon XHigh 接管完成全部 20 项修复与 14 项新增回归单测。
+- **防御性安全加固（S-01 ~ S-08）**：
+  - **S-01（提权边界与删除守卫）**：新增 `detect_trusted_sandboxie_dir` / `is_trusted_elevated_sandboxie_dir` 校验 `SbieSvc` 服务安装路径，提权 worker 校验默认 `config.json` 与受信任 Sandboxie 目录；`is_safe_box_data_dir_to_delete` 增加全路径重解析点检测、`canonicalize` 及受保护目录内部子路径拦截（兼容 `D:\Program Files\Sandbox\<box>`）。
+  - **S-02（INI 注入防护）**：新增 `is_safe_ini_line` 与 `is_safe_user_dir_for_ini_rule`，拦截换行/空字符/通配符/环境变量及指向 `user_home`/`Windows`/`sandboxie_dir` 的 `OpenFilePath` 规则；`write_ini_lines_atomic` 写盘前执行硬不变量校验。
+  - **S-03（祖先重解析点与临时文件防 TOCTOU）**：新增 `path_has_reparse_point_between` 覆盖影子迁移、宿主机回补、登录态清理与 WinCred 标记写入；新增 `create_unique_temp_file`（高熵随机名 + `CREATE_NEW`）替换 `File::create`；回补复制改用 `create_new(true)` + `io::copy`。
+  - **S-04（Chrome Profile 与 ProgId 校验）**：新增 `is_valid_chrome_profile_dir`、`is_valid_progid`、`is_safe_exe_path_str` 并在绑定写入、列表枚举与宿主机修复入口严格拦截引号、反斜杠与非法控制字符。
+  - **S-05（PowerShell 弯单引号转义）**：`escape_ps_single_quoted` 同时双写全部 5 种 PowerShell 单引号分隔符（`'`、`U+2018`、`U+2019`、`U+201A`、`U+201B`）并剔除 `\0`。
+  - **S-06（`OpenCredentials` Fail-Closed 与模板递归）**：`check_open_credentials_error` 在 INI 读取失败时拒绝放行，并递归检查 `Template=` 引用节与 `[TemplateSettings]`。
+  - **S-07（`theme-patch` 只读降权与默认关闭 CDP）**：将 `.gemini\antigravity\theme-patch` 迁入 `readonly_user_rel_paths`（`ReadFilePath`）并在同步时自动清理旧 `OpenFilePath`；`enable_cdp_theme_daemon` 默认值改为 `false`。
+  - **S-08（移除 `cmd.exe /c start` 与统一 `box_name` 校验）**：新增沙盒内 `--action open-url-in-box` 调用 `ShellExecuteExW` 替代 `cmd.exe`，收紧 `is_safe_http_url`，所有 `/box:` 入口统一校验 `is_valid_box_name`。
+- **高风险与重要 Bug 修复（B-01 ~ B-05、I-01 ~ I-07）**：
+  - **B-01**：新增 `load_backup_path` 与 `AppConfig::reset_corrupt_config_safely`，重置前强制核实/现场备份原文件，保存成功后才解除损坏保护。
+  - **B-02**：`block_host_antigravity_protocol` / `restore_host_antigravity_protocol` 完整备份原键存在性、`URL Protocol` 及 `REG_SZ`/`REG_EXPAND_SZ` 类型，恢复时仅安全清理空子键而不再误删整个 `antigravity` 键树。
+  - **B-03**：新增 `BackfillFailure` 并挂载至 `SyncResult`，同步反馈明确报告回补失败明细而非静默吞错。
+  - **B-04**：进程探测升级为三态 `BoxPidProbe`（`Stopped` / `Running` / `Unknown`）与 `StopBoxOutcome`，抽象 `BoxRuntimeOps` 供单测确定性注入；状态未知时 UI 标黄并阻断迁移/重命名/删除/重置。
+  - **B-05**：`BoxManagerApp` 新增 `pending_config_reload` 与 `updated_cfg` 回传，在后台管理操作刷新最新配置落盘前锁定写操作，消除旧配置覆盖竞态。
+  - **I-01 ~ I-07**：传播配置保存与重命名回滚错误；`仅删配置` 不再强杀运行中进程；重置弹窗如实披露 Gemini CLI 清理并将损坏 `app_storage.json` 移出为 `.corrupt-*`；`read_ini_lines_auto` 严格校验 UTF-16LE/BE 偶数长度与合法代理项；新增 `run_command_output_with_timeout`、`run_elevated_self` 120s 超时及异步测试链接触发；`reload_sandboxie` 返回 `Result` 并在 UI 分离呈现重载状态；`backup_ini_timestamped` 仅轮换程序自身时间戳格式备份以保护用户手动备份。
+
+### Testing
+- `cargo test`：**52 passed; 0 failed**（零警告；较基线 38 项新增 14 项安全与稳定性回归测试，覆盖 S-01~S-08、B-01/B-03/B-04、I-02/I-04/I-05/I-06/I-07，含真实 `mklink /J` 中间目录 Junction 拦截与超时查杀测试）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**零错误**，仅余 1 条既有 UI 函数参数数量 lint（`too_many_arguments`）。
+- `cargo build --release`：**零错误、零警告**完成编译，产物 `target\release\AgentBox.exe`（`4,699,648` 字节）。
+- **验证缺口说明**：当前会话运行于沙盒环境，未触碰宿主机真实 `Sandboxie.ini`、UAC 提权、`SbieSvc` 注册表或宿主机 `antigravity://` 协议恢复往返；上述真实运行态路径需在宿主机替换最新 `AgentBox.exe` 后实机复核。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 新增 `create_unique_temp_file`、`open_http_url_via_shell`、`detect_trusted_sandboxie_dir` / `is_trusted_elevated_sandboxie_dir`、无损协议备份恢复与 120s 提权等待超时
+  - `src/config.rs`: `enable_cdp_theme_daemon` 默认 `false`、`load_backup_path`、`reset_corrupt_config_safely`、`create_unique_temp_file` 保存与 Chrome Profile 名称过滤
+  - `src/agents.rs`: 新增 `readonly_user_rel_paths` 并将 `.gemini\antigravity\theme-patch` 迁为只读规则
+  - `src/sandboxie.rs`: 全量 S-01~S-08 / B-03~B-04 / I-01~I-07 核心引擎加固、`BoxRuntimeOps` 三态探测与 14 项新增回归测试
+  - `src/main.rs`: 新增 `open-url-in-box` action、提权 `--config` 与受信任 Sandboxie 目录校验、回补失败与重载失败提示
+  - `src/ui.rs`: `pending_config_reload` 防竞态锁、异步测试链接触发、三态运行展示、部分完成/重载失败告警、目录安全拦截及重置/删除弹窗文案对齐
+  - `docs/ARCHITECTURE_AND_GUIDE.md`: 同步更新安全边界与 Fail-Closed 设计说明
+  - `progress.md`: 追加本轮修复与验证记录
+- 回滚方式：`git checkout -- src/ docs/ARCHITECTURE_AND_GUIDE.md progress.md` 或回退至提交 `d190539`
+
+
+## 2026-12-14 - Task: 实现 OpenAI GPT / Codex（桌面端 + CLI）沙箱多账号隔离管理
+
+### What was done
+- **确立并落地「桌面端 + CLI 按账号分沙盒隔离」核心原则**：
+  - 将既有 `id: "codex"` 预设升级为 **OpenAI GPT / Codex (桌面端 + CLI)**（向后兼容 `enabledAgents: ["codex"]`），包含 `gpt_desktop`（`ChatGPT.exe` / `Codex.exe`）与 `codex_cli`（`codex.exe` / `codex.cmd`）双启动目标；同一托管沙盒内桌面端与 CLI 共用该沙盒的独立 GPT 账号，跨沙盒及与宿主机严格隔离。
+  - **隔离规则扩展（`src/agents.rs`）**：补齐 `.codex\{auth.json*,models_cache.json,installation_id,cap_sid,secrets,.sandbox-secrets,mcp-oauth-locks,app-server-control,app-server-daemon,process_manager,.codex-global-state.*,state_*.sqlite*,thread_history_*.sqlite*,logs_*.sqlite*,goals_*.sqlite*,queue_*.sqlite*,turn_metadata_*.sqlite*,session_index.jsonl*,slash_command_usage.json*,sqlite,thread-writer-locks,project-metadata-locks,rollout-migrations,automations,browser,computer-use,ambient-suggestions,cache,log,tmp,.tmp}` 与桌面端 `%AppData%\{Codex,ChatGPT,OpenAI}`、`%LocalAppData%\OpenAI\Codex`、`%LocalAppData%\Packages\OpenAI.{Codex,ChatGPT}_*` 的 `WriteFilePath`；保留 `.codex\{AGENTS.md,config.toml,skills,rules,plugins,memories,sessions,archived_sessions,history.jsonl}` 与 `.agents` 的 `OpenFilePath` 共享直通。
+  - **桌面端探测与 MSIX 兼容（`src/winapi.rs`、`src/agents.rs`、`src/config.rs`、`src/sandboxie.rs`）**：新增 `detect_openai_desktop_exe`（通过 `HKCU\...\AppModel\Repository\Packages` 识别 `OpenAI.Codex_*` / `OpenAI.ChatGPT_*` 安装路径）与 `agents::is_launchable_file`（兼容 `WindowsApps` 下 0 字节 `IO_REPARSE_TAG_APPEXECLINK` 重解析点别名）；`is_safe_install_dir` 显式跳过 `WindowsApps` 避免误写 `ReadFilePath`。
+  - **只读 JWT 账号识别与防串号查重（`src/agents.rs`、`src/sandboxie.rs`）**：新增 `probe_codex_auth_json_display` 仅从 `.codex\auth.json` 的 `id_token` JWT 载荷提取邮箱与套餐类型（如 `alice@example.com (Pro)`，绝不读取或暴露任何 Token/API Key），并将 0 字节 Sandboxie 删除墓碑识别为未登录（`None`）；新增 `normalize_account_identity_for_dedup` 剥离套餐后缀后参与宿主机及跨沙盒防串号告警。
+  - **Fail-Closed 隔离预检与沙盒内原生删除墓碑（`src/winapi.rs`、`src/sandboxie.rs`、`src/main.rs`）**：
+    - 新增 `check_gpt_auth_isolation_error`：启动 `gpt_desktop` / `codex_cli`、`GPT 独立登录` 或重置登录态前，强制核验无 `OpenCredentials`（含 GlobalSettings 与递归 `Template=`）、已同步完整 GPT `WriteFilePath` 规则、且无冲突 `OpenFilePath`，任一不满足立即安全中止；
+    - 新增 `is_openai_wincred_target` / `tombstone_openai_wincred_with_guard` 与 `tombstone_openai_auth_files_with_guard`（通过 `--clear-openai-wincred` / `--clear-openai-auth-files` 接入 `prepare-box-in-box`，严格受 `is_in_sandbox()` 保护）：全新沙盒首次启动或点击重置时，在沙盒内执行 OpenAI WinCred 隔断与 `.codex\auth.json` + 桌面端会话目录删除，由 Sandboxie 驱动生成原生删除墓碑，彻底阻断 Copy-on-Write 透读宿主机账号，同时完整保留共享配置与 `%LocalAppData%\OpenAI\Codex\bin` helper 二进制及 NTFS Junction 拦截防护；
+    - 新增 `build_powershell_codex_login_command` 与 `launch_codex_login_in_box` 支持在沙盒隔离终端一键发起 `codex login`。
+  - **GUI 交互集成（`src/ui.rs`）**：启用 `codex` 预设时，在启动页新增「GPT 独立登录」与「重置 GPT 登录态」按钮，在管理页新增「重置 GPT 登录态」按钮与确认弹窗（`ConfirmResetBoxGptAuth`），并在预设页 `gpt_desktop` 下补充 MSIX 兼容与独立版路径指引。
+
+### Testing
+- `cargo test`：**58 passed; 0 failed**（零警告；较 52 项基线新增 6 项专项测试 + 扩展 CLI 参数测试，覆盖 JWT 邮箱/套餐提取与 0 字节墓碑识别、跨沙盒去套餐后缀查重、桌面端+CLI 隔离规则与 `WindowsApps` 保护、`check_gpt_auth_isolation_error` Fail-Closed 与模板继承拦截、沙盒内登录态清理保留共享/helper 文件与真实 `mklink /J` Junction 阻断、`codex login` PowerShell 命令转义及 OpenAI WinCred 宿主机守卫）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**零错误**，仅余 1 条既有 UI 函数参数数量 lint（`too_many_arguments`）。
+- `cargo build --release`：**零错误、零警告**完成编译，产物 `target\release\AgentBox.exe`（`4,784,640` 字节）。
+- **验证缺口说明**：当前会话运行于沙盒环境，尚未在宿主机真实 Sandboxie-Plus 驱动下实测 MSIX `ChatGPT.exe` 拉起、真实 `codex login` OAuth 回调与跨沙盒双开，以及宿主机 `Sandboxie.ini` 同步写入；需用户在宿主机替换最新 `AgentBox.exe` 后按验收清单复核。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 新增 `detect_openai_desktop_exe`、`is_openai_wincred_target`、`tombstone_openai_wincred_with_guard` / `tombstone_openai_wincred_in_sandbox`
+  - `src/agents.rs`: 升级 `codex` 预设（桌面端 + CLI 双目标与完整运行态隔离路径）、`is_launchable_file`、`probe_codex_auth_json_display`、`normalize_account_identity_for_dedup` 与 0 字节墓碑识别
+  - `src/config.rs`: `resolve_target_exe` 兼容 `agents::is_launchable_file`
+  - `src/sandboxie.rs`: 新增 `check_gpt_auth_isolation_error`、`clean_sandbox_gpt_auth_files`、`tombstone_openai_auth_files_with_guard`、`reset_box_gpt_auth_isolation`、`build_powershell_codex_login_command`、`launch_codex_login_in_box`、首次启动自动隔断与 6 项新增单元测试
+  - `src/main.rs`: 新增 `--clear-openai-wincred`、`--clear-openai-auth-files` 与 `clear-openai-wincred-in-box` 入口及参数单测扩展
+  - `src/ui.rs`: 新增「GPT 独立登录」、「重置 GPT 登录态」按钮、后台触发器、`ConfirmResetBoxGptAuth` 弹窗与 `gpt_desktop` 说明
+  - `README.md` & `docs/ARCHITECTURE_AND_GUIDE.md`: 同步 GPT/Codex 桌面端 + CLI 隔离边界与使用说明
+  - `.agents/memory/INDEX.md` & `.agents/memory/notes/2026-12-14-gpt-desktop-cli-isolation.md`: 沉淀架构决策记忆
+  - `progress.md`: 追加本轮实现与验证记录
+- 回滚方式：`git checkout -- src/ README.md docs/ARCHITECTURE_AND_GUIDE.md progress.md .agents/memory/` 或回退至提交 `d190539`
+
+
+## 2026-12-15 - Task: 实现可切换 Codex 认证档案库、Google × Codex 独立自由组合及宿主机认证切换
+
+### What was done
+- **定位并根治沙盒内 Agent 指挥 Codex 报未授权问题**：确认 Sandboxie-Plus 的 `WriteFilePath=C:\Users\cc\.codex\auth.json` 为 Box-Only 隔离语义，对未注入独立 `auth.json` 的沙盒完全隐藏宿主机认证文件，导致沙盒内 `codex` 返回 `Not logged in` / `401 Unauthorized`。
+- **建立独立 Codex 认证档案库与安全边界（`src/config.rs`、`src/sandboxie.rs`）**：
+  - 在 `AppConfig` 新增 `boxCodexAuthProfiles`（每沙盒 Codex 绑定：`None` 沙盒独立 / `"@host"` 同步宿主机快照 / `"<profile_id>"` 指定档案）与 `hostCodexAuthProfile`（宿主机当前追踪档案），同步覆盖重命名、移除沙盒与删除档案时的引用清理；
+  - 将多个独立 Codex 认证文件集中托管于 `%LocalAppData%\AgentBox\codex_auth_profiles\<profile_id>.json`（位于用户本地目录而非仓库），并在 `required_closed_paths` 始终加入 `ClosedFilePath=%LocalAppData%\AgentBox\codex_auth_profiles\*` 阻断任意沙盒跨档案偷读；
+  - 支持从宿主机 `auth.json`、本地 JSON 文件、任意已登录沙盒提取导入，以及删除档案；全程校验合法 JSON、安全档案名与路径 NTFS 重解析点（Junction/Symlink），绝不暴露 Token。
+- **沙盒热切换、全目标启动自愈与宿主机一键切换（`src/sandboxie.rs`）**：
+  - 新增 `apply_codex_auth_profile_to_box`：通过宿主机侧原子替换 `<box>\user\current\.codex\auth.json` 实现运行中沙盒即时热切换（无需重启 Antigravity、无需 UAC）；`launch_in_box` 启动**任意目标**（含 Antigravity Agent/IDE、Claude、Codex CLI/桌面端等）前自动校验并注入已绑定的 Codex 认证，并跳过首次启动 `clear_openai_auth_files` 墓碑删除以免误清刚注入的认证；
+  - 新增 `apply_codex_auth_profile_to_host`：支持将档案库中的任意认证档案（包括从沙盒提取保存的认证）一键应用为宿主机 `%USERPROFILE%\.codex\auth.json`，首次切换前自动将未纳管的宿主机原认证备份为 `host_backup_<时间戳>`；
+  - 沙盒或宿主机切换走原绑定档案前，自动比对账号归一化标识与 `last_refresh`/mtime，将刷新后的同账号 OAuth Token 自动回写更新档案库（不同账号绝不误覆盖）；
+  - 同步优化重复账号告警（显式绑定 `@host` 或同档案时不再误报宿主机未独立登录），并在 `stale_managed_rule_keys` 中自动标记遗留不安全 `OpenFilePath=<user_home>` 规则以便同步清理。
+- **GUI 组合管理与快捷切换（`src/ui.rs`）**：
+  - 启动页沙盒列表新增 `Codex 档案` 标签，并在操作区新增「当前沙盒 Codex 认证」快捷下拉与「热切换 Codex 认证」按钮；
+  - 管理页选中沙盒区新增与 Chrome Profile 并列的「Codex 认证档案绑定」，并新增独立「Codex 认证档案库 & 宿主机认证切换」卡片，支持导入宿主机/本地 JSON/沙盒认证、查看使用分布、一键应用到宿主机及确认删除；重置 GPT 登录态时同步解除对应沙盒的 Codex 档案绑定。
+
+### Testing
+- `cargo test`：**62 passed; 0 failed**（零警告；新增 4 项回归测试覆盖档案库 CRUD/校验/重命名与删除引用清理、沙盒热切换与同账号 OAuth Token 回写及跨账号防误覆盖、`@host` 快照防误报、宿主机首次自动备份与回写、真实 `mklink /J` NTFS Junction 拦截以及不安全 `OpenFilePath=<user_home>` 自动清理）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**零错误**（仅余 2 条既有 UI `too_many_arguments` 建议性 lint，新增代码零告警）。
+- `cargo build --release`：**零错误、零警告**完成编译，产物位于 `target\release\AgentBox.exe`（`4,910,080` 字节；因宿主机正运行旧版根目录 `AgentBox.exe` 占用文件，未直接覆盖根目录文件）。
+- **验证缺口说明**：当前会话运行于沙盒 `maquisnoeleen` 内，无法在宿主机执行真实 `Sandboxie.ini` 同步写入与跨沙盒端到端 `codex exec` 热切换复核；需关闭旧版 `AgentBox.exe` 后在宿主机运行新版 `target\release\AgentBox.exe` 实机验收。
+
+### Notes
+- 改动文件清单：
+  - `src/config.rs`: 新增 `CodexAuthProfileInfo`、`box_codex_auth_profiles`、`host_codex_auth_profile` 及配套存取/清理辅助方法
+  - `src/sandboxie.rs`: 新增 Codex 认证档案库 CRUD、沙盒热切换/启动自愈、宿主机一键切换（自动备份+Token 回写）、`ClosedFilePath` 档案库保护、遗留不安全 `OpenFilePath` 清理及 4 项单元测试
+  - `src/ui.rs`: 新增启动页 Codex 认证标签与快捷热切换、管理页 Codex 认证绑定与「Codex 认证档案库 & 宿主机认证切换」完整交互及删除确认弹窗
+  - `README.md` & `docs/ARCHITECTURE_AND_GUIDE.md`: 同步 Google × Codex 独立账号集合自由组合、档案库安全边界与宿主机切换说明
+  - `.agents/memory/notes/2026-12-15-codex-auth-vault-composition.md` & `.agents/memory/INDEX.md`: 沉淀架构决策长期记忆
+  - `progress.md`: 追加本轮实现与验证记录
+- 回滚方式：`git checkout -- src/config.rs src/sandboxie.rs src/ui.rs README.md docs/ARCHITECTURE_AND_GUIDE.md progress.md .agents/memory/`
+
+
+## 2026-12-15 - Task: 全面重构 AgentBox 5 标签页界面、双栏沙盒工作台与独立认证中心
+
+### What was done
+- **窗口与统一暗色设计体系升级（`src/main.rs`、`src/ui.rs`）**：
+  - 将默认窗口尺寸扩充至 `1140 × 760`（最小 `960 × 650`）；统一暗色色板 Token、封装可复用的 `pill_badge`、`section_title`、`sub_panel`、`tab_btn_badge` 组件；底部状态栏支持长文案自动截断防挤压；顶部 Header 实时呈现运行中沙盒数、启用预设、后台探测的统一中继在线状态（`relay_online`），以及带待处理数量角标的动态「一键同步托管配置」按钮与 `Sandboxie` 控制面板快捷入口。
+- **重排为 5 个职责清晰的标签页（`src/ui.rs`）**：
+  1. **「沙盒工作台」**：改为**左列表 + 右详情控制面板（Master-Detail）双栏工作台**。顶部展示宿主机 AG/Codex 状态条；左栏为带边框色竖条、运行状态胶囊、`Chrome` / `Codex` / 同步状态徽章的沙盒卡片列表；右栏独立分区呈现「① 身份组合（Chrome Profile + Codex 认证同屏热切换与一键提取入库）」「② 启动隔离工具（GUI 桌面应用与 CLI 终端分层分组 + 中继/CDP 紧凑选项）」「③ 进程控制与登录态维护（独立分区防误触）」及「打开沙盒目录 / 隔离区 / 编辑名称颜色」快捷入口，彻底解决旧版底部按钮拥挤溢出问题。
+  2. **「认证中心 (Google × Codex)」**：全新独立专页，集中管理宿主机 Codex 认证切换、本机 Chrome Profile 集合折叠总览、Codex 认证档案库（支持留空时自动按邮箱/套餐生成安全档案名、支持一键「应用到宿主机」或「应用到当前选中沙盒」）以及 **Google × Codex 组合总览矩阵表**。
+  3. **「沙盒与目录」**：精简专注修改/新建/纳管沙盒与共享代码目录管理，对 `projectDirs` 中遗留的不安全规则（如整用户主目录 `C:\Users\cc`）高亮告警并提供「一键清理不安全目录」按钮。
+  4. **「Agent 预设」**：强化已启用卡片高亮边界与路径探测状态胶囊，补齐自定义可执行路径的「恢复自动探测」按钮。
+  5. **「系统与安全」**：分组呈现基础路径、宿主机浏览器/协议辅助及 `ClosedFilePath` 冲突目录，并补充 Codex 认证档案库内置自动保护只读提示。
+- **后端体验与稳定性加固（`src/sandboxie.rs`）**：
+  - 新增 `suggest_codex_profile_id` 供留空档案名时自动按账号/套餐去重命名；公开 `resolve_box_data_dir_best_effort` 支持一键在资源管理器打开沙盒数据目录；
+  - 用 `SnapshotPayload` / `PrivilegedActionReq` / `Option<Box<AppConfig>>` 消除全部 Clippy `too_many_arguments` 与 `large_enum_variant` 告警；
+  - 修复 `run_command_output_with_timeout` 超时路径中阻塞等待 `out_thread.join()`/`err_thread.join()` 可能因孙进程继承管道句柄而无限挂起的隐患。
+
+### Testing
+- `cargo test`：**62 passed; 0 failed**（`0.86s`，零警告；已包含 `suggest_codex_profile_id` 去重命名与 `test_i05_command_timeout_kills_hung_process` 回归验证）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**零错误、零警告**。
+- `cargo build --release`：**零错误、零警告**完成编译，产物位于 `target\release\AgentBox.exe`。
+- **验证缺口说明**：当前会话运行于沙盒内，GUI 视觉排布、窗口缩放手感与宿主机端到端交互需关闭旧版 `AgentBox.exe` 后在宿主机运行新版 `target\release\AgentBox.exe` 实机验收。
+
+### Notes
+- 改动文件清单：
+  - `src/main.rs`: 默认窗口尺寸扩至 `1140 × 760`（最小 `960 × 650`）
+  - `src/sandboxie.rs`: 新增 `suggest_codex_profile_id` 自动命名、公开 `resolve_box_data_dir_best_effort`、修复 `run_command_output_with_timeout` 超时管道线程防挂起并补充单测
+  - `src/ui.rs`: 全面升级 5 标签页架构、双栏「沙盒工作台」、独立「认证中心」、不安全共享目录一键清理、预设「恢复自动探测」、统一暗色组件库并清零全部 Clippy 警告
+  - `progress.md`: 追加本轮重构与验证日志
+- 回滚方式：`git checkout -- src/main.rs src/sandboxie.rs src/ui.rs progress.md`
+
+
+## 2026-12-15 - Task: 修复「沙盒工作台」双栏拥挤/按钮下拉框重叠裁切问题，改为全宽上下舒展布局
+
+### What was done
+- **根治「沙盒工作台」双栏挤压与重叠裁切（`src/ui.rs`）**：
+  - 将原先在窄屏/高 DPI 下容易互相挤压裁切的左右双栏布局改为**全宽上下结构（外层顺滑滚动）**：顶部宿主机紧凑条 + 上部全宽托管沙盒列表（自适应高度滚动，无 `right_to_left` 越界）+ 下部全宽当前沙盒控制面板；
+  - 将「① 身份组合配置 (Google × Codex)」从易撑爆列宽的 `egui::Grid` 替换为两条独立全宽 `sub_panel` 流式行（`340px` 宽下拉框 + 按钮留白充足，绝不重叠或裁切），同时保留② 启动隔离工具与③ 进程控制与登录态维护的清晰分层。
+- **消除其余标签页的潜在 `right_to_left` 遮挡风险（`src/ui.rs`）**：
+  - 「认证中心」的 Codex 档案卡片改为上信息行 + 下操作行两层排布，避免长邮箱/多沙盒标签与右侧操作按钮撞车；组合总览矩阵套入水平滚动容器防止长文本挤出右侧按钮；
+  - 「Agent 预设」每个目标条改为首行标签/徽章/路径按钮 + 次行完整路径，杜绝长路径与「指定路径.../恢复自动探测」重叠。
+
+### Testing
+- `cargo test`：**62 passed; 0 failed**（`0.64s`，零警告）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**零错误、零警告**。
+- `cargo build --release`：**零错误、零警告**完成编译。
+- **验证缺口说明**：当前会话运行于沙盒内，实际 DPI 缩放与宿主机点击体验需在宿主机打开最新 `AgentBox.exe` 复核。
+
+### Notes
+- 改动文件清单：
+  - `src/ui.rs`: 将「沙盒工作台」改为全宽上下流式布局，移除易冲突的窄双栏 `Grid` 与多处 `right_to_left` 排布
+  - `progress.md`: 追加本轮布局修复与验证记录
+- 回滚方式：`git checkout -- src/ui.rs progress.md`
+
+
+## 2026-12-15 - Task: 修复「GPT 独立登录」未按绑定 Chrome Profile 打开及中继离线代理超时问题
+
+### What was done
+- **修复沙盒内写入 Chrome Profile URL 绑定失败（根因 #1，`src/winapi.rs`、`src/sandboxie.rs`）**：
+  - 实测 Sandboxie 5.74 沙盒内访问 `HKCU\Software\Classes` 返回 `ERROR_FILE_NOT_FOUND (2)` / `ERROR_ACCESS_DENIED (5)`，导致 `set_hkcu_classes_default_str` 全线失败（`PREPARE_BIT_CHROME_FAILED = 102`），`codex login` 弹浏览器时退回系统默认浏览器/默认 Profile；而向 `HKEY_CLASSES_ROOT` 写入返回 `ERROR_SUCCESS (0)` 且安全隔离在沙盒虚拟 `RegHive` 中；
+  - 新增 `winapi::set_sandbox_classes_default_str`（强制 `is_in_sandbox()` 守卫，优先写 `HKEY_CLASSES_ROOT\<subkey>`，仅失败时回退 `HKCU\Software\Classes\<subkey>`），并在 `apply_chrome_profile_in_current_process` 中切换调用。
+- **消除 `Start.exe` 空格参数二次拆分隐患（根因 #2，`src/main.rs`、`src/sandboxie.rs`）**：
+  - 为 `prepare-box-in-box` 新增 `--chrome-b64` / `--profile-b64` UTF-8 Base64 传参通道（保留 `--chrome` / `--profile` 兼容），`spawn_in_box_prepare` 改用 Base64 传递含空格的 `C:\Program Files\...\chrome.exe` 与 `Profile 14`。
+- **修复统一中继离线时 `codex login` 访问 `auth.openai.com` 超时（根因 #3，`src/sandboxie.rs`）**：
+  - 新增 `parse_wininet_proxy_for_env` 与 `resolve_effective_cli_proxy_urls`：当统一中继（如 `:17890`）离线或未启用时，若宿主机启用了系统 WinINET 代理（如 `127.0.0.1:7897`），自动将其转换为 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 并附带 `NO_PROXY=localhost,127.0.0.1,::1` 注入 `codex login` 与 CLI 进程，避免 `codex`（Rust reqwest）直连超时；
+  - 优化 `build_powershell_codex_login_command_with_context` 登录提示，清晰打印当前生效的绑定 Chrome Profile 与代理地址，并提示支持手动复制 `auth.openai.com` 链接到无痕/其他浏览器完成 `localhost:1455` 回调。
+
+### Testing
+- `cargo test`：**62 passed; 0 failed**（`0.73s`，零警告；扩展 `test_powershell_codex_login_command_and_openai_wincred_guard` 覆盖 Base64 往返、WinINET 多种代理格式解析与注入拦截、以及中继离线回退代理注入）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**零错误、零警告**。
+- `cargo build --release`：**零错误、零警告**完成编译（`29.84s`），并成功覆盖部署至根目录 `AgentBox.exe`（SHA-256 前缀 `B14D7C73D912DAEB`，与 `target\release\AgentBox.exe` 一致）。
+- **沙盒内实测验证（`runaanis06`）**：
+  - 执行 `target\release\AgentBox.exe --action prepare-box-in-box --box runaanis06 --apply-chrome --chrome-b64 ... --profile-b64 ... --progids http,https,ChromeHTML,MSEdgeHTM` 返回 **`EXIT=0`**；
+  - 复核 `HKCR\{http,https,ChromeHTML,MSEdgeHTM}\shell\open\command` 全部为 `"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Profile 14" -- "%1"`；
+  - 调用 Windows Shell `AssocQueryStringW(0, ASSOCSTR_COMMAND, "https", "open")` 返回 `hr=0x00000000`，解析结果完全匹配 `"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Profile 14" -- "%1"`。
+- **验证缺口说明**：从宿主机 `AgentBox.exe` 图形界面发起的端到端「应用 Chrome 绑定 + GPT 独立登录」及 OAuth 浏览器回调落盘需由用户在宿主机打开最新 `AgentBox.exe` 实机复核。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 引入 `HKEY_CLASSES_ROOT`，以 `set_sandbox_classes_default_str` 替换失效的 `set_hkcu_classes_default_str`
+  - `src/main.rs`: 支持 `--chrome-b64` / `--profile-b64` 参数解析与解码
+  - `src/sandboxie.rs`: 切用 `set_sandbox_classes_default_str`、`spawn_in_box_prepare` 改走 Base64 参数、新增 `decode_base64_utf8` / WinINET 代理回退解析 / 登录上下文提示并补充单测
+  - `AgentBox.exe`: 已更新为最新 Release 构建产物
+  - `progress.md`: 追加本轮修复与验证日志
+- 回滚方式：`git checkout -- src/winapi.rs src/main.rs src/sandboxie.rs progress.md`
+
+
+## 2026-12-15 - Task: 实现沙盒 Chrome 多 Profile 扩展本体与扩展数据复用（零登录态）
+
+### What was done
+- **扩展清单扫描与配置持久化（`src/config.rs`）**：
+  - 在 `AppConfig` 新增 `chrome_ext_source_profile`（默认 `"Default"`）与 `chrome_shared_extension_ids`（`#[serde(default)]` 兼容旧配置）；
+  - 新增 `ChromeExtensionInfo`、`is_valid_chrome_extension_id`（严格校验 32 位 `a..=p`）及 `list_chrome_extensions_in_root` / `list_chrome_extensions`，自动选取最新版本目录、解析 `_locales`（优先 `zh_CN`/`zh`/`default_locale`/`en`）本地化扩展名称、识别 `Local`/`Sync`/`IndexedDB` 数据占用并跳过 Chrome 内置 `nmmhkkegccagdldgiimedpiccmgmieda` 组件与 `Temp` 目录。
+- **第 1 层：Chrome 官方策略 `ExtensionInstallForcelist` 托管（`src/winapi.rs`、`src/main.rs`）**：
+  - 新增 `merge_chrome_forcelist_entries`、`read_chrome_extension_forcelist_ids`、`read_managed_chrome_extension_policy_ids` 与 `apply_chrome_extension_forcelist`（内置 `is_in_sandbox()` 与 `is_admin()` 守卫）；
+  - 写入 `HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist` 时通过 `HKLM\SOFTWARE\AgentBox\ManagedChromeExtForcelist` 追踪托管项，无损保留宿主机原有外部策略，清空托管策略时若无外部项则自动删除空策略键；
+  - 在 `src/main.rs` 提权分发器新增 `--action apply-chrome-ext-policy` 与 `--action clear-chrome-ext-policy`，直接读取经安全校验的默认 `config.json` 执行。
+- **第 2 层：严格白名单扩展数据同步引擎（`src/sandboxie.rs`）**：
+  - 新增 `is_chrome_process_running`（Fail-Closed 检测 `chrome.exe`，运行中强制拦截防 LevelDB 损库）与 `sync_chrome_extension_data_in_root` / `sync_chrome_extension_data`；
+  - 严格限定仅同步已勾选扩展的 4 个白名单子目录（`Local Extension Settings\<id>`、`Sync Extension Settings\<id>`、`IndexedDB\chrome-extension_<id>_0.indexeddb.{leveldb,blob}`），跳过 LevelDB `LOCK`、全路径拦截 NTFS 重解析点/联接点、覆盖前将目标旧数据备份至 `<User Data>\AgentBoxExtSyncBackup\<时间戳>`（自动轮转保留最近 3 份），结构上绝不触碰 `Cookies`、`Extension Cookies`、`Login Data`、`Web Data`、`Local/Session Storage`、`Preferences`、`Secure Preferences` 等任何登录态文件。
+- **「认证中心」可视化交互（`src/ui.rs`）**：
+  - 在「认证中心」新增「Chrome 扩展与扩展数据复用（零登录态）」卡片：支持切换源 Profile、一键「全选 / 全选(排除ChatGPT) / 清空勾选」、查看各扩展数据标记与策略生效状态、对可能含扩展内会话的扩展给出醒目提示，并提供「应用/清空扩展自动安装策略 (UAC)」与「按全部或单个已绑定沙盒 Profile 同步所选扩展数据」操作。
+
+### Testing
+- `cargo test`：**64 passed; 0 failed**（`0.85s`，零警告；新增 2 项回归测试 `test_chrome_extension_scanner_and_forcelist_policy_merge` 与 `test_chrome_extension_data_whitelist_sync_excludes_login_state_and_blocks_junction`，验证 `_locales` 中文名解析、外部策略保留与注入拦截、白名单扩展数据复制+`LOCK` 跳过+自动备份、登录态与 `Bookmarks` 零触碰以及 NTFS 联接点安全拦截）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**零错误、零警告**。
+- `cargo build --release`：**零错误、零警告**完成编译（`35.45s`），产物位于 `target\release\AgentBox.exe`。
+- **部署与验证缺口说明**：尝试覆盖根目录 `AgentBox.exe` 时因宿主机旧 `AgentBox.exe` 进程正在运行被锁定；需关闭宿主机运行中的 `AgentBox.exe` 后将 `target\release\AgentBox.exe` 覆盖至根目录 `AgentBox.exe`，并在宿主机实机复核 UAC 策略写入与关闭 Chrome 后的扩展数据同步效果。
+
+### Notes
+- 改动文件清单：
+  - `src/config.rs`: 新增 `ChromeExtensionInfo`、`chrome_ext_source_profile`、`chrome_shared_extension_ids`、ID 校验与扩展目录/本地化名称扫描器
+  - `src/winapi.rs`: 新增 `HKLM` `ExtensionInstallForcelist` 策略读取/合并/写入/清空辅助函数
+  - `src/main.rs`: 提权 worker 新增 `apply-chrome-ext-policy` 与 `clear-chrome-ext-policy`
+  - `src/sandboxie.rs`: 新增 Chrome 进程 Fail-Closed 检测、白名单扩展数据同步与备份轮转引擎及 2 项单元测试
+  - `src/ui.rs`: 在「认证中心」新增「Chrome 扩展与扩展数据复用（零登录态）」面板与异步后台任务
+  - `docs/ARCHITECTURE_AND_GUIDE.md` & `progress.md`: 同步新功能文档与变更日志
+- 回滚方式：`git checkout -- src/config.rs src/winapi.rs src/main.rs src/sandboxie.rs src/ui.rs docs/ARCHITECTURE_AND_GUIDE.md progress.md`
+
+
+## 2026-12-15 - Task: 修复非域控个人 Windows 上 Chrome 屏蔽 `ExtensionInstallForcelist` 导致扩展未出现的问题
+
+### What was done
+- **定位根因**：实机核查显示第 2 层扩展数据同步已成功写入 `Profile 14 / 16 / 17`（且已生成备份 `AgentBoxExtSyncBackup\20261215-183707`），`HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist` 亦已写入全部 4 项扩展，但在个人非域控 Windows 上 Chrome 159 将 `ExtensionInstallForcelist` 归类为企业敏感策略并静默拦截忽略，导致目标 Profile 的 `Extensions` 目录未拉取扩展。
+- **改用 Chrome 官方外部扩展注册表（HKCU，无需管理员权限）**：
+  - 在 `src/winapi.rs` 新增 `compute_chrome_external_ext_diff`、`read_chrome_external_extension_ids`、`read_managed_chrome_external_extension_ids` 与 `apply_chrome_external_extensions`，将勾选的扩展写入 `HKCU\Software\Google\Chrome\Extensions\<id>`（`update_url = https://clients2.google.com/service/update2/crx`），并通过 `HKCU\Software\AgentBox\ManagedChromeExternalExtensions` 追踪托管项以支持无损增量更新与清空（不影响其他程序写入的外部扩展）。
+  - 在 `src/ui.rs` 将「认证中心」第 1 层切换为「注册自动安装扩展 (无需 UAC)」与「清空托管外部扩展」，当检测到此前遗留的 `HKLM` 托管策略时额外展示「清理旧 HKLM 策略 (UAC)」快捷按钮，并补充首次打开目标 Profile 后在右上角菜单或 `chrome://extensions` 启用一次的操作指引。
+  - 在 `src/sandboxie.rs` 扩展 `test_chrome_extension_scanner_and_forcelist_policy_merge` 覆盖 `compute_chrome_external_ext_diff` 增量/清空/非法 ID 拦截校验。
+
+### Testing
+- `cargo test`：**64 passed; 0 failed**（`1.09s`，零警告）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**零错误、零警告**。
+- `cargo build --release`：**零错误、零警告**完成编译（`33.17s`），并同步部署或保留在 `target\release\AgentBox.exe`。
+- **验证缺口说明**：当前会话位于沙盒内，需在宿主机运行新版 `AgentBox.exe` 点击「注册自动安装扩展 (无需 UAC)」（及可选「清理旧 HKLM 策略」）后打开 `Profile 14 / 16 / 17` 实机验证 Chrome 拉取与启用效果。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 新增 HKCU 外部扩展注册表读写/增量更新/清理函数并移除未使用读策略函数
+  - `src/ui.rs`: 第 1 层切至 HKCU 外部扩展（免 UAC）并保留旧 HKLM 策略一键清理入口
+  - `src/sandboxie.rs`: 补充 `compute_chrome_external_ext_diff` 回归断言
+  - `docs/ARCHITECTURE_AND_GUIDE.md` & `progress.md`: 同步说明与记录
+- 回滚方式：`git checkout -- src/winapi.rs src/ui.rs src/sandboxie.rs docs/ARCHITECTURE_AND_GUIDE.md progress.md`
+
+
+## 2026-12-15 - Task: 移除易误触的扩展清理/策略操作，收敛为「只增不删」单一按钮一键同步 Chrome 扩展与数据
+
+### What was done
+- **彻底移除会触发 Chrome 卸载扩展的危险清理操作（`src/winapi.rs`、`src/main.rs`、`src/ui.rs`）**：
+  - 删除 `HKLM\...\ExtensionInstallForcelist` 写入/清理代码及 `apply-chrome-ext-policy` / `clear-chrome-ext-policy` 提权动作；
+  - 删除会移除 `HKCU\Software\Google\Chrome\Extensions\<id>` 键的「清空托管外部扩展」逻辑，将注册收敛为**严格只增不删**的 `register_chrome_external_extensions_additive`，从根源上杜绝 Chrome 因注册表删除而卸载宿主机 `Default` 或其他 Profile 的扩展并清空数据。
+- **合并为单一「一键同步所选扩展与数据」入口（`src/sandboxie.rs`、`src/ui.rs`）**：
+  - 在 `src/sandboxie.rs` 新增统一入口 `sync_chrome_extensions_and_data`：确认非沙盒且 `chrome.exe` 未运行后，顺序执行「白名单扩展数据同步（自动备份旧数据、零登录态）」+「只增不删注册所选扩展到 `HKCU\Software\Google\Chrome\Extensions`（无需 UAC）」；
+  - 在 `src/ui.rs`「认证中心」将原两层多按钮面板精简为单一「选择同步目标 + 一键同步所选扩展与数据（需先关闭 Chrome）」操作行。
+- **宿主机 `Default` 恢复确认**：复核宿主机 `Default` 扩展数据目录已恢复完好（ZeroOmega `Local 7.33 MB / IDB 3.06 MB`、沉浸式翻译 `Local 7.74 MB / IDB 176 KB`、油猴 `Local 6.21 MB`）。
+
+### Testing
+- `cargo test`：**64 passed; 0 failed**（`0.73s`，零警告）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**零错误、零警告**。
+- `cargo build --release`：**零错误、零警告**完成编译（`31.27s`）。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 移除 HKLM 策略与注册表删除逻辑，保留只增不删 `register_chrome_external_extensions_additive`、`normalize_chrome_extension_ids` 与 `read_chrome_external_extension_ids`
+  - `src/main.rs`: 移除 `apply-chrome-ext-policy` / `clear-chrome-ext-policy` 提权分发
+  - `src/sandboxie.rs`: 合并为 `sync_chrome_extensions_and_data` 并更新回归单测
+  - `src/ui.rs`: 精简「认证中心」Chrome 扩展同步卡片为单一安全一键按钮
+  - `docs/ARCHITECTURE_AND_GUIDE.md` & `progress.md`: 同步精简后的架构说明与变更日志
+- 回滚方式：`git checkout -- src/winapi.rs src/main.rs src/sandboxie.rs src/ui.rs docs/ARCHITECTURE_AND_GUIDE.md progress.md`
+
+
+## 2026-12-15 - Task: 彻底修复 `codex login` 登录认证未拉起沙盒绑定 Chrome Profile 的问题（`webbrowser-rs` `ASSOCSTR_EXECUTABLE` 剥离参数）
+
+### What was done
+- **定位根因**：分析 `codex.exe` 二进制与本机 `AssocQueryStringW` 实测确认：`codex login` 内置 Rust `webbrowser-1.2.4` 在 Windows 上调用 `AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, "http", NULL)` 获取默认浏览器可执行文件路径，Windows 会从 `"chrome.exe" --profile-directory="Profile 16" -- "%1"` 中**只提取 `arg0`（`chrome.exe`）并剥离所有参数（包括 `--profile-directory=...`）**，随后直接执行 `chrome.exe <url>`，导致始终落回 Chrome 上次/默认 Profile 而非沙盒绑定的 Chrome Profile。
+- **实现沙盒内原生 URL 转发器（`src/sandboxie.rs`、`src/main.rs`）**：
+  - 在 `apply_chrome_profile_in_current_process` 中将当前沙盒的 `BoundChromeExe` 与 `BoundChromeProfile` 写入该沙盒隔离的 `HKCU\Software\AgentBox`，并将 `HKCR\{http,https,ChromeHTML,MSEdgeHTM,...}\shell\open\command` 设为 `"<AgentBox.exe>" "%1"`；
+  - 无论调用方走 `ShellExecuteW`（`ASSOCSTR_COMMAND`）还是 Rust `webbrowser-rs` / `codex login`（`ASSOCSTR_EXECUTABLE`），均会在沙盒内静默唤起 `AgentBox.exe "<url>"`（GUI 子系统无黑框闪烁）；
+  - 在 `src/main.rs` 入口（早于 `SingleInstanceGuard` 与界面初始化）新增 `extract_sandbox_relay_url_from`，当 `is_in_sandbox()` 为真且参数为合法 `http/https` URL 时，调用 `open_url_in_bound_chrome_from_sandbox` 读取本沙盒的 `BoundChromeExe` 与 `BoundChromeProfile`，严格校验 URL/路径/Profile 后直接拉起 `chrome.exe --profile-directory="<Profile>" -- "<url>"`（经 `BreakoutProcess=chrome.exe` 准确在对应 Chrome Profile 中打开授权页）；
+  - 同步将 `spawn_in_box_chrome_profile_apply` 与 `apply-chrome-profile-in-box` 升级为 `--chrome-b64` / `--profile-b64` 传参，消除 `Start.exe` 空格拆分。
+
+### Testing
+- `cargo test`：**66 passed; 0 failed**（`0.81s`，零警告；新增 `extract_sandbox_relay_url_accepts_http_urls_and_rejects_actions_or_unsafe_schemes` 与 `test_sandbox_url_relay_command_and_bound_chrome_args` 2 项回归测试）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**零错误、零警告**。
+- `cargo build --release --target-dir target\release_stage`：**零错误、零警告**完成编译（`36.09s`；因宿主机正运行旧 `target\release\AgentBox.exe` 占用该路径，经暂存目录编译后成功覆盖部署至根目录 `AgentBox.exe`，SHA-256 前缀 `7205E85BD5193059`）。
+- **沙盒内实测验证（`maquisnoeleen`）**：
+  - 执行根目录 `AgentBox.exe --action prepare-box-in-box --box maquisnoeleen --apply-chrome --chrome-b64 ... --profile-b64 ... --progids http,https,ChromeHTML,MSEdgeHTM` 返回 `EXIT=0`；
+  - 复核沙盒隔离 `HKCU\Software\AgentBox`：`BoundChromeExe = C:\Program Files\Google\Chrome\Application\chrome.exe`、`BoundChromeProfile = Profile 16`；
+  - 复核 `AssocQueryStringW(ASSOCSTR_COMMAND, "http"/"https")` 返回 `"E:\Projects\AgentBox\AgentBox.exe" "%1"`，且 `AssocQueryStringW(ASSOCSTR_EXECUTABLE, "http"/"https")` 返回 `E:\Projects\AgentBox\AgentBox.exe`（不再剥离绑定 Profile）。
+- **验证缺口说明**：从宿主机关闭旧版 `target\release\AgentBox.exe` 后直接运行新版根目录 `AgentBox.exe` 发起「GPT 独立登录」并验证 Chrome 自动在目标 Profile 弹出 OpenAI 授权页与回调写入，需在宿主机实机复核。
+
+### Notes
+- 改动文件清单：
+  - `src/sandboxie.rs`: 新增 `sandbox_url_relay_command_value`、`build_bound_chrome_launch_args`、`open_url_in_bound_chrome_from_sandbox`；更新 `apply_chrome_profile_in_current_process` 与 `spawn_in_box_chrome_profile_apply` 并新增单测
+  - `src/main.rs`: 新增沙盒 URL 转发拦截（早于单实例锁）、支持 `apply-chrome-profile-in-box` 的 `--chrome-b64`/`--profile-b64` 并新增单测
+  - `AgentBox.exe`: 已更新为最新 Release 构建产物（`7205E85BD5193059`）
+  - `docs/ARCHITECTURE_AND_GUIDE.md` & `progress.md`: 同步架构说明与变更日志
+- 回滚方式：`git checkout -- src/sandboxie.rs src/main.rs docs/ARCHITECTURE_AND_GUIDE.md progress.md`
+
+
+## 2026-12-15 - Task: 修复沙盒 URL 转发拦截 OAuth 链接 `&`/`%` 导致拉起管理界面的 Bug
+
+### What was done
+- **定位根因**：`extract_sandbox_relay_url_from` 与 `build_bound_chrome_launch_args` 复用了面向 `cmd.exe` 的 `is_safe_http_url`，该函数拒绝 `&` 与 `%` 字符；而 OpenAI OAuth 链接必然包含查询参数 `&` 与百分号编码（如 `redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback`），导致校验返回 `false`，未能拦截转发并落回启动 `AgentBox.exe` 图形管理界面。
+- **修复校验并兼容更多调用参数形式（`src/sandboxie.rs`、`src/main.rs`）**：
+  - 新增专用于 `CreateProcessW` 直接传参（不经过 `cmd.exe`）的 `is_safe_browser_http_url`：严格校验 `http://` / `https://`、长度上限 `16384`、禁止空白符/控制字符/`"`/`\`，完整放行标准 RFC 3986 查询参数与百分号编码（`&`、`%`、`=`、`+` 等）；
+  - `extract_sandbox_relay_url_from` 切用 `is_safe_browser_http_url`，显式排除 `--action` 内部调用，并兼容单参数、`-- <url>` 与 `--single-argument <url>`；
+  - 扩展单测覆盖真实 OpenAI OAuth 含 `&`/`%3A%2F%2F`/`%20` 链接与非法 `"`/`file://` 拦截。
+- **根目录占用自动重命名部署**：按用户要求，当根目录 `AgentBox.exe` 被运行中进程占用时自动重命名为 `AgentBox.old.<时间戳>.exe`，并将新编译产物直接部署至根目录 `E:\Projects\AgentBox\AgentBox.exe`（同时自动清理旧的未占用 `.old.*.exe`）。
+
+### Testing
+- `cargo test`：**66 passed; 0 failed**（`0.73s`，零警告）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**零错误、零警告**。
+- `cargo build --release --target-dir target\release_stage`：**零错误、零警告**完成编译（`31.05s`）。
+- **根目录部署实测**：旧占用的 `AgentBox.exe` 自动重命名为 `AgentBox.old.20261215-193503.exe`，新版已部署至根目录 `E:\Projects\AgentBox\AgentBox.exe`（SHA-256 前缀 `108A585AE8324E7D`，与暂存产物校验一致）。
+- **验证缺口说明**：宿主机点击新版根目录 `AgentBox.exe` 的「GPT 独立登录」验证 Chrome 绑定 Profile 实际弹出并完成回调落盘，需在宿主机实机复核。
+
+### Notes
+- 改动文件清单：
+  - `src/sandboxie.rs`: 新增 `is_safe_browser_http_url`，更新 `build_bound_chrome_launch_args` 与回归单测
+  - `src/main.rs`: 更新 `extract_sandbox_relay_url_from` 切用 `is_safe_browser_http_url`、支持 `--single-argument` 并更新单测
+  - `AgentBox.exe`: 已更新为最新 Release 构建产物（`108A585AE8324E7D`）
+  - `progress.md`: 追加本轮修复与部署记录
+- 回滚方式：`git checkout -- src/sandboxie.rs src/main.rs progress.md`
+
+
+## 2026-12-15 - Task: 修复 `codex login` 登录成功后界面未自动出现/点亮「提取当前登录入库」的问题
+
+### What was done
+- **定位根因**：实查 `runaanis06\user\current\.codex\auth.json` 已于 `19:59:07` 成功写入有效 Plus 账号登录态（`4484` 字节，`codex-login.log` 记录 `oauth token exchange succeeded`），但 `src/ui.rs` 的 1.5 秒后台轮询 `spawn_running_poll` 此前仅轮询运行 PID/窗口而不重探 `preset_accounts`，导致登录完成后界面不会自动感知新写入的 `.codex\auth.json`（需手动点「刷新」），且「提取当前登录入库」按钮呈暗灰色并位于分区①远离「GPT 独立登录」。
+- **界面自动实时感知与醒目就近入口（`src/ui.rs`）**：
+  - 在 `spawn_running_poll` / `WorkerEvent::RunningPollReady` 中轻量并行探测每个托管沙盒的 `codex` 与 `antigravity` 登录态；一旦检测到账号变化（特别是从无到有完成 `codex login`），1.5 秒内自动更新 `info.preset_accounts`、在状态栏提示新检测到的账号并触发一次全量刷新以同步查重与档案状态；
+  - 将有登录态时的「提取当前登录入库」按钮改为醒目绿色（`ACCENT_GREEN`）并在悬停提示展示当前检测到的 Codex 账号，同时在分区③「GPT 独立登录」按钮紧邻右侧同步提供「提取当前登录入库」快捷按钮。
+
+### Testing
+- `cargo test`：**66 passed; 0 failed**（`0.79s`，零警告）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**零错误、零警告**。
+- `cargo build --release --target-dir target\release_stage`：**零错误、零警告**完成编译（`35.50s`），并按占用重命名规则部署至根目录 `E:\Projects\AgentBox\AgentBox.exe`。
+
+### Notes
+- 改动文件清单：
+  - `src/ui.rs`: 1.5s 轮询自动探测 `codex`/`antigravity` 登录态变化并自动刷新；分区①与分区③「GPT 独立登录」旁均提供醒目绿色「提取当前登录入库」按钮
+  - `AgentBox.exe`: 已更新至根目录最新 Release 构建产物
+  - `progress.md`: 追加本轮修复与验证记录
+- 回滚方式：`git checkout -- src/ui.rs progress.md`
+
+
+## 2026-12-15 - Task: 重构 4 标签页高内聚界面、工作台去冗并实现「账号与认证」一键无污染自动入库 Codex 登录
+
+### What was done
+- **后端：不依赖特定沙盒的「一键隔离登录并自动入库」引擎（`src/sandboxie.rs`）**：
+  - 新增 `VaultCodexLoginSession`、`pick_codex_login_runner_box`（按「空闲无登录 > 空闲 > 运行中无登录 > 任意可用」优先级自动挑隔离沙盒）、`start_vault_codex_login`、`is_vault_codex_login_auth_ready`、`finalize_vault_codex_login` 与 `restore_codex_login_runner_box`；
+  - 发起登录前先快照备份临时沙盒原有的 `.codex\auth.json`（不改 `config.json` 中该沙盒的 Chrome 绑定），登录按用户在「账号与认证」选择的浏览器 Profile 打开 OpenAI 授权页；
+  - 后台 1.5 秒轮询自动检测到新 `auth.json` 写入后，自动命名提取入库至 Codex 认证档案库，并立即原子还原临时沙盒原本的 `.codex\auth.json` 与 Chrome Profile 绑定（支持中途「取消并还原」），完全不污染任何已有沙盒；
+  - 新增单元测试 `test_vault_codex_login_runner_selection_and_non_polluting_finalize` 验证沙盒选择优先级、登录完成识别、自动入库及临时沙盒原 `auth.json` 无损还原。
+- **界面与功能设置重构为 4 个高内聚标签页（`src/ui.rs`）**：
+  1. **「工作台」**：彻底去冗，移除重复的「GPT 独立登录」「提取当前登录入库」与低频中继/CDP 开关，聚焦「选沙盒 → 组合 Google × Codex（带快捷入口「新增 / 管理档案 →」）→ 一键启动工具 → 关闭进程 / 登录态重置」。
+  2. **「账号与认证」**：重构页面信息优先级——顶部宿主机 Codex 认证切换与折叠 Chrome Profile 集合 → 核心置顶「Codex 认证档案库」（内置醒目「选择登录浏览器 Profile + 登录新增 Codex 账号（自动隔离入库）」与登录中实时等待/取消条，保留手动导入宿主机/JSON/已有沙盒提取）→「Google × Codex 组合总览矩阵」→「Chrome 扩展与数据一键同步（只增不删 · 零登录态）」。
+  3. **「沙盒与规则」**：统一全部会写入 `Sandboxie.ini` 的管理项——修改/新建/纳管/删除沙盒 + 共享代码目录（`OpenFilePath`）+ 迁入原系统页的沙盒屏蔽目录（`ClosedFilePath`）。
+  4. **「工具与系统」**：合并原「Agent 预设」与「系统与安全」及原工作台低频开关——顶部「网络中继与运行选项」（统一中继开关/端口/实时在线状态、Antigravity CDP 守护、GUI 安装目录只读保护即时保存）→「主流 AI Agent 适配预设」→「基础路径与宿主机辅助」。
+
+### Testing
+- `cargo test`：**67 passed; 0 failed**（`0.78s`，零警告；新增 `test_vault_codex_login_runner_selection_and_non_polluting_finalize`）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**零错误、零警告**。
+- `cargo build --release --target-dir target\release_stage`：**零错误、零警告**完成编译（`33.66s`），并按占用重命名规则部署至根目录 `E:\Projects\AgentBox\AgentBox.exe`。
+- **验证缺口说明**：宿主机 4 标签页视觉排布与「登录新增 Codex 账号（自动隔离入库并还原沙盒）」端到端交互需在宿主机打开最新根目录 `AgentBox.exe` 实机验收。
+
+### Notes
+- 改动文件清单：
+  - `src/sandboxie.rs`: 新增无污染 Codex 档案库登录会话管理与还原逻辑及回归单测
+  - `src/ui.rs`: 重构为 4 标签页（「工作台」「账号与认证」「沙盒与规则」「工具与系统」）、工作台去冗并接入一键自动入库登录流
+  - `AgentBox.exe`: 已更新至根目录最新 Release 构建产物
+  - `docs/ARCHITECTURE_AND_GUIDE.md` & `progress.md`: 同步新架构与变更日志
+- 回滚方式：`git checkout -- src/sandboxie.rs src/ui.rs docs/ARCHITECTURE_AND_GUIDE.md progress.md`
+
+## 2026-12-15 - Task: P0-01 自动登录独占
+
+### What was done
+- 限制候选沙盒并在启动前复核，隐藏占用沙盒的操作入口。
+
+### Testing
+- 工作副本使用 rustc --test 编译并运行 vault_codex_login，1 项通过。Cargo 查询 rustc 版本失败。
+
+### Notes
+- `src/sandboxie.rs` 筛选空闲沙盒，补充排除用例。
+- `src/ui.rs` 标记占用并限制操作。
+- `docs/ARCHITECTURE_AND_GUIDE.md` 同步使用说明。
+- `progress.md` 追加本轮记录。
+- `AgentBox-P0.patch` 包含上述源码和文档差异。原目录拒绝写入，尚未应用。
+- 应用后可用 `git apply -R AgentBox-P0.patch` 整体回滚本轮代码和文档。
+
+## 2026-12-15 - Task: P0-02 登录恢复与分阶段反馈
+
+### What was done
+- 在启动登录前写入恢复记录，分开反馈入库与还原。顶部提供接管、超时续等与还原重试。
+
+### Testing
+- 工作副本 rustc --test 定向 vault_codex_login 通过，包含持久化、备份缺失导致还原失败、恢复重试与清理。
+
+### Notes
+- `src/sandboxie.rs` 落盘并校验会话，返回分阶段结果。
+- `src/ui.rs` 增加顶部恢复与等待操作。
+- `docs/ARCHITECTURE_AND_GUIDE.md` 同步使用说明。
+- `progress.md` 追加本轮记录。
+- `AgentBox-P0.patch` 包含上述源码和文档差异。原目录拒绝写入，尚未应用。
+- 应用后可用 `git apply -R AgentBox-P0.patch` 整体回滚本轮代码和文档。
+
+## 2026-12-15 - Task: P0-03 绑定保存顺序
+
+### What was done
+- 后台用配置副本执行 Chrome 应用、Codex 切换与 GPT 重置。成功才保存，保存失败单独告警。
+
+### Testing
+- 工作副本 rustc --test 运行 binding_failure、test_chrome_profile_helpers、vault_codex_login 共 3 项通过。验证三类失败不改原绑定与磁盘配置。
+
+### Notes
+- `src/ui.rs` 合并后台应用与保存流程并验证失败路径。
+- `src/sandboxie.rs` 传递绑定标记移除失败与状态未知错误。
+- `docs/ARCHITECTURE_AND_GUIDE.md` 同步使用说明。
+- `progress.md` 追加本轮记录。
+- `AgentBox-P0.patch` 包含上述源码和文档差异。原目录拒绝写入，尚未应用。
+- 应用后可用 `git apply -R AgentBox-P0.patch` 整体回滚本轮代码和文档。
+
+## 2026-12-15 - Task: P0-04 区分配置读取、规则和重载
+
+### What was done
+- 读取失败与重载失败独立展示，重载失败跨刷新保留。凭据隔断失败显示弹窗。
+
+### Testing
+- 工作副本 rustc --test 运行 snapshot_reports_ini、test_b04、vault_codex_login 共 3 项通过。未操作真实 UAC 与 Sandboxie。
+
+### Notes
+- `src/sandboxie.rs` 保留 INI 错误与隔断失败标记并补读失败测试。
+- `src/ui.rs` 分别展示异常与空名单。
+- `src/main.rs` 管理操作重载失败返回退出码 2。
+- `docs/ARCHITECTURE_AND_GUIDE.md` 同步使用说明。
+- `progress.md` 追加本轮记录。
+- `AgentBox-P0.patch` 包含上述源码和文档差异。原目录拒绝写入，尚未应用。
+- 应用后可用 `git apply -R AgentBox-P0.patch` 整体回滚本轮代码和文档。
+
+## 2026-12-15 - Task: P0-05 首次安装使用空名单
+
+### What was done
+- 全新安装和损坏重置显式保存空名单，已存在的旧配置保留一次迁移语义。
+
+### Testing
+- 工作副本 rustc --test 运行 only_existing_legacy、test_b01、test_v1_config 共 3 项通过。确认 UI 重置直接使用安全重置的返回值。
+
+### Notes
+- `src/ui.rs` 重置后提示手动纳管。
+- `src/config.rs` 区分新安装、损坏重置和旧配置。
+- `src/sandboxie.rs` 验证新旧配置迁移与持久化重置。
+- `docs/ARCHITECTURE_AND_GUIDE.md` 同步使用说明。
+- `progress.md` 追加本轮记录。
+- `AgentBox-P0.patch` 包含上述源码和文档差异。原目录拒绝写入，尚未应用。
+- 应用后可用 `git apply -R AgentBox-P0.patch` 整体回滚本轮代码和文档。
+
+## 2026-12-15 - Task: P0-06 扩展同步回滚与部分结果
+
+### What was done
+- 逐目录还原失败副本，分别报告每个目标，注册仅限所选商店扩展。切源后剔除失效 ID，单目标失效时清空。
+
+### Testing
+- 工作副本 rustc --test 验证复制失败回滚、商店筛选、目标失效、联接点防护。完整套件 71 通过、1 失败。原始代码在 E 盘临时目录同样未通过 test_normalize_windows_dir_path_preserves_drive_root，未更改该用例。直接 clippy-driver 检查普通与测试目标无输出。Cargo 子进程及原目录写权限受限，尚未完成指定 Cargo 验证。补丁通过 git apply --check --whitespace=error，副本正向应用与反向回滚均逐字节核对通过。
+
+### Notes
+- `src/sandboxie.rs` 按目标汇总与还原，限制注册范围，补充失败测试。
+- `src/ui.rs` 约束选择、更新提示并展示部分结果。
+- `docs/ARCHITECTURE_AND_GUIDE.md` 同步使用说明。
+- `progress.md` 追加本轮记录。
+- `AgentBox-P0.patch` 包含上述源码和文档差异。原目录拒绝写入，尚未应用。
+- 应用后可用 `git apply -R AgentBox-P0.patch` 整体回滚本轮代码和文档。
+
+## 2026-12-15 - Task: 第一阶段 P0-01 ~ P0-06 补丁落地、边界加固、Cargo 全量验证与根目录部署
+
+### What was done
+- 完整审查并应用 Codex（`gpt-6.3-astra`，`high` 思考度）产出的 `P0-01 ~ P0-06` 补丁至仓库源码与架构文档，并移除根目录临时补丁文件。
+- 补充 4 项审查发现的边界加固：为损坏/失效的登录恢复记录增加 `clear_invalid_pending_login` 与顶部「清理无效记录」操作，避免永久锁死登录入口；点击「重新接管检测」时重置 10 分钟超时计时起点；还原清理时幂等忽略已缺失的恢复记录文件；在启动、唤起、重置及提权操作处理器补充 `login_occupies` 纵深防护。
+- 编译 Release 产物并按占用重命名规则部署至根目录 `AgentBox.exe`（旧占用进程文件重命名为 `AgentBox.old.20261215-234459.exe`，SHA-256 校验一致）。
+
+### Testing
+- `cargo test`：72 passed, 0 failed（含 5 项 P0 回归测试、损坏恢复记录清理断言与既有全部 67 项测试）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：0 errors, 0 warnings。
+- `cargo build --release --target-dir target\release_stage`：编译通过（0 errors, 0 warnings），根目录 `AgentBox.exe` SHA-256 = `4235CC9222C446B2DED8B02B543716A69CD026962E3D370DB864EA1E372C00F6`（5,192,704 bytes）。
+- 宿主机 GUI 实时交互与 UAC 提权重载（退出码 2 链路）受当前沙盒运行环境限制，尚未在宿主机窗口实测，待用户在宿主机关闭旧窗口后启动新 `AgentBox.exe` 验证。
+
+### Notes
+- 改动文件清单：
+  - `src/config.rs`: 首次安装与损坏配置安全重置均写入空托管白名单 `Some(vec![])`，保留旧版无字段配置的迁移兼容。
+  - `src/main.rs`: 提权工作进程区分重载失败退出码 `2`（与成功 `0`、失败 `1` 分离）。
+  - `src/sandboxie.rs`: 实现 P0-01/P0-02/P0-04/P0-06 核心逻辑与回归测试，新增 `clear_invalid_pending_login` 与还原清理幂等处理。
+  - `src/ui.rs`: 实现 P0-01~P0-06 界面状态机、顶部三态告警与登录恢复条（含「清理无效记录」）、身份先应用后落盘以及 `login_occupies` 纵深防护。
+  - `docs/ARCHITECTURE_AND_GUIDE.md`: 同步 6 项 P0 行为与安全边界说明，收紧过强文案承诺。
+  - `progress.md`: 追加本轮最终落地与验证记录。
+- 回滚方式：可通过 `git checkout -- src/config.rs src/main.rs src/sandboxie.rs src/ui.rs docs/ARCHITECTURE_AND_GUIDE.md` 还原源码与文档（或反向应用已归档补丁），并将 `AgentBox.old.20261215-234459.exe` 恢复为 `AgentBox.exe`。
+
+## 2026-12-16 - Task: 解决多开沙箱使用不同 Codex 认证时的并发隔离与冲突防护
+
+### What was done
+- 按用户确认的隔离策略，将 `.codex\sessions`、`.codex\archived_sessions`、`.codex\memories`、`.codex\history.jsonl` 从共享直通（`OpenFilePath`）迁移为每沙箱独立隔离（`WriteFilePath`），彻底消除双沙箱与孤立索引/写锁的脑裂及 `memories/.git` 并发锁冲突；保留 `AGENTS.md`、`config.toml`、`skills`、`rules`、`plugins`、`.agents` 共享。
+- 补齐实际 `.codex` 目录中漏隔离的运行态文件到 `WriteFilePath`：`*.sqlite*`（覆盖 `memories_1.sqlite*` 及未来新增 SQLite 库）、`.sqlite-maintenance.lock`、`slash_command_usage.lock`、`auth.json.*`、`.agentbox_codex_profile`、`tui-thread-reference-capabilities`、`node_repl`、`.sandbox`、`dictation-history`、`transcription-history.jsonl`、`chrome-native-hosts-v2.json`、`version.json`，并同步升级 `check_gpt_auth_isolation_error` Fail-Closed 校验。
+- 将 `clear_openai_wincred` 隔断触发扩展到所有启用 Codex 预设的沙箱启动目标（含 Antigravity / IDE / Claude 等间接调用 `codex` 场景），确保不透读宿主机 Windows 凭据管理器。
+- 新增跨端最新 OAuth Token 自动回写（向其他目标分配某 Codex 档案前先同步已有活跃端刷新后的 `last_refresh`）与并发同档案 / `@host` 互踢提醒（快照告警、分配提示与启动前告警）。
+- 编译 Release 产物并部署至根目录 `AgentBox.exe`（旧占用文件重命名为 `AgentBox.old.20261216-110819.exe`）。
+
+### Testing
+- `cargo test`：73 passed, 0 failed（含新增回归测试 `test_multi_sandbox_codex_wincred_and_cross_target_writeback_and_conflict_warnings` 以及更新后的 Codex 预设与 Fail-Closed 校验测试）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：0 errors, 0 warnings。
+- `cargo build --release --target-dir target\release_stage`：编译通过（0 errors, 0 warnings），根目录 `AgentBox.exe` SHA-256 = `602D5A81D76126ED9A21F478867DAF43D45485FB87D2A945FA2A1D5ACCBD3DD4`（5,209,600 bytes）。
+- 宿主机点击「一键同步托管配置」更新 `Sandboxie.ini` 并双开两个不同 Codex 账号沙箱实测受当前沙盒环境限制，待用户在宿主机启动新 `AgentBox.exe` 后实测验证。
+
+### Notes
+- 改动文件清单：
+  - `src/agents.rs`: 调整 Codex 预设共享与隔离路径清单（隔离会话/记忆/历史、全部 `*.sqlite*` 与漏隔离锁/标记文件，保留 `config.toml` 共享）。
+  - `src/sandboxie.rs`: 升级 `check_gpt_auth_isolation_error` 与冲突规则检测；新增 `should_clear_openai_wincred_on_launch`、`sync_back_freshest_codex_profile_across_targets`、`find_codex_profile_shared_peers` 与 OAuth 互踢告警；补充多沙箱回归测试。
+  - `docs/ARCHITECTURE_AND_GUIDE.md`: 同步更新第 2.7 节 Codex 多开隔离路径、WinCred 触发边界与 OAuth 并发提示说明。
+  - `progress.md`: 追加本轮变更与验证记录。
+- 回滚方式：执行 `git checkout -- src/agents.rs src/sandboxie.rs docs/ARCHITECTURE_AND_GUIDE.md` 还原源码与文档，并将 `AgentBox.old.20261216-110819.exe` 恢复为 `AgentBox.exe`。
+
+## 2026-12-16 - Task: 提交前全量五维代码审查与阻断/重要缺陷修复
+
+### What was done
+- 对 `src/agents.rs`、`src/config.rs`、`src/main.rs`、`src/sandboxie.rs`、`src/ui.rs`、`src/winapi.rs` 及文档完成五维代码审查，并全部修复查出的 8 项 Blocking 缺陷与多项重要缺陷：
+  - **WinAPI / 入口安全**：加固 `is_trusted_elevated_sandboxie_dir`（拒绝相对/穿越路径、重解析点 Fail-Closed、仅限系统盘 `Program Files` 兜底、补齐 `parse_service_image_exe_path` 的 `%ProgramFiles%` 与引号 `\??\` 解析）；为 `antigravity://` 协议屏蔽命令补齐 `--` 并在 CLI 解析遇到协议拦截动作后立即中止解析；`open_http_url_via_shell` 补充 `SEE_MASK_NOASYNC` 与内部 scheme 校验；`read_chrome_external_extension_ids` 扩至 256 宽字符并处理 `ERROR_MORE_DATA`；`apply-chrome-profile-in-box` 对损坏配置一律 Fail-Closed；改用 `args_os()` 并拦截沙盒内非预期参数落入 GUI；记录 `CredEnumerateW` 非 `ERROR_NOT_FOUND` 错误。
+  - **核心沙箱引擎**：拆分 OpenAI WinCred 与登录态文件墓碑双标记，彻底修复先启非 GPT 目标或复用空登录沙盒时跳过文件隔断的问题；收紧 `check_live_auth_newer_than_vault` 仅在双侧均解析出同一非空身份时回写；修复 GPT 隔离预检的部分通配符、`OpenFilePath =` 空格、`OpenPipePath=` 与逗号/`..` 注入绕过；宿主机切换档案时对未入库或身份不一致的宿主机账号执行自动备份；登录还原前先终止残留进程、缺失 Chrome 时不死锁并调整清理顺序避免悬挂记录；修复 `prepare_box_with_guard` 短路 `||`、`apply_relay_proxy_with_guard` 错误吞没、`spawn_in_box_chrome_profile_apply` 显式透传 `profile_dir` 与 `--clear-profile`；Chrome 扩展同步实现唯一备份目录、单扩展 IndexedDB 成对目录整体回滚及按时间戳格式过滤轮转。
+  - **UI 状态机与防绕过**：提权返回 `require_config_reload` 时递增 `config_epoch` 并阻止 `RefreshAborted` 过早解锁；`sync-all` 与顶部同步按钮全面纳入 `pending_vault_codex_login` 独占锁；为 `mutate_and_save_cfg`、`ConfirmResetCorruptConfig` 与自动迁移补齐 `in_sandbox` 防护；管理员启动 `SandMan.exe` 前执行受信任目录校验；为 `LoginState::RestoreFailed` 增加「强制清理恢复记录」出口；轮询自动入库绑定 `(runner_box, started_at)` 会话键；修复工作台身份下拉框保存后回弹、强类型化 `CodexImportSource`、补齐删除/切宿主机前 `load_error` 拦截、保留损坏备份路径以及为长弹窗添加滚动区。
+  - **配置与文档**：收紧 `is_web_store` 前缀校验与 `default_locale` 字符集校验，同步更新 `README.md` 与本记录。
+
+### Testing
+- `cargo test`：79 passed, 0 failed（覆盖新增的 `winapi::tests` 4 项、`main` 2 项、`sandboxie` 审查加固回归测试与 `ui` 状态守卫断言）。
+- `cargo clippy --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：0 errors, 0 warnings。
+- `cargo build --release --target-dir target\release_stage`：编译通过（0 errors, 0 warnings），根目录 `AgentBox.exe` SHA-256 = `AB09DCA287549B26469B93A077EE8F73F7E0E6C25B2C0E9DB27559610A4D4300`（5,240,320 bytes）。
+- 宿主机 UAC 提权、真实 Sandboxie RegHive/WinCred 写入及 GUI 窗口实机交互受当前沙盒环境限制，待用户在宿主机运行新 `AgentBox.exe` 后实测验证。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 提权受信任目录、协议 `--`、`SEE_MASK_NOASYNC`、注册表枚举、WinCred 枚举报错与单元测试。
+  - `src/main.rs`: `args_os()` 安全解析、`--clear-profile`、损坏配置 Fail-Closed、协议动作早停、沙盒非预期参数拦截与单测。
+  - `src/config.rs`: `is_web_store` 严格前缀校验与 `default_locale` 路径遍历防护。
+  - `src/sandboxie.rs`: 双墓碑拆分、Vault 回写严格身份匹配、GPT 预检通配符/规则加固、宿主机自动备份、登录还原终止进程与清理顺序、Chrome 扩展成对回滚与回归单测。
+  - `src/ui.rs`: `config_epoch`/重载竞态修复、`sync-all` 与提取入库锁覆盖、`in_sandbox` 与管理员 `SandMan.exe` 防护、恢复失败出口、会话键轮询防竞态与单测。
+  - `README.md`: 同步 Codex 最新隔离与共享路径表。
+  - `progress.md`: 追加本轮审查修复与验证记录。
+- 回滚方式：可通过 `git revert <commit_sha>` 安全回退本地提交（本轮仅本地提交，未执行 `git push`）。

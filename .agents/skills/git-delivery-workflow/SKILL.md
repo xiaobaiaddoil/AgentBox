@@ -1,28 +1,30 @@
 ---
 name: git-delivery-workflow
 description: >-
-  Use this skill when starting development, committing changes, performing code
-  review, resolving merge conflicts, merging branches, or executing release
-  steps in a Git repository.
+  Use this skill when starting branch-based development, committing changes,
+  resolving merge conflicts, merging branches, or executing release steps in a
+  Git repository. Skip for read-only checks, Q&A, or pure local exploration
+  without Git operations.
 ---
 
-# Git 分支、代码审查与发布流程
+# Git 分支、合并与发布流程
 
-## 1. 开始开发前
+## 1. 前置判定与开始开发前
+- **非 Git 仓库直接跳过**：若当前工作区未初始化 `.git`，不执行本技能。
 - 检查当前分支、工作区状态和未提交改动，判断新需求是否属于当前分支正在处理的任务。
 - 若属于当前任务延续，在当前分支继续开发。
 - 若是与当前任务无关的新功能或独立需求，先确认主分支名称（以仓库配置为准，如 `main`、`master` 等）及远端状态，从主分支最新提交创建新分支，不要从其他功能分支分叉。
-- **不在主分支直接开发或提交。**
+- **默认不在主分支直接开发或提交**（除非用户明确授权在单人本地主分支直接提交）。
 - 工作区有未提交改动时，先确认归属并保护好；不得通过切分支把改动带入无关任务，也不得擅自丢弃、重置或暂存用户改动。无法安全切换时，使用独立 `git worktree`，或先向用户确认。
 - 分支命名应清晰体现任务类型与目标，例如 `feature/<name>`、`fix/<name>`。
 
 ## 2. 开发与提交
 - 只提交当前任务相关的改动，提交信息清楚说明变更目的。
-- 不擅自改写共享分支历史，不对共享分支强制推送（`--force`）。
+- 不擅自改写共享分支历史，不对共享分支强制推送（`--force`）；执行不可逆破坏性本地操作（`git reset --hard`、`git clean -fd`、`git checkout -- .`、`git branch -D`）前必须先获用户明确确认。
 - 开发完成后，检查相对于目标分支的完整差异，并运行与改动相关的验证；若验证未通过或无法执行，明确说明原因和影响。
 
 ## 3. 代码审查与合并
-- 功能开发完成后先进行代码审查，处理发现的问题并确认验证通过。
+- 功能开发完成后先按 `code-review` 技能完成代码审查，处理阻断项并确认验证通过。
 - 用户要求进入集成阶段或项目达到发布准备状态后，再将功能分支合并到目标分支；遵循仓库采用的 Pull Request 或合并流程。
 - 合并前同步目标分支最新改动。发生冲突时，逐项理解双方改动并按业务意图解决，**不得对整个冲突文件或仓库一律采用 `ours` / `theirs` 覆盖**。
 - 冲突解决后重新检查差异并运行受影响范围验证；若无法判断正确业务结果，暂停并向用户说明具体冲突。

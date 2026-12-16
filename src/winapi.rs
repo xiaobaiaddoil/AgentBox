@@ -1,19 +1,25 @@
 use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::Path;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
-    BOOL, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, SYSTEMTIME,
+    BOOL, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HWND,
+    LPARAM, RECT, SYSTEMTIME, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW,
-    RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS,
+    KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW,
+    RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
@@ -21,17 +27,115 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateMutexW, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     IsUserAnAdmin, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MessageBoxW,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Generates a process-wide unique temporary sibling path with timestamp/PID/counter entropy.
+pub fn unique_temp_path(path: &Path) -> PathBuf {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    // Mix timestamp, PID, and atomic sequence to make temporary names unpredictable
+    let entropy = (nanos as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ ((std::process::id() as u64) << 32)
+        ^ seq.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    PathBuf::from(format!(
+        "{}.tmp.{}.{}.{:016x}",
+        path.display(),
+        std::process::id(),
+        seq,
+        entropy
+    ))
+}
+
+/// Atomically creates a brand-new temporary sibling file using `CREATE_NEW`,
+/// preventing symlink/hardlink pre-planting overwrites.
+pub fn create_unique_temp_file(path: &Path) -> Result<(PathBuf, fs::File), String> {
+    for _ in 0..32 {
+        let tmp_path = unique_temp_path(path);
+        match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "创建临时文件失败 ({}): {e}",
+                    tmp_path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "创建唯一临时文件失败（多次冲突）: {}",
+        path.display()
+    ))
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn MultiByteToWideChar(
+        code_page: u32,
+        dw_flags: u32,
+        lp_multi_byte_str: *const u8,
+        cb_multi_byte: i32,
+        lp_wide_char_str: *mut u16,
+        cch_wide_char: i32,
+    ) -> i32;
+}
+
+pub fn decode_ansi_acp(bytes: &[u8]) -> Result<String, String> {
+    const CP_ACP: u32 = 0;
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    let len = i32::try_from(bytes.len()).map_err(|_| "文件过大，无法按 ANSI 解码".to_string())?;
+    unsafe {
+        let needed = MultiByteToWideChar(
+            CP_ACP,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            ptr::null_mut(),
+            0,
+        );
+        if needed <= 0 {
+            let err = GetLastError();
+            return Err(format!("ANSI 解码失败 (Win32 错误码: {err})"));
+        }
+        let mut buf: Vec<u16> = vec![0u16; needed as usize];
+        let written = MultiByteToWideChar(
+            CP_ACP,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            buf.as_mut_ptr(),
+            needed,
+        );
+        if written <= 0 {
+            let err = GetLastError();
+            return Err(format!("ANSI 解码失败 (Win32 错误码: {err})"));
+        }
+        buf.truncate(written as usize);
+        Ok(String::from_utf16_lossy(&buf))
+    }
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -130,12 +234,27 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     if title_len <= 0 {
         return 1;
     }
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 {
+        return 1;
+    }
     let visible = unsafe { IsWindowVisible(hwnd) != 0 };
     if visible {
         if ctx.visible_hwnd.is_null() {
             ctx.visible_hwnd = hwnd;
         }
     } else if ctx.hidden_hwnd.is_null() {
+        let iconic = unsafe { IsIconic(hwnd) != 0 };
+        if !iconic {
+            let mut rect: RECT = unsafe { std::mem::zeroed() };
+            if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
+                let w = rect.right.saturating_sub(rect.left);
+                let h = rect.bottom.saturating_sub(rect.top);
+                if w < 100 || h < 100 {
+                    return 1;
+                }
+            }
+        }
         ctx.hidden_hwnd = hwnd;
     }
     1
@@ -244,9 +363,9 @@ impl Drop for SingleInstanceGuard {
 
 pub fn show_message_box(title: &str, text: &str, level: &str) {
     let flags = match level {
-        "error" => MB_OK | MB_ICONERROR,
-        "warning" => MB_OK | MB_ICONWARNING,
-        _ => MB_OK | MB_ICONINFORMATION,
+        "error" => MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
+        "warning" => MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+        _ => MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST,
     };
     let wtitle = to_wide(title);
     let wtext = to_wide(text);
@@ -282,6 +401,9 @@ pub fn quote_win_arg(arg: &str) -> String {
 /// Launches the current executable with UAC elevation (`runas`), waits for completion,
 /// and returns its exit code. Returns `Err` if user cancelled UAC or launch failed.
 pub fn run_elevated_self(args: &[String]) -> Result<u32, String> {
+    if args.iter().any(|a| a.contains('\0')) {
+        return Err("拒绝执行包含空字符 (NUL) 的提权参数。".to_string());
+    }
     let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
     let exe_str = exe.to_string_lossy().to_string();
     let params = args
@@ -312,18 +434,234 @@ pub fn run_elevated_self(args: &[String]) -> Result<u32, String> {
         }
 
         if sei.hProcess.is_null() {
-            return Ok(0);
+            return Err("提权进程句柄为空，无法确认配置是否修改成功。".to_string());
         }
 
-        WaitForSingleObject(sei.hProcess, INFINITE);
+        const ELEVATED_WAIT_TIMEOUT_MS: u32 = 120_000;
+        const WAIT_OBJECT_0: u32 = 0;
+        let wait_rc = WaitForSingleObject(sei.hProcess, ELEVATED_WAIT_TIMEOUT_MS);
+        if wait_rc == WAIT_TIMEOUT {
+            CloseHandle(sei.hProcess);
+            return Err(
+                "等待管理员操作进程超时（超过 120 秒未返回），请检查后台状态后手动刷新。"
+                    .to_string(),
+            );
+        }
+        if wait_rc != WAIT_OBJECT_0 {
+            let err = GetLastError();
+            CloseHandle(sei.hProcess);
+            return Err(format!(
+                "等待管理员操作进程失败 (wait_rc={wait_rc}, Win32 错误码: {err})，请手动刷新确认配置状态。"
+            ));
+        }
         let mut exit_code: u32 = 0;
-        GetExitCodeProcess(sei.hProcess, &mut exit_code);
+        let got_code = GetExitCodeProcess(sei.hProcess, &mut exit_code) != 0;
         CloseHandle(sei.hProcess);
+        if !got_code {
+            return Err("获取提权进程退出码失败，请手动刷新确认配置状态。".to_string());
+        }
         Ok(exit_code)
     }
 }
 
-fn read_reg_named_str(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+/// Opens an `http://` or `https://` URL directly via Win32 `ShellExecuteExW` (`open` verb)
+/// without invoking `cmd.exe`. Enforces `http://`/`https://` scheme and `SEE_MASK_NOASYNC`.
+pub fn open_http_url_via_shell(url: &str) -> Result<(), String> {
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let valid_scheme = lower.starts_with("http://") || lower.starts_with("https://");
+    if !valid_scheme
+        || trimmed.len() > 4096
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\')
+    {
+        return Err("无效或不安全的 HTTP/HTTPS URL".to_string());
+    }
+    let verb = to_wide("open");
+    let file = to_wide(trimmed);
+    unsafe {
+        let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+        sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOASYNC;
+        sei.lpVerb = verb.as_ptr();
+        sei.lpFile = file.as_ptr();
+        sei.nShow = SW_SHOWNORMAL;
+        if ShellExecuteExW(&mut sei) == 0 {
+            let err = GetLastError();
+            return Err(format!("通过 ShellExecuteExW 打开链接失败 (Win32 错误码: {err})"));
+        }
+    }
+    Ok(())
+}
+
+fn path_has_reparse_point_from_root(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return true;
+    }
+    let mut acc = PathBuf::new();
+    for comp in path.components() {
+        if matches!(
+            comp,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        ) {
+            return true;
+        }
+        acc.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        match fs::symlink_metadata(&acc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Parses a Windows service `ImagePath` string into the executable path.
+pub fn parse_service_image_exe_path(raw: &str) -> Option<PathBuf> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix(r"\??\") {
+        s = rest;
+    }
+    let mut exe_part = if let Some(after_quote) = s.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        &after_quote[..end]
+    } else {
+        let lower = s.to_ascii_lowercase();
+        let mut matched_end = None;
+        let mut offset = 0usize;
+        while let Some(rel) = lower[offset..].find(".exe") {
+            let end_idx = offset + rel + 4;
+            let next_ok = lower[end_idx..]
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_whitespace())
+                .unwrap_or(true);
+            if next_ok {
+                matched_end = Some(end_idx);
+                break;
+            }
+            offset = end_idx;
+        }
+        if let Some(end_idx) = matched_end {
+            &s[..end_idx]
+        } else {
+            s.split_whitespace().next()?
+        }
+    };
+    exe_part = exe_part.trim();
+    if let Some(rest) = exe_part.strip_prefix(r"\??\") {
+        exe_part = rest.trim();
+    }
+    let mut expanded = exe_part.to_string();
+    for (prefix, env_key) in [
+        ("%systemroot%", "SystemRoot"),
+        ("%programfiles%", "ProgramFiles"),
+        ("%programfiles(x86)%", "ProgramFiles(x86)"),
+        ("%programw6432%", "ProgramW6432"),
+        ("%systemdrive%", "SystemDrive"),
+    ] {
+        if expanded.to_ascii_lowercase().starts_with(prefix) {
+            if let Ok(val) = std::env::var(env_key) {
+                let val_trimmed = val.trim_end_matches('\\');
+                expanded = format!("{val_trimmed}{}", &expanded[prefix.len()..]);
+            }
+            break;
+        }
+    }
+    if expanded.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(expanded))
+    }
+}
+
+/// Detects the trusted Sandboxie-Plus installation directory from the HKLM `SbieSvc` service registration.
+pub fn detect_trusted_sandboxie_dir() -> Option<PathBuf> {
+    let subkey = r"SYSTEM\CurrentControlSet\Services\SbieSvc";
+    let (raw, _) = read_reg_named_str_with_type(HKEY_LOCAL_MACHINE, subkey, Some("ImagePath"))?;
+    let exe = parse_service_image_exe_path(&raw)?;
+    let dir = exe.parent()?.to_path_buf();
+    if dir.is_dir() { Some(dir) } else { None }
+}
+
+fn normalize_path_for_trust_cmp(p: &Path) -> Option<String> {
+    let resolved = fs::canonicalize(p).ok()?;
+    let s = resolved.to_string_lossy().replace('/', "\\");
+    let stripped = s
+        .trim()
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped)
+    }
+}
+
+fn is_system_drive_program_files_path(cand_norm: &str, system_drive: &str) -> bool {
+    let drv = system_drive.trim().trim_end_matches('\\').to_ascii_lowercase();
+    let drv_prefix = if drv.len() == 2 && drv.ends_with(':') {
+        drv
+    } else {
+        "c:".to_string()
+    };
+    let pf = format!(r"{drv_prefix}\program files\");
+    let pf86 = format!(r"{drv_prefix}\program files (x86)\");
+    (cand_norm.starts_with(&pf) && cand_norm.len() > pf.len())
+        || (cand_norm.starts_with(&pf86) && cand_norm.len() > pf86.len())
+}
+
+/// Verifies whether `dir` is a trusted Sandboxie-Plus directory safe to use under UAC elevation.
+pub fn is_trusted_elevated_sandboxie_dir(dir: &Path) -> bool {
+    if !dir.is_absolute() || !dir.is_dir() || path_has_reparse_point_from_root(dir) {
+        return false;
+    }
+    let start_exe = dir.join("Start.exe");
+    if start_exe.exists() && path_has_reparse_point_from_root(&start_exe) {
+        return false;
+    }
+    let sandman_exe = dir.join("SandMan.exe");
+    if sandman_exe.exists() && path_has_reparse_point_from_root(&sandman_exe) {
+        return false;
+    }
+    let Some(cand_norm) = normalize_path_for_trust_cmp(dir) else {
+        return false;
+    };
+    if let Some(svc_dir) = detect_trusted_sandboxie_dir() {
+        if path_has_reparse_point_from_root(&svc_dir) {
+            return false;
+        }
+        return normalize_path_for_trust_cmp(&svc_dir)
+            .map(|svc_norm| svc_norm == cand_norm)
+            .unwrap_or(false);
+    }
+    // Fallback when SbieSvc registry entry is unreadable: require an admin-protected SystemDrive Program Files location
+    let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    is_system_drive_program_files_path(&cand_norm, &sys_drive) && start_exe.is_file()
+}
+
+fn read_reg_named_str_with_type(
+    root: HKEY,
+    subkey: &str,
+    value_name: Option<&str>,
+) -> Option<(String, u32)> {
     let wsub = to_wide(subkey);
     let wval_name = value_name.map(to_wide);
     let val_ptr = wval_name
@@ -345,9 +683,13 @@ fn read_reg_named_str(root: HKEY, subkey: &str, value_name: Option<&str>) -> Opt
             ptr::null_mut(),
             &mut byte_len,
         );
-        if rc != 0 || byte_len == 0 || data_type != REG_SZ {
+        if rc != 0 || (data_type != REG_SZ && data_type != REG_EXPAND_SZ) {
             RegCloseKey(hkey);
             return None;
+        }
+        if byte_len == 0 {
+            RegCloseKey(hkey);
+            return Some((String::new(), data_type));
         }
         let u16_len = (byte_len as usize).div_ceil(2);
         let mut buf: Vec<u16> = vec![0; u16_len];
@@ -361,19 +703,106 @@ fn read_reg_named_str(root: HKEY, subkey: &str, value_name: Option<&str>) -> Opt
             &mut actual_len,
         );
         RegCloseKey(hkey);
-        if rc2 != 0 {
+        if rc2 != 0 || (data_type != REG_SZ && data_type != REG_EXPAND_SZ) {
             return None;
         }
+        buf.truncate((actual_len as usize) / 2);
         while buf.last() == Some(&0) {
             buf.pop();
         }
         let s = std::ffi::OsString::from_wide(&buf)
             .to_string_lossy()
-            .trim()
-            .trim_matches('"')
-            .to_string();
-        if s.is_empty() { None } else { Some(s) }
+            .into_owned();
+        Some((s, data_type))
     }
+}
+
+fn read_reg_named_str_raw(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+    let (raw, _) = read_reg_named_str_with_type(root, subkey, value_name)?;
+    let s = raw.trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn hkcu_key_exists(subkey: &str) -> bool {
+    let wsub = to_wide(subkey);
+    unsafe {
+        let mut hkey: HKEY = ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wsub.as_ptr(), 0, KEY_READ, &mut hkey) == 0 {
+            RegCloseKey(hkey);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn delete_hkcu_key_if_empty(subkey: &str) -> Result<bool, String> {
+    let wsub = to_wide(subkey);
+    unsafe {
+        let mut hkey: HKEY = ptr::null_mut();
+        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, wsub.as_ptr(), 0, KEY_READ, &mut hkey);
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if rc != 0 {
+            return Err(format!("打开注册表项失败 ({subkey}): code={rc}"));
+        }
+        let mut subkeys: u32 = 0;
+        let mut values: u32 = 0;
+        let qrc = RegQueryInfoKeyW(
+            hkey,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut subkeys,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut values,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        RegCloseKey(hkey);
+        if qrc != 0 {
+            return Err(format!("查询注册表项信息失败 ({subkey}): code={qrc}"));
+        }
+        if subkeys > 0 || values > 0 {
+            return Ok(false);
+        }
+        let drc = RegDeleteKeyW(HKEY_CURRENT_USER, wsub.as_ptr());
+        if drc != 0 && drc != ERROR_FILE_NOT_FOUND {
+            return Err(format!("删除空注册表项失败 ({subkey}): code={drc}"));
+        }
+        Ok(drc == 0)
+    }
+}
+
+fn delete_hkcu_default_value(subkey: &str) -> Result<(), String> {
+    let wsub = to_wide(subkey);
+    unsafe {
+        let mut hkey: HKEY = ptr::null_mut();
+        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, wsub.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if rc != 0 {
+            return Err(format!("打开注册表项失败 ({subkey}): code={rc}"));
+        }
+        let rc2 = RegDeleteValueW(hkey, ptr::null());
+        RegCloseKey(hkey);
+        if rc2 != 0 && rc2 != ERROR_FILE_NOT_FOUND {
+            return Err(format!("删除注册表默认值失败 ({subkey}): code={rc2}"));
+        }
+    }
+    Ok(())
+}
+
+fn read_reg_named_str(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+    let s = read_reg_named_str_raw(root, subkey, value_name)?
+        .trim_matches('"')
+        .to_string();
+    if s.is_empty() { None } else { Some(s) }
 }
 
 fn read_reg_default_str(root: HKEY, subkey: &str) -> Option<String> {
@@ -424,7 +853,86 @@ pub fn detect_chrome_exe() -> Option<String> {
     None
 }
 
-fn set_reg_default_str(root: HKEY, subkey: &str, value: &str) -> Result<(), String> {
+/// Detects the installed OpenAI ChatGPT / Codex MSIX desktop executable via Windows AppModel registry.
+/// Returns the physical `ChatGPT.exe` / `Codex.exe` inside the package root if readable.
+pub fn detect_openai_desktop_exe() -> Option<PathBuf> {
+    let repo_subkey =
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    let wsub = to_wide(repo_subkey);
+    let mut matching_pkg_names: Vec<String> = Vec::new();
+    unsafe {
+        let mut hkey: HKEY = ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            wsub.as_ptr(),
+            0,
+            KEY_READ | KEY_ENUMERATE_SUB_KEYS,
+            &mut hkey,
+        ) == 0
+        {
+            let mut idx: u32 = 0;
+            loop {
+                let mut name_buf: [u16; 260] = [0; 260];
+                let mut name_len: u32 = name_buf.len() as u32;
+                let rc = RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                if rc != 0 {
+                    break;
+                }
+                idx += 1;
+                let name = std::ffi::OsString::from_wide(&name_buf[..name_len as usize])
+                    .to_string_lossy()
+                    .into_owned();
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with("openai.codex_") || lower.starts_with("openai.chatgpt_") {
+                    matching_pkg_names.push(name);
+                }
+            }
+            RegCloseKey(hkey);
+        }
+    }
+    // Prefer newest version when multiple package registrations exist
+    matching_pkg_names.sort();
+    for pkg in matching_pkg_names.into_iter().rev() {
+        let pkg_key = format!(r"{repo_subkey}\{pkg}");
+        if let Some(root) = read_reg_named_str(HKEY_CURRENT_USER, &pkg_key, Some("PackageRootFolder"))
+        {
+            let root_path = PathBuf::from(&root);
+            for rel in [
+                r"app\ChatGPT.exe",
+                r"app\Codex.exe",
+                "ChatGPT.exe",
+                "Codex.exe",
+            ] {
+                let cand = root_path.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn set_reg_default_str_with_type(
+    root: HKEY,
+    subkey: &str,
+    value: &str,
+    reg_type: u32,
+) -> Result<(), String> {
+    let safe_type = if reg_type == REG_EXPAND_SZ {
+        REG_EXPAND_SZ
+    } else {
+        REG_SZ
+    };
     let wsub = to_wide(subkey);
     let wval = to_wide(value);
     let byte_len = (wval.len() * std::mem::size_of::<u16>()) as u32;
@@ -448,7 +956,7 @@ fn set_reg_default_str(root: HKEY, subkey: &str, value: &str) -> Result<(), Stri
             hkey,
             ptr::null(),
             0,
-            REG_SZ,
+            safe_type,
             wval.as_ptr() as *const u8,
             byte_len,
         );
@@ -460,18 +968,46 @@ fn set_reg_default_str(root: HKEY, subkey: &str, value: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// Writes `HKEY_CLASSES_ROOT\<subkey>` default string value.
-/// Used exclusively inside a sandboxed process to override URL ProgIds in the sandbox's virtual `RegHive`.
-pub fn set_hkcr_default_str(subkey: &str, value: &str) -> Result<(), String> {
-    set_reg_default_str(HKEY_CLASSES_ROOT, subkey, value)
+fn set_reg_default_str(root: HKEY, subkey: &str, value: &str) -> Result<(), String> {
+    set_reg_default_str_with_type(root, subkey, value, REG_SZ)
+}
+
+/// Writes a classes registry `(default)` string inside a Sandboxie sandbox.
+/// On Sandboxie-Plus 5.74+, direct writes to `HKCU\Software\Classes` return `ERROR_ACCESS_DENIED` / `ERROR_FILE_NOT_FOUND`,
+/// whereas `HKEY_CLASSES_ROOT\<subkey>` lands cleanly inside the sandbox's virtual `RegHive` (never touching host HKLM).
+/// Guarded by `is_in_sandbox()` so it can never mutate host `HKCR`.
+pub fn set_sandbox_classes_default_str(subkey: &str, value: &str) -> Result<(), String> {
+    if !is_in_sandbox() {
+        return Err(
+            "安全保护：拒绝在宿主机进程写入 HKEY_CLASSES_ROOT 注册表。".to_string(),
+        );
+    }
+    match set_reg_default_str(HKEY_CLASSES_ROOT, subkey, value) {
+        Ok(()) => Ok(()),
+        Err(hkcr_err) => {
+            let full = format!(r"Software\Classes\{subkey}");
+            set_reg_default_str(HKEY_CURRENT_USER, &full, value)
+                .map_err(|hkcu_err| format!("{hkcr_err}；回退 HKCU 失败: {hkcu_err}"))
+        }
+    }
 }
 
 /// Explicitly writes HKCU http/https open commands to Chrome.
 /// Only invoked when the user clicks the manual repair button (never during sync or tests).
 pub fn ensure_chrome_url_handlers(chrome_exe: &str) -> Result<(), String> {
+    if is_in_sandbox() {
+        return Err(
+            "安全保护：当前运行在沙盒内，拒绝修改宿主机浏览器注册表。请从宿主机运行 AgentBox.exe。"
+                .to_string(),
+        );
+    }
     let chrome = chrome_exe.trim();
-    if chrome.is_empty() || !Path::new(chrome).exists() {
-        return Err(format!("找不到 Chrome 可执行文件: {chrome}"));
+    if chrome.is_empty()
+        || chrome.contains('"')
+        || chrome.chars().any(|c| c.is_control())
+        || !Path::new(chrome).is_file()
+    {
+        return Err(format!("无效或找不到 Chrome 可执行文件: {chrome}"));
     }
     let cmd = format!("\"{chrome}\" -- \"%1\"");
     set_reg_default_str(
@@ -485,4 +1021,845 @@ pub fn ensure_chrome_url_handlers(chrome_exe: &str) -> Result<(), String> {
         &cmd,
     )?;
     Ok(())
+}
+
+pub fn read_hkcu_named_str(subkey: &str, name: &str) -> Option<String> {
+    read_reg_named_str(HKEY_CURRENT_USER, subkey, Some(name))
+}
+
+pub fn read_hkcu_named_dword(subkey: &str, name: &str) -> Option<u32> {
+    let wsub = to_wide(subkey);
+    let wname = to_wide(name);
+    unsafe {
+        let mut hkey: HKEY = ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wsub.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut data_type: u32 = 0;
+        let mut val: u32 = 0;
+        let mut byte_len: u32 = std::mem::size_of::<u32>() as u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            wname.as_ptr(),
+            ptr::null_mut(),
+            &mut data_type,
+            &mut val as *mut u32 as *mut u8,
+            &mut byte_len,
+        );
+        RegCloseKey(hkey);
+        if rc == 0 && data_type == REG_DWORD && byte_len == 4 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn set_hkcu_named_str(subkey: &str, name: &str, value: &str) -> Result<(), String> {
+    let wsub = to_wide(subkey);
+    let wname = to_wide(name);
+    let wval = to_wide(value);
+    let byte_len = (wval.len() * std::mem::size_of::<u16>()) as u32;
+    unsafe {
+        let mut hkey: HKEY = ptr::null_mut();
+        let rc = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            wsub.as_ptr(),
+            0,
+            ptr::null_mut(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            ptr::null(),
+            &mut hkey,
+            ptr::null_mut(),
+        );
+        if rc != 0 {
+            return Err(format!("创建注册表项失败 ({subkey}): code={rc}"));
+        }
+        let rc2 = RegSetValueExW(
+            hkey,
+            wname.as_ptr(),
+            0,
+            REG_SZ,
+            wval.as_ptr() as *const u8,
+            byte_len,
+        );
+        RegCloseKey(hkey);
+        if rc2 != 0 {
+            return Err(format!("写入注册表值失败 ({subkey}\\{name}): code={rc2}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn set_hkcu_named_dword(subkey: &str, name: &str, value: u32) -> Result<(), String> {
+    let wsub = to_wide(subkey);
+    let wname = to_wide(name);
+    let bytes = value.to_le_bytes();
+    unsafe {
+        let mut hkey: HKEY = ptr::null_mut();
+        let rc = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            wsub.as_ptr(),
+            0,
+            ptr::null_mut(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            ptr::null(),
+            &mut hkey,
+            ptr::null_mut(),
+        );
+        if rc != 0 {
+            return Err(format!("创建注册表项失败 ({subkey}): code={rc}"));
+        }
+        let rc2 = RegSetValueExW(
+            hkey,
+            wname.as_ptr(),
+            0,
+            REG_DWORD,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        );
+        RegCloseKey(hkey);
+        if rc2 != 0 {
+            return Err(format!("写入注册表 DWORD 失败 ({subkey}\\{name}): code={rc2}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn delete_hkcu_value(subkey: &str, name: &str) -> Result<(), String> {
+    let wsub = to_wide(subkey);
+    let wname = to_wide(name);
+    unsafe {
+        let mut hkey: HKEY = ptr::null_mut();
+        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, wsub.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if rc != 0 {
+            return Err(format!("打开注册表项失败 ({subkey}): code={rc}"));
+        }
+        let rc2 = RegDeleteValueW(hkey, wname.as_ptr());
+        RegCloseKey(hkey);
+        if rc2 != 0 && rc2 != ERROR_FILE_NOT_FOUND {
+            return Err(format!("删除注册表值失败 ({subkey}\\{name}): code={rc2}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn read_host_inet_proxy() -> (u32, String) {
+    let subkey = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    let enable = read_hkcu_named_dword(subkey, "ProxyEnable").unwrap_or(0);
+    let server = read_hkcu_named_str(subkey, "ProxyServer").unwrap_or_default();
+    (enable, server)
+}
+
+pub fn read_host_inet_proxy_override() -> String {
+    let subkey = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    read_reg_named_str_raw(HKEY_CURRENT_USER, subkey, Some("ProxyOverride")).unwrap_or_default()
+}
+
+const ANTIGRAVITY_PROTOCOL_ROOT_SUBKEY: &str = r"Software\Classes\antigravity";
+const ANTIGRAVITY_PROTOCOL_SHELL_SUBKEY: &str = r"Software\Classes\antigravity\shell";
+const ANTIGRAVITY_PROTOCOL_OPEN_SUBKEY: &str = r"Software\Classes\antigravity\shell\open";
+const ANTIGRAVITY_PROTOCOL_CMD_SUBKEY: &str = r"Software\Classes\antigravity\shell\open\command";
+const ANTIGRAVITY_PROTOCOL_BACKUP_VAL: &str = "AgentBoxBackupCommand";
+const ANTIGRAVITY_PROTOCOL_BACKUP_TYPE_VAL: &str = "AgentBoxBackupCommandType";
+const ANTIGRAVITY_PROTOCOL_BACKUP_EXISTED_VAL: &str = "AgentBoxBackupExisted";
+const ANTIGRAVITY_PROTOCOL_BACKUP_ROOT_EXISTED_VAL: &str = "AgentBoxBackupRootExisted";
+const ANTIGRAVITY_PROTOCOL_BACKUP_URLPROTO_EXISTED_VAL: &str = "AgentBoxBackupUrlProtocolExisted";
+const ANTIGRAVITY_PROTOCOL_BACKUP_URLPROTO_VAL: &str = "AgentBoxBackupUrlProtocolVal";
+const ANTIGRAVITY_PROTOCOL_BACKUP_URLPROTO_TYPE_VAL: &str = "AgentBoxBackupUrlProtocolType";
+pub const ANTIGRAVITY_PROTOCOL_ACTION_MARKER: &str = "handle-antigravity-protocol";
+
+fn set_hkcu_named_str_with_type(
+    subkey: &str,
+    name: &str,
+    value: &str,
+    reg_type: u32,
+) -> Result<(), String> {
+    let safe_type = if reg_type == REG_EXPAND_SZ {
+        REG_EXPAND_SZ
+    } else {
+        REG_SZ
+    };
+    let wsub = to_wide(subkey);
+    let wname = to_wide(name);
+    let wval = to_wide(value);
+    let byte_len = (wval.len() * std::mem::size_of::<u16>()) as u32;
+    unsafe {
+        let mut hkey: HKEY = ptr::null_mut();
+        let rc = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            wsub.as_ptr(),
+            0,
+            ptr::null_mut(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            ptr::null(),
+            &mut hkey,
+            ptr::null_mut(),
+        );
+        if rc != 0 {
+            return Err(format!("创建注册表项失败 ({subkey}): code={rc}"));
+        }
+        let rc2 = RegSetValueExW(
+            hkey,
+            wname.as_ptr(),
+            0,
+            safe_type,
+            wval.as_ptr() as *const u8,
+            byte_len,
+        );
+        RegCloseKey(hkey);
+        if rc2 != 0 {
+            return Err(format!("写入注册表值失败 ({subkey}\\{name}): code={rc2}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn is_antigravity_protocol_blocked() -> bool {
+    read_reg_named_str_raw(HKEY_CURRENT_USER, ANTIGRAVITY_PROTOCOL_CMD_SUBKEY, None)
+        .map(|cmd| {
+            cmd.to_ascii_lowercase()
+                .contains(ANTIGRAVITY_PROTOCOL_ACTION_MARKER)
+        })
+        .unwrap_or(false)
+}
+
+fn cleanup_protocol_backup_metadata() {
+    for val in [
+        ANTIGRAVITY_PROTOCOL_BACKUP_VAL,
+        ANTIGRAVITY_PROTOCOL_BACKUP_TYPE_VAL,
+        ANTIGRAVITY_PROTOCOL_BACKUP_EXISTED_VAL,
+        ANTIGRAVITY_PROTOCOL_BACKUP_ROOT_EXISTED_VAL,
+        ANTIGRAVITY_PROTOCOL_BACKUP_URLPROTO_EXISTED_VAL,
+        ANTIGRAVITY_PROTOCOL_BACKUP_URLPROTO_VAL,
+        ANTIGRAVITY_PROTOCOL_BACKUP_URLPROTO_TYPE_VAL,
+    ] {
+        let _ = delete_hkcu_value(ANTIGRAVITY_PROTOCOL_CMD_SUBKEY, val);
+    }
+}
+
+fn restore_url_protocol_value_if_backed_up() {
+    match read_hkcu_named_dword(
+        ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+        ANTIGRAVITY_PROTOCOL_BACKUP_URLPROTO_EXISTED_VAL,
+    ) {
+        Some(0) => {
+            let _ = delete_hkcu_value(ANTIGRAVITY_PROTOCOL_ROOT_SUBKEY, "URL Protocol");
+        }
+        Some(1) => {
+            if let Some((orig, _)) = read_reg_named_str_with_type(
+                HKEY_CURRENT_USER,
+                ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+                Some(ANTIGRAVITY_PROTOCOL_BACKUP_URLPROTO_VAL),
+            ) {
+                let orig_type = read_hkcu_named_dword(
+                    ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+                    ANTIGRAVITY_PROTOCOL_BACKUP_URLPROTO_TYPE_VAL,
+                )
+                .unwrap_or(REG_SZ);
+                let _ = set_hkcu_named_str_with_type(
+                    ANTIGRAVITY_PROTOCOL_ROOT_SUBKEY,
+                    "URL Protocol",
+                    &orig,
+                    orig_type,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn prune_empty_antigravity_protocol_keys(allow_delete_root: bool) {
+    let _ = delete_hkcu_key_if_empty(ANTIGRAVITY_PROTOCOL_CMD_SUBKEY);
+    let _ = delete_hkcu_key_if_empty(ANTIGRAVITY_PROTOCOL_OPEN_SUBKEY);
+    let _ = delete_hkcu_key_if_empty(ANTIGRAVITY_PROTOCOL_SHELL_SUBKEY);
+    if allow_delete_root {
+        let _ = delete_hkcu_key_if_empty(ANTIGRAVITY_PROTOCOL_ROOT_SUBKEY);
+    }
+}
+
+pub fn block_host_antigravity_protocol(self_exe: &Path) -> Result<String, String> {
+    if is_in_sandbox() {
+        return Err(
+            "安全保护：当前运行在沙盒内，拒绝修改宿主机协议注册表。请从宿主机运行 AgentBox.exe。"
+                .to_string(),
+        );
+    }
+    let already_recorded = read_hkcu_named_dword(
+        ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+        ANTIGRAVITY_PROTOCOL_BACKUP_EXISTED_VAL,
+    )
+    .is_some();
+
+    if !already_recorded {
+        let root_existed = hkcu_key_exists(ANTIGRAVITY_PROTOCOL_ROOT_SUBKEY);
+        let url_proto_existing = read_reg_named_str_with_type(
+            HKEY_CURRENT_USER,
+            ANTIGRAVITY_PROTOCOL_ROOT_SUBKEY,
+            Some("URL Protocol"),
+        );
+        let cur_cmd = read_reg_named_str_with_type(
+            HKEY_CURRENT_USER,
+            ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+            None,
+        );
+
+        set_hkcu_named_dword(
+            ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+            ANTIGRAVITY_PROTOCOL_BACKUP_ROOT_EXISTED_VAL,
+            if root_existed { 1 } else { 0 },
+        )?;
+        match url_proto_existing {
+            Some((val, ty)) => {
+                set_hkcu_named_dword(
+                    ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+                    ANTIGRAVITY_PROTOCOL_BACKUP_URLPROTO_EXISTED_VAL,
+                    1,
+                )?;
+                set_hkcu_named_str(
+                    ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+                    ANTIGRAVITY_PROTOCOL_BACKUP_URLPROTO_VAL,
+                    &val,
+                )?;
+                set_hkcu_named_dword(
+                    ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+                    ANTIGRAVITY_PROTOCOL_BACKUP_URLPROTO_TYPE_VAL,
+                    ty,
+                )?;
+            }
+            None => {
+                set_hkcu_named_dword(
+                    ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+                    ANTIGRAVITY_PROTOCOL_BACKUP_URLPROTO_EXISTED_VAL,
+                    0,
+                )?;
+            }
+        }
+
+        if let Some((cur, cur_type)) = cur_cmd {
+            if !cur.trim().is_empty()
+                && !cur
+                    .to_ascii_lowercase()
+                    .contains(ANTIGRAVITY_PROTOCOL_ACTION_MARKER)
+            {
+                set_hkcu_named_str(
+                    ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+                    ANTIGRAVITY_PROTOCOL_BACKUP_VAL,
+                    &cur,
+                )?;
+                set_hkcu_named_dword(
+                    ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+                    ANTIGRAVITY_PROTOCOL_BACKUP_TYPE_VAL,
+                    cur_type,
+                )?;
+                set_hkcu_named_dword(
+                    ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+                    ANTIGRAVITY_PROTOCOL_BACKUP_EXISTED_VAL,
+                    1,
+                )?;
+            } else {
+                set_hkcu_named_dword(
+                    ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+                    ANTIGRAVITY_PROTOCOL_BACKUP_EXISTED_VAL,
+                    0,
+                )?;
+            }
+        } else {
+            set_hkcu_named_dword(
+                ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+                ANTIGRAVITY_PROTOCOL_BACKUP_EXISTED_VAL,
+                0,
+            )?;
+        }
+    }
+
+    set_hkcu_named_str(ANTIGRAVITY_PROTOCOL_ROOT_SUBKEY, "URL Protocol", "")?;
+    let blocked_cmd = format!(
+        "\"{}\" --action {ANTIGRAVITY_PROTOCOL_ACTION_MARKER} --",
+        self_exe.display()
+    );
+    set_reg_default_str(
+        HKEY_CURRENT_USER,
+        ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+        &blocked_cmd,
+    )?;
+    Ok(
+        "已屏蔽宿主机 antigravity:// 协议自动唤起（原命令、值类型及键状态已完整备份，可随时无损恢复）。"
+            .to_string(),
+    )
+}
+
+pub fn restore_host_antigravity_protocol(
+    fallback_antigravity_exe: Option<&Path>,
+) -> Result<String, String> {
+    if is_in_sandbox() {
+        return Err(
+            "安全保护：当前运行在沙盒内，拒绝修改宿主机协议注册表。请从宿主机运行 AgentBox.exe。"
+                .to_string(),
+        );
+    }
+    if let Some((backup, _)) = read_reg_named_str_with_type(
+        HKEY_CURRENT_USER,
+        ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+        Some(ANTIGRAVITY_PROTOCOL_BACKUP_VAL),
+    ) {
+        if !backup.trim().is_empty()
+            && !backup
+                .to_ascii_lowercase()
+                .contains(ANTIGRAVITY_PROTOCOL_ACTION_MARKER)
+        {
+            let orig_type = read_hkcu_named_dword(
+                ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+                ANTIGRAVITY_PROTOCOL_BACKUP_TYPE_VAL,
+            )
+            .unwrap_or(REG_SZ);
+            set_reg_default_str_with_type(
+                HKEY_CURRENT_USER,
+                ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+                &backup,
+                orig_type,
+            )?;
+            restore_url_protocol_value_if_backed_up();
+            cleanup_protocol_backup_metadata();
+            return Ok("已按原值类型从备份无损恢复宿主机 antigravity:// 协议处理器。".to_string());
+        }
+    }
+    if read_hkcu_named_dword(
+        ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+        ANTIGRAVITY_PROTOCOL_BACKUP_EXISTED_VAL,
+    ) == Some(0)
+    {
+        let allow_delete_root = read_hkcu_named_dword(
+            ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+            ANTIGRAVITY_PROTOCOL_BACKUP_ROOT_EXISTED_VAL,
+        ) == Some(0);
+        delete_hkcu_default_value(ANTIGRAVITY_PROTOCOL_CMD_SUBKEY)?;
+        restore_url_protocol_value_if_backed_up();
+        cleanup_protocol_backup_metadata();
+        prune_empty_antigravity_protocol_keys(allow_delete_root);
+        return Ok(
+            "已撤销 AgentBox 写入的 HKCU 协议拦截项，并完整保留了原有其他注册表配置。".to_string(),
+        );
+    }
+    if let Some(exe) = fallback_antigravity_exe {
+        if exe.is_file() {
+            let restored = format!("\"{}\" \"%1\"", exe.display());
+            set_reg_default_str(
+                HKEY_CURRENT_USER,
+                ANTIGRAVITY_PROTOCOL_CMD_SUBKEY,
+                &restored,
+            )?;
+            restore_url_protocol_value_if_backed_up();
+            cleanup_protocol_backup_metadata();
+            return Ok(format!(
+                "已将宿主机 antigravity:// 协议处理器恢复为 {}。",
+                exe.display()
+            ));
+        }
+    }
+    if is_antigravity_protocol_blocked() {
+        delete_hkcu_default_value(ANTIGRAVITY_PROTOCOL_CMD_SUBKEY)?;
+        restore_url_protocol_value_if_backed_up();
+        cleanup_protocol_backup_metadata();
+        prune_empty_antigravity_protocol_keys(false);
+        return Ok(
+            "未找到原命令备份，已仅移除 AgentBox 写入的命令值及空子键（保留原有协议根键配置）。"
+                .to_string(),
+        );
+    }
+    Err("未找到原始 antigravity:// 协议备份，且未检测到 Antigravity.exe 路径，无法自动恢复。".to_string())
+}
+
+const CRED_TYPE_GENERIC: u32 = 1;
+
+#[repr(C)]
+struct CredentialW {
+    flags: u32,
+    cred_type: u32,
+    target_name: *mut u16,
+    comment: *mut u16,
+    last_written_low: u32,
+    last_written_high: u32,
+    credential_blob_size: u32,
+    credential_blob: *mut u8,
+    persist: u32,
+    attribute_count: u32,
+    attributes: *mut std::ffi::c_void,
+    target_alias: *mut u16,
+    user_name: *mut u16,
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn CredEnumerateW(
+        filter: *const u16,
+        flags: u32,
+        count: *mut u32,
+        credentials: *mut *mut *mut CredentialW,
+    ) -> BOOL;
+    fn CredDeleteW(target_name: *const u16, cred_type: u32, flags: u32) -> BOOL;
+    fn CredFree(buffer: *mut std::ffi::c_void);
+}
+
+unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        std::ffi::OsString::from_wide(slice)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+pub fn is_antigravity_wincred_target(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    !lower.is_empty()
+        && (lower == "antigravity"
+            || lower.contains("antigravity")
+            || lower.starts_with("gemini:")
+            || lower.contains("jetski"))
+}
+
+pub fn tombstone_antigravity_wincred_with_guard(in_sandbox: bool) -> Result<Vec<String>, String> {
+    if !in_sandbox {
+        return Err(
+            "安全保护：clear-antigravity-wincred-in-box 仅允许在沙盒内部执行，已拒绝修改宿主机凭据管理器。"
+                .to_string(),
+        );
+    }
+
+    const ERROR_NOT_FOUND: u32 = 1168;
+    let mut candidates: Vec<String> = Vec::new();
+    let mut errors = Vec::new();
+    unsafe {
+        let mut count: u32 = 0;
+        let mut creds_ptr: *mut *mut CredentialW = ptr::null_mut();
+        if CredEnumerateW(ptr::null(), 0, &mut count, &mut creds_ptr) != 0
+            && !creds_ptr.is_null()
+        {
+            for i in 0..count as usize {
+                let cred = *creds_ptr.add(i);
+                if !cred.is_null()
+                    && (*cred).cred_type == CRED_TYPE_GENERIC
+                    && !(*cred).target_name.is_null()
+                {
+                    let name = wide_ptr_to_string((*cred).target_name);
+                    if is_antigravity_wincred_target(&name) {
+                        candidates.push(name);
+                    }
+                }
+            }
+            CredFree(creds_ptr as *mut std::ffi::c_void);
+        } else {
+            let err = GetLastError();
+            if err != ERROR_NOT_FOUND {
+                errors.push(format!("CredEnumerateW (code={err})"));
+            }
+        }
+    }
+
+    for canonical in ["gemini:antigravity", "gemini:antigravity-cli", "antigravity"] {
+        candidates.push(canonical.to_string());
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut deleted = Vec::new();
+    for target in candidates {
+        let key = target.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let wtarget = to_wide(&target);
+        unsafe {
+            if CredDeleteW(wtarget.as_ptr(), CRED_TYPE_GENERIC, 0) != 0 {
+                deleted.push(target);
+            } else {
+                let err = GetLastError();
+                if err != ERROR_NOT_FOUND {
+                    errors.push(format!("{target} (code={err})"));
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!("清理沙盒 WinCred 凭据失败: {}", errors.join(", ")));
+    }
+    Ok(deleted)
+}
+
+pub fn tombstone_antigravity_wincred_in_sandbox() -> Result<Vec<String>, String> {
+    tombstone_antigravity_wincred_with_guard(is_in_sandbox())
+}
+
+pub fn is_openai_wincred_target(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    !lower.is_empty()
+        && (lower == "openai"
+            || lower == "chatgpt"
+            || lower == "codex"
+            || lower.contains("openai")
+            || lower.contains("chatgpt")
+            || lower.starts_with("codex:")
+            || lower.starts_with("codex ")
+            || lower.contains("codex auth")
+            || lower.contains("codex_auth")
+            || lower.contains("codex-auth")
+            || lower.contains("codex_cli")
+            || lower.contains("openai.codex"))
+}
+
+pub fn tombstone_openai_wincred_with_guard(in_sandbox: bool) -> Result<Vec<String>, String> {
+    if !in_sandbox {
+        return Err(
+            "安全保护：clear-openai-wincred-in-box 仅允许在沙盒内部执行，已拒绝修改宿主机凭据管理器。"
+                .to_string(),
+        );
+    }
+
+    const ERROR_NOT_FOUND: u32 = 1168;
+    let mut candidates: Vec<String> = Vec::new();
+    let mut errors = Vec::new();
+    unsafe {
+        let mut count: u32 = 0;
+        let mut creds_ptr: *mut *mut CredentialW = ptr::null_mut();
+        if CredEnumerateW(ptr::null(), 0, &mut count, &mut creds_ptr) != 0 && !creds_ptr.is_null() {
+            for i in 0..count as usize {
+                let cred = *creds_ptr.add(i);
+                if !cred.is_null()
+                    && (*cred).cred_type == CRED_TYPE_GENERIC
+                    && !(*cred).target_name.is_null()
+                {
+                    let name = wide_ptr_to_string((*cred).target_name);
+                    if is_openai_wincred_target(&name) {
+                        candidates.push(name);
+                    }
+                }
+            }
+            CredFree(creds_ptr as *mut std::ffi::c_void);
+        } else {
+            let err = GetLastError();
+            if err != ERROR_NOT_FOUND {
+                errors.push(format!("CredEnumerateW (code={err})"));
+            }
+        }
+    }
+
+    for canonical in [
+        "codex",
+        "Codex Auth",
+        "openai",
+        "chatgpt",
+        "OpenAI Codex",
+        "ChatGPT",
+    ] {
+        candidates.push(canonical.to_string());
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut deleted = Vec::new();
+    for target in candidates {
+        let key = target.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let wtarget = to_wide(&target);
+        unsafe {
+            if CredDeleteW(wtarget.as_ptr(), CRED_TYPE_GENERIC, 0) != 0 {
+                deleted.push(target);
+            } else {
+                let err = GetLastError();
+                if err != ERROR_NOT_FOUND {
+                    errors.push(format!("{target} (code={err})"));
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!(
+            "清理沙盒 OpenAI/GPT WinCred 凭据失败: {}",
+            errors.join(", ")
+        ));
+    }
+    Ok(deleted)
+}
+
+pub fn tombstone_openai_wincred_in_sandbox() -> Result<Vec<String>, String> {
+    tombstone_openai_wincred_with_guard(is_in_sandbox())
+}
+
+const CHROME_EXTERNAL_EXT_HKCU_SUBKEY: &str = r"Software\Google\Chrome\Extensions";
+pub const CHROME_WEBSTORE_UPDATE_URL: &str = "https://clients2.google.com/service/update2/crx";
+
+/// Validates and deduplicates Chrome Web Store extension IDs (`32` lowercase chars `a..=p`).
+pub fn normalize_chrome_extension_ids(ids: &[String]) -> Result<Vec<String>, String> {
+    let mut clean = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in ids {
+        let id = raw.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            continue;
+        }
+        if !crate::config::is_valid_chrome_extension_id(&id) {
+            return Err(format!("非法 Chrome 扩展 ID: {raw}"));
+        }
+        if seen.insert(id.clone()) {
+            clean.push(id);
+        }
+    }
+    Ok(clean)
+}
+
+pub fn read_chrome_external_extension_ids() -> Vec<String> {
+    let wsub = to_wide(CHROME_EXTERNAL_EXT_HKCU_SUBKEY);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    unsafe {
+        let mut hkey: HKEY = ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            wsub.as_ptr(),
+            0,
+            KEY_READ | KEY_ENUMERATE_SUB_KEYS,
+            &mut hkey,
+        ) != 0
+        {
+            return out;
+        }
+        const ERROR_MORE_DATA: u32 = 234;
+        let mut idx: u32 = 0;
+        loop {
+            let mut name_buf: [u16; 256] = [0; 256];
+            let mut name_len: u32 = name_buf.len() as u32;
+            let rc = RegEnumKeyExW(
+                hkey,
+                idx,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            if rc == ERROR_MORE_DATA {
+                idx += 1;
+                continue;
+            }
+            if rc != 0 {
+                break;
+            }
+            idx += 1;
+            let name = String::from_utf16_lossy(&name_buf[..name_len as usize])
+                .trim()
+                .to_ascii_lowercase();
+            if !crate::config::is_valid_chrome_extension_id(&name) {
+                continue;
+            }
+            let item_key = format!(r"{CHROME_EXTERNAL_EXT_HKCU_SUBKEY}\{name}");
+            let has_update_url = read_hkcu_named_str(&item_key, "update_url")
+                .is_some_and(|u| !u.trim().is_empty());
+            if has_update_url && seen.insert(name.clone()) {
+                out.push(name);
+            }
+        }
+        RegCloseKey(hkey);
+    }
+    out.sort();
+    out
+}
+
+/// Strictly additive-only registration of Chrome External Extensions under
+/// `HKCU\Software\Google\Chrome\Extensions\<id>` (`update_url = Chrome Web Store`).
+/// NEVER deletes existing registry keys so Chrome can never interpret a sync as an uninstall
+/// or wipe host `Default` extension data.
+pub fn register_chrome_external_extensions_additive(ids: &[String]) -> Result<usize, String> {
+    if is_in_sandbox() {
+        return Err(
+            "安全保护：当前运行在沙盒内，拒绝修改宿主机 Chrome 外部扩展注册表。请从宿主机运行 AgentBox.exe。"
+                .to_string(),
+        );
+    }
+    let clean = normalize_chrome_extension_ids(ids)?;
+    for id in &clean {
+        let subkey = format!(r"{CHROME_EXTERNAL_EXT_HKCU_SUBKEY}\{id}");
+        set_hkcu_named_str_with_type(&subkey, "update_url", CHROME_WEBSTORE_UPDATE_URL, REG_SZ)?;
+    }
+    Ok(clean.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_service_image_exe_path_handles_quotes_nt_prefix_and_dir_dots() {
+        assert_eq!(
+            parse_service_image_exe_path(r#""\??\D:\Program Files\Sandboxie-Plus\SbieSvc.exe" /svc"#),
+            Some(PathBuf::from(r"D:\Program Files\Sandboxie-Plus\SbieSvc.exe"))
+        );
+        assert_eq!(
+            parse_service_image_exe_path(r"C:\my.exe.dir\SbieSvc.exe /run"),
+            Some(PathBuf::from(r"C:\my.exe.dir\SbieSvc.exe"))
+        );
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            assert_eq!(
+                parse_service_image_exe_path(r"%ProgramFiles%\Sandboxie-Plus\SbieSvc.exe"),
+                Some(PathBuf::from(format!(
+                    "{}\\Sandboxie-Plus\\SbieSvc.exe",
+                    pf.trim_end_matches('\\')
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn test_trust_path_guards_reject_relative_traversal_and_non_system_drive_fallback() {
+        assert!(path_has_reparse_point_from_root(Path::new(r".\Sandboxie-Plus")));
+        assert!(path_has_reparse_point_from_root(Path::new(r"C:\Program Files\..\Windows")));
+        assert!(path_has_reparse_point_from_root(Path::new(r"C:\NonExistent_AgentBox_Dir_999999")));
+        assert!(!is_trusted_elevated_sandboxie_dir(Path::new(r".\Sandboxie-Plus")));
+
+        assert!(is_system_drive_program_files_path(
+            r"c:\program files\sandboxie-plus",
+            "C:"
+        ));
+        assert!(is_system_drive_program_files_path(
+            r"c:\program files (x86)\sandboxie-plus",
+            "C:"
+        ));
+        assert!(!is_system_drive_program_files_path(
+            r"d:\program files\evil",
+            "C:"
+        ));
+        assert!(!is_system_drive_program_files_path(r"c:\program files\", "C:"));
+    }
+
+    #[test]
+    fn test_open_http_url_via_shell_rejects_non_http_and_injection_chars() {
+        assert!(open_http_url_via_shell("file:///C:/Windows/win.ini").is_err());
+        assert!(open_http_url_via_shell("ms-msdt:/id").is_err());
+        assert!(open_http_url_via_shell("https://example.com/a b").is_err());
+        assert!(open_http_url_via_shell("https://example.com/\"evil").is_err());
+        assert!(open_http_url_via_shell("").is_err());
+    }
+
+    #[test]
+    fn test_quote_win_arg_and_run_elevated_nul_guard() {
+        assert_eq!(quote_win_arg(""), "\"\"");
+        assert_eq!(quote_win_arg("simple"), "simple");
+        assert_eq!(quote_win_arg("Profile 16"), "\"Profile 16\"");
+        assert_eq!(quote_win_arg(r#"a"b\"#), r#""a\"b\\""#);
+        assert!(run_elevated_self(&["bad\0arg".to_string()]).is_err());
+    }
 }
