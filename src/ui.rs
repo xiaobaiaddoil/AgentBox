@@ -15,8 +15,9 @@ use crate::config::{
 };
 use crate::sandboxie::{self, SandboxInfo, SandboxSnapshot};
 use crate::updater::{
-    self, Action, Batch, Confirmation, CustomSpec, Detection, Installer, Progress, Release, Status,
-    Target, UpdateCatalog, Verification,
+    self, Action, Batch, CleanOutcome, CleanupMethod, Confirmation, ConflictDiagnosis,
+    CopyDiagnosis, CopyRole, CustomSpec, Detection, Installer, Progress, Release, Status, Target,
+    UpdateCatalog, Verification,
 };
 use crate::winapi;
 
@@ -117,6 +118,13 @@ enum BtnVariant {
 enum ModalState {
     None,
     ConfirmUpdateConflicts(Confirmation),
+    ConfirmCleanDuplicateCopies {
+        target_id: String,
+        target_name: String,
+        official_guide: String,
+        keep_paths: Vec<PathBuf>,
+        remove_items: Vec<(PathBuf, String)>,
+    },
     ConfirmCloseRunningSync { running_names: Vec<String> },
     ConfirmDeleteBox { target: String },
     ConfirmResetBoxAuth { target: String },
@@ -4186,6 +4194,20 @@ impl BoxManagerApp {
         match modal {
             ModalState::None => {}
             ModalState::ConfirmUpdateConflicts(step) => self.update_conflicts(ctx, step),
+            ModalState::ConfirmCleanDuplicateCopies {
+                target_id,
+                target_name,
+                official_guide,
+                keep_paths,
+                remove_items,
+            } => self.clean_duplicate_copies_modal(
+                ctx,
+                target_id,
+                target_name,
+                official_guide,
+                keep_paths,
+                remove_items,
+            ),
             ModalState::ConfirmCloseRunningSync { running_names } => {
                 egui::Window::new("检测到正在运行的托管沙盒存在旧影子目录")
                     .collapsible(false)
@@ -4449,7 +4471,7 @@ impl BoxManagerApp {
                     .show(ctx, |ui| {
                         ui.set_width(480.0);
                         ui.label(format!(
-                            "即将对沙盒 [{target}] 执行以下操作（绝不影响宿主机或其他沙盒）：\n1. 若沙盒正在运行，先关闭其所有进程\n2. 在沙盒内部写入 Windows 凭据隔断标记（阻断读取宿主机 WinCred Token）\n3. 清除沙盒 app_storage.json 中的 agy.onboarding.lastLoginUsername 缓存（若 JSON 损坏则移出为 .corrupt-* 备份，不直接删除）\n4. 清除该沙盒内的 Gemini CLI 本地登录文件（.gemini\\google_accounts.json 与 oauth_creds.json）\n5. 重新向沙盒注册表写入当前绑定的 Chrome Profile\n\n确认重置 [{target}] 的 Antigravity / Gemini 登录态吗？"
+                            "将先核验隔离规则，未通过时请先点击右上角「同步配置」。\n\n1. 关闭沙盒 [{target}] 内的进程\n2. 清除 app_storage.json 中的登录账号、credential-user-scope、统一会话标记、Gemini 登录文件及其临时副本。保留其他设置，损坏的 JSON 会移出备份\n3. 在沙盒内重新隔断 Antigravity 和 Gemini 凭据，包括 Unified Session\n4. 重新应用已绑定的 Chrome Profile\n\n确认重置 [{target}] 的 Antigravity / Gemini 登录态吗？"
                         ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
@@ -4929,6 +4951,7 @@ enum UpdatePhase {
     Confirming,
     Closing(Confirmation),
     Deploying,
+    Cleaning,
     DeploymentUnknown,
     Verifying,
 }
@@ -4940,6 +4963,7 @@ impl UpdatePhase {
             Self::Confirming
                 | Self::Closing(_)
                 | Self::Deploying
+                | Self::Cleaning
                 | Self::DeploymentUnknown
                 | Self::Verifying
         )
@@ -4978,6 +5002,7 @@ struct Updates {
 struct UpdateRow {
     target: Target,
     local: Result<Detection, String>,
+    diagnosis: Option<ConflictDiagnosis>,
     status: Status,
     release: Option<Release>,
     artifact: Option<updater::Artifact>,
@@ -5022,13 +5047,23 @@ impl UpdateRow {
         }
     }
 
-    fn merge_entry(&mut self, entry: &updater::Entry) {
+    fn refresh_diagnosis(&mut self, cfg: &AppConfig) {
+        self.diagnosis = match &self.local {
+            Ok(Detection::Conflict(copies)) => {
+                Some(updater::diagnose_conflict(cfg, &self.target, copies))
+            }
+            _ => None,
+        };
+    }
+
+    fn merge_entry(&mut self, entry: &updater::Entry, cfg: &AppConfig) {
         if !matches!(
             entry.status(),
             Status::Cancelled | Status::Failed(_) | Status::Pending
         ) || entry.after().is_some()
         {
             self.local = Ok(entry.after().unwrap_or(entry.local()).clone());
+            self.refresh_diagnosis(cfg);
         }
         if let Some(release) = entry.release() {
             self.release = Some(release.clone());
@@ -5084,20 +5119,43 @@ impl Updates {
                     {
                         now.version.clone_from(&prev.version);
                     }
+                    if let (Ok(Detection::Conflict(prev)), Ok(Detection::Conflict(now))) =
+                        (&row.local, &mut local)
+                    {
+                        for copy in now.iter_mut() {
+                            if copy.version.is_empty()
+                                && let Some(old_copy) = prev.iter().find(|p| {
+                                    p.exe_path
+                                        .to_string_lossy()
+                                        .eq_ignore_ascii_case(&copy.exe_path.to_string_lossy())
+                                        && !p.version.is_empty()
+                                })
+                            {
+                                copy.version.clone_from(&old_copy.version);
+                            }
+                        }
+                    }
                     if row.local != local {
                         row.local = local;
                         row.status = row.local_status();
+                        row.refresh_diagnosis(cfg);
+                    } else if matches!(row.local, Ok(Detection::Conflict(_)))
+                        && row.diagnosis.is_none()
+                    {
+                        row.refresh_diagnosis(cfg);
                     }
                     row
                 } else {
                     let mut row = UpdateRow {
                         target,
                         local,
+                        diagnosis: None,
                         status: Status::Pending,
                         release: None,
                         artifact: None,
                     };
                     row.status = row.local_status();
+                    row.refresh_diagnosis(cfg);
                     row
                 }
             })
@@ -5130,6 +5188,12 @@ enum UpdateEvent {
     Completed(Vec<Batch>),
     ConfirmationFailed(Vec<Batch>, String),
     Verified(LocalCatalog, HashMap<String, Option<PathBuf>>),
+    Cleaned {
+        target_id: String,
+        outcome: CleanOutcome,
+        catalog: LocalCatalog,
+        resolved: HashMap<String, Option<PathBuf>>,
+    },
     Failed(String),
 }
 
@@ -5306,6 +5370,7 @@ impl BoxManagerApp {
                     self.updates.progress = progress;
                 }
                 UpdateEvent::Failed(error) => {
+                    let was_cleaning = self.updates.phase == UpdatePhase::Cleaning;
                     self.updates.phase = if self.updates.phase == UpdatePhase::Verifying {
                         UpdatePhase::DeploymentUnknown
                     } else {
@@ -5313,6 +5378,50 @@ impl BoxManagerApp {
                     };
                     self.updates.result = error.clone();
                     self.status_text = error;
+                    if was_cleaning {
+                        self.spawn_refresh(ctx, false);
+                    }
+                }
+                UpdateEvent::Cleaned {
+                    target_id,
+                    outcome,
+                    catalog,
+                    resolved,
+                } => {
+                    self.updates.phase = UpdatePhase::Idle;
+                    self.updates.progress = None;
+                    self.resolved_target_exes = resolved;
+                    self.updates.merge_catalog(catalog, &self.cfg);
+                    let display = self
+                        .updates
+                        .rows
+                        .iter()
+                        .find(|r| r.target.id() == target_id)
+                        .map_or_else(|| target_id.clone(), |r| r.target.display_name());
+                    let msg = match &outcome.after {
+                        Detection::Single(kept) => {
+                            let ver = if kept.version.is_empty() {
+                                kept.exe_path.display().to_string()
+                            } else {
+                                kept.version.clone()
+                            };
+                            format!(
+                                "已清理 {} 份非官方/冗余副本，{display} 已恢复为单一官方副本（{ver}）。",
+                                outcome.removed.len()
+                            )
+                        }
+                        Detection::Conflict(rest) => format!(
+                            "已清理 {} 份副本，{display} 仍余 {} 份副本待确认。",
+                            outcome.removed.len(),
+                            rest.len()
+                        ),
+                        Detection::Missing => format!(
+                            "已清理 {} 份副本，请重新检查 {display} 的本地安装状态。",
+                            outcome.removed.len()
+                        ),
+                    };
+                    self.updates.result.clone_from(&msg);
+                    self.status_text = msg;
                 }
                 UpdateEvent::Verified(catalog, resolved) => {
                     let verified = self.config_epoch == self.updates.epoch
@@ -5424,7 +5533,7 @@ impl BoxManagerApp {
                     .iter_mut()
                     .find(|r| same_target(&r.target, entry.target()))
             {
-                row.merge_entry(entry);
+                row.merge_entry(entry, &self.cfg);
             }
         }
         let summary = format!("成功 {success} · 跳过 {skipped} · 拦截 {blocked} · 失败 {failed}");
@@ -5474,6 +5583,42 @@ impl BoxManagerApp {
                 updater::probe_catalog(&cfg),
                 collect_resolved_target_exes(&cfg),
             ))
+        });
+    }
+
+    fn start_clean_duplicates(
+        &mut self,
+        ctx: &egui::Context,
+        target_id: String,
+        remove_paths: Vec<PathBuf>,
+    ) {
+        if remove_paths.is_empty()
+            || self.updates.phase != UpdatePhase::Idle
+            || self.deployment_blocker().is_some()
+        {
+            return;
+        }
+        self.update_job_id += 1;
+        self.updates.epoch = self.config_epoch;
+        self.updates.current.clone_from(&target_id);
+        self.updates.cancel = Arc::new(AtomicBool::new(false));
+        self.updates.result.clear();
+        self.updates.scroll_to_top = true;
+        let cfg = self.cfg.clone();
+        let cancel = self.updates.cancel.clone();
+        self.spawn_update_worker(ctx, UpdatePhase::Cleaning, move |_| {
+            let outcome = updater::clean_duplicate_copies(&cfg, &target_id, &remove_paths, &cancel)?;
+            let mut catalog = updater::probe_catalog(&cfg);
+            if let Some((_, local)) = catalog.iter_mut().find(|(t, _)| t.id() == target_id) {
+                *local = Ok(outcome.after.clone());
+            }
+            let resolved = collect_resolved_target_exes(&cfg);
+            Ok(UpdateEvent::Cleaned {
+                target_id,
+                outcome,
+                catalog,
+                resolved,
+            })
         });
     }
 }
@@ -5751,7 +5896,20 @@ enum RowCommand {
     Delete,
     Trust,
     Reveal(PathBuf),
+    ResolveConflict,
+    RequestCleanConflict(Vec<PathBuf>),
     Details,
+}
+
+fn copy_role_badge(copy: &CopyDiagnosis) -> (&'static str, Tint) {
+    match copy.role {
+        CopyRole::OfficialCanonical => ("官方路径 · 推荐保留", RUNNING),
+        CopyRole::RemovableDuplicate => match copy.cleanup {
+            Some(CleanupMethod::DeletePortableFile) => ("非官方旧路径 · 建议清理", WARNING),
+            _ => ("冗余副本 · 建议清理", WARNING),
+        },
+        CopyRole::ManualReview => ("需人工核对", NEUTRAL),
+    }
 }
 
 fn short_label(ui: &mut egui::Ui, text: &str, color: Color32) {
@@ -5811,8 +5969,9 @@ impl UpdateRow {
         }
     }
 
-    fn details(&self, ui: &mut egui::Ui) {
+    fn details(&self, ui: &mut egui::Ui, deploy: bool) -> Option<RowCommand> {
         use updater::InstallKind::*;
+        let mut detail_cmd = None;
         if let Some(s) = self.target.custom_spec() {
             let source = s
                 .package
@@ -5838,22 +5997,140 @@ impl UpdateRow {
                 ui.label(format!("安装方式  {installer:?}"));
             }
         }
+        let kind_label = |kind: &updater::InstallKind| match kind {
+            Native => "原生安装",
+            NpmGlobal { .. } => "npm",
+            Winget { .. } => "WinGet",
+            Msix { .. } => "MSIX",
+            Portable => "Portable",
+        };
         let install = |ui: &mut egui::Ui, l: &updater::LocalInstall| {
-            let kind = match l.kind {
-                Native => "原生安装",
-                NpmGlobal { .. } => "npm",
-                Winget { .. } => "WinGet",
-                Msix { .. } => "MSIX",
-                Portable => "Portable",
+            let ver = if l.version.is_empty() {
+                "版本待检查"
+            } else {
+                &l.version
             };
-            ui.label(format!("{kind} · {:?} · {}", l.scope, l.version));
+            ui.label(format!("{} · {:?} · {ver}", kind_label(&l.kind), l.scope));
             ui.label(format!("本地路径  {}", l.exe_path.display()));
         };
         match &self.local {
             Ok(Detection::Single(l)) => install(ui, l),
             Ok(Detection::Conflict(copies)) => {
-                for l in copies {
-                    install(ui, l);
+                if let Some(diag) = &self.diagnosis {
+                    warning_banner(
+                        ui,
+                        WARNING,
+                        &format!("冲突原因：{}\n官方路径：{}", diag.cause, diag.official_path_guide),
+                    );
+                    if diag.can_auto_clean() {
+                        let removable: Vec<PathBuf> = diag
+                            .removable_copies()
+                            .into_iter()
+                            .map(|c| c.install.exe_path.clone())
+                            .collect();
+                        ui.horizontal(|ui| {
+                            if ui_btn_compact(
+                                ui,
+                                "一键清理非官方旧副本",
+                                BtnVariant::Warning,
+                                deploy,
+                            )
+                            .clicked()
+                            {
+                                detail_cmd = Some(RowCommand::RequestCleanConflict(removable.clone()));
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "保留官方副本，安全清理 {} 份冗余副本（弹窗确认后执行）",
+                                    removable.len()
+                                ))
+                                .small()
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                    }
+                    for (idx, copy) in diag.copies.iter().enumerate() {
+                        ui.push_id(("conflict-copy", idx), |ui| {
+                            egui::Frame::NONE
+                                .fill(BG_ELEVATED)
+                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                .corner_radius(6)
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let ver = if copy.install.version.is_empty() {
+                                        "版本待检查"
+                                    } else {
+                                        &copy.install.version
+                                    };
+                                    ui.horizontal(|ui| {
+                                        let (role_text, role_tint) = copy_role_badge(copy);
+                                        pill_badge(ui, role_text, role_tint);
+                                        if copy.active_in_path {
+                                            pill_badge(ui, "PATH 生效", RUNNING);
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} · {:?} · {ver}",
+                                                kind_label(&copy.install.kind),
+                                                copy.install.scope
+                                            ))
+                                            .small()
+                                            .color(TEXT_SECONDARY),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui_btn_compact(
+                                                    ui,
+                                                    "打开目录",
+                                                    BtnVariant::Ghost,
+                                                    true,
+                                                )
+                                                .clicked()
+                                                {
+                                                    detail_cmd = Some(RowCommand::Reveal(
+                                                        copy.install.exe_path.clone(),
+                                                    ));
+                                                }
+                                                if copy.role != CopyRole::OfficialCanonical
+                                                    && copy
+                                                        .cleanup
+                                                        .as_ref()
+                                                        .is_some_and(CleanupMethod::is_automated)
+                                                    && ui_btn_compact(
+                                                        ui,
+                                                        "清理此副本…",
+                                                        BtnVariant::DangerSubtle,
+                                                        deploy,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    detail_cmd =
+                                                        Some(RowCommand::RequestCleanConflict(vec![
+                                                            copy.install.exe_path.clone(),
+                                                        ]));
+                                                }
+                                            },
+                                        );
+                                    });
+                                    short_label(
+                                        ui,
+                                        &format!("路径  {}", copy.install.exe_path.display()),
+                                        TEXT_PRIMARY,
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(&copy.reason)
+                                            .small()
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                        });
+                    }
+                } else {
+                    for l in copies {
+                        install(ui, l);
+                    }
                 }
             }
             Ok(Detection::Missing) => {
@@ -5894,6 +6171,7 @@ impl UpdateRow {
         {
             ui.label(format!("发布摘要  {}", r.notes));
         }
+        detail_cmd
     }
 
     fn show(
@@ -5957,6 +6235,11 @@ impl UpdateRow {
                         command = Some(RowCommand::Trust);
                     }
                 } else if !self.target.needs_trust() {
+                    if self.status == Status::InstallConflict
+                        && ui_btn_compact(ui, "解决冲突", BtnVariant::Warning, true).clicked()
+                    {
+                        command = Some(RowCommand::ResolveConflict);
+                    }
                     if can_update
                         && ui_btn_compact(ui, "更新", BtnVariant::Primary, deploy).clicked()
                     {
@@ -5984,7 +6267,9 @@ impl UpdateRow {
         });
         if expanded {
             tray(ui, |ui| {
-                self.details(ui);
+                if let Some(detail_cmd) = self.details(ui, deploy) {
+                    command = Some(detail_cmd);
+                }
                 ui.horizontal(|ui| {
                     if ui_btn_compact(
                         ui,
@@ -6032,6 +6317,82 @@ impl BoxManagerApp {
         match command {
             RowCommand::Details => {
                 self.updates.expanded = (self.updates.expanded.as_ref() != Some(&id)).then_some(id);
+            }
+            RowCommand::ResolveConflict => {
+                self.updates.expanded = Some(id.clone());
+                let missing_version = self
+                    .updates
+                    .rows
+                    .iter()
+                    .find(|r| r.target.id() == id)
+                    .is_some_and(|r| {
+                        matches!(
+                            &r.local,
+                            Ok(Detection::Conflict(copies))
+                                if copies.iter().any(|c| c.version.is_empty())
+                        )
+                    });
+                if missing_version
+                    && self.updates.phase == UpdatePhase::Idle
+                    && self.update_blocker().is_none()
+                {
+                    self.start_update(ctx, Action::Check, vec![id]);
+                }
+            }
+            RowCommand::RequestCleanConflict(paths) => {
+                if self.updates.phase != UpdatePhase::Idle || self.deployment_blocker().is_some() {
+                    return;
+                }
+                let Some(row) = self.updates.rows.iter().find(|r| r.target.id() == id) else {
+                    return;
+                };
+                let Ok(Detection::Conflict(copies)) = &row.local else {
+                    return;
+                };
+                let diag = row
+                    .diagnosis
+                    .clone()
+                    .unwrap_or_else(|| updater::diagnose_conflict(&self.cfg, &row.target, copies));
+                let target_set: std::collections::HashSet<String> = paths
+                    .iter()
+                    .map(|p| {
+                        p.to_string_lossy()
+                            .replace('/', r"\")
+                            .trim_end_matches('\\')
+                            .to_ascii_lowercase()
+                    })
+                    .collect();
+                let mut keep_paths = Vec::new();
+                let mut remove_items = Vec::new();
+                for c in &diag.copies {
+                    let key = c
+                        .install
+                        .exe_path
+                        .to_string_lossy()
+                        .replace('/', r"\")
+                        .trim_end_matches('\\')
+                        .to_ascii_lowercase();
+                    if target_set.contains(&key) {
+                        if c.role != CopyRole::OfficialCanonical
+                            && let Some(method) = c.cleanup.as_ref().filter(|m| m.is_automated())
+                        {
+                            remove_items.push((c.install.exe_path.clone(), method.describe()));
+                        }
+                    } else {
+                        keep_paths.push(c.install.exe_path.clone());
+                    }
+                }
+                if remove_items.is_empty() || keep_paths.is_empty() {
+                    self.status_text = "安全保护：至少必须保留 1 份有效副本且仅可清理非官方冗余副本。".into();
+                    return;
+                }
+                self.modal = ModalState::ConfirmCleanDuplicateCopies {
+                    target_id: id,
+                    target_name: row.target.display_name(),
+                    official_guide: diag.official_path_guide,
+                    keep_paths,
+                    remove_items,
+                };
             }
             RowCommand::Run(action) => self.start_update(ctx, action, vec![id]),
             RowCommand::Reveal(path) => {
@@ -6125,6 +6486,7 @@ impl BoxManagerApp {
             UpdatePhase::Preparing(_) => "正在准备",
             UpdatePhase::Closing(_) => "正在关闭冲突进程",
             UpdatePhase::Deploying => "正在部署",
+            UpdatePhase::Cleaning => "正在清理冗余副本",
             UpdatePhase::DeploymentUnknown => "部署结果未知",
             UpdatePhase::Verifying => "正在核验本地状态",
         };
@@ -6383,6 +6745,66 @@ impl BoxManagerApp {
             }
         }
     }
+
+    fn clean_duplicate_copies_modal(
+        &mut self,
+        ctx: &egui::Context,
+        target_id: String,
+        target_name: String,
+        official_guide: String,
+        keep_paths: Vec<PathBuf>,
+        remove_items: Vec<(PathBuf, String)>,
+    ) {
+        let mut confirmed = false;
+        let mut cancel = false;
+        let blocker = self.deployment_blocker();
+        if blocker.is_none() {
+            let modal = egui::Modal::new(egui::Id::new("clean-duplicate-copies")).show(ctx, |ui| {
+                ui.set_width(500.0);
+                section_title(
+                    ui,
+                    &format!("确认清理 {target_name} 的冗余副本"),
+                    &official_guide,
+                );
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        tray(ui, |ui| {
+                            ui.strong("将保留的副本");
+                            for path in &keep_paths {
+                                short_label(ui, &path.display().to_string(), RUNNING.text);
+                            }
+                        });
+                        tray(ui, |ui| {
+                            ui.strong("即将删除 / 卸载的副本");
+                            for (path, desc) in &remove_items {
+                                short_label(ui, &path.display().to_string(), WARNING_TEXT);
+                                ui.label(egui::RichText::new(desc).small().color(TEXT_MUTED));
+                            }
+                        });
+                    });
+                warning_banner(
+                    ui,
+                    WARNING,
+                    "执行前将再次核验至少保留 1 份有效副本且待清理程序未在运行；不会触碰保留副本与共享目录。",
+                );
+                ui.horizontal(|ui| {
+                    cancel = ui_btn(ui, "取消", BtnVariant::Secondary).clicked();
+                    confirmed = ui_btn(ui, "确认清理", BtnVariant::Danger).clicked();
+                });
+            });
+            cancel |= modal.should_close();
+        }
+        if confirmed || cancel || blocker.is_some() {
+            self.modal = ModalState::None;
+            if confirmed && !cancel && blocker.is_none() {
+                let paths = remove_items.into_iter().map(|(p, _)| p).collect();
+                self.start_clean_duplicates(ctx, target_id, paths);
+            } else if let Some(reason) = blocker {
+                self.status_text = reason.into();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6496,6 +6918,7 @@ mod ui_tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             ..Default::default()
         };
+        let _ = ctx.run(input.clone(), |ctx| app.render(ctx));
         let _ = ctx.run(input.clone(), |ctx| app.render(ctx));
         if scroll > 0.0 {
             let mut wheel = input.clone();
@@ -7308,6 +7731,7 @@ mod ui_tests {
             UpdatePhase::Closing(Confirmation::Graceful),
             UpdatePhase::Closing(Confirmation::ForceAfterTimeout),
             UpdatePhase::Deploying,
+            UpdatePhase::Cleaning,
             UpdatePhase::DeploymentUnknown,
             UpdatePhase::Verifying,
         ] {
@@ -7469,6 +7893,7 @@ mod ui_tests {
             ..Default::default()
         };
         let _ = ctx.run(input.clone(), |ctx| app.render(ctx));
+        let _ = ctx.run(input.clone(), |ctx| app.render(ctx));
         for pressed in [true, false] {
             let mut frame = input.clone();
             frame.events = vec![
@@ -7527,6 +7952,111 @@ mod ui_tests {
             click(&mut app, size, "取消");
             assert!(app.updates.cancel.load(Ordering::Relaxed));
             assert!(app.poll_due());
+        }
+    }
+
+    #[test]
+    fn conflict_diagnosis_and_cleanup_modal_render_cleanly_at_both_sizes() {
+        for size in WINDOW_SIZES {
+            let mut app = updates_app();
+            app.cfg.user_home = r"C:\Users\cc".into();
+            let official = updater::LocalInstall {
+                exe_path: PathBuf::from(r"C:\Users\cc\AppData\Local\agy\bin\agy.exe"),
+                install_dir: PathBuf::from(r"C:\Users\cc\AppData\Local\agy\bin"),
+                version: "1.5.31".into(),
+                kind: updater::InstallKind::Portable,
+                scope: updater::InstallScope::User,
+            };
+            let legacy = updater::LocalInstall {
+                exe_path: PathBuf::from(r"C:\Users\cc\.gemini\bin\agy.exe"),
+                install_dir: PathBuf::from(r"C:\Users\cc\.gemini\bin"),
+                version: "1.5.24".into(),
+                kind: updater::InstallKind::Portable,
+                scope: updater::InstallScope::User,
+            };
+            let mut local_cat = catalog(&app.cfg);
+            local_cat
+                .iter_mut()
+                .find(|(t, _)| t.id() == "agy_cli")
+                .unwrap()
+                .1 = Ok(Detection::Conflict(vec![legacy.clone(), official.clone()]));
+            app.updates.merge_catalog(local_cat, &app.cfg);
+
+            let rows = labels(&mut app, size);
+            separate(
+                &rows,
+                &["Antigravity CLI (agy)", "多副本冲突", "副本冲突", "解决冲突"],
+                size,
+            );
+
+            let rows = click(&mut app, size, "解决冲突");
+            assert_eq!(app.updates.expanded.as_deref(), Some("agy_cli"));
+            separate(
+                &rows,
+                &[
+                    "一键清理非官方旧副本",
+                    "官方路径 · 推荐保留",
+                    "非官方旧路径 · 建议清理",
+                    "清理此副本…",
+                ],
+                size,
+            );
+
+            let rows = click(&mut app, size, "一键清理非官方旧副本");
+            assert!(matches!(
+                app.modal,
+                ModalState::ConfirmCleanDuplicateCopies { .. }
+            ));
+            separate(
+                &rows,
+                &[
+                    "确认清理 Antigravity CLI (agy) 的冗余副本",
+                    "将保留的副本",
+                    "即将删除 / 卸载的副本",
+                    "取消",
+                    "确认清理",
+                ],
+                size,
+            );
+
+            click(&mut app, size, "取消");
+            assert!(matches!(app.modal, ModalState::None));
+
+            // Simulate background completion of cleaning the legacy copy.
+            app.updates.phase = UpdatePhase::Cleaning;
+            assert!(app.is_config_locked());
+            let mut after_cat = catalog(&app.cfg);
+            after_cat
+                .iter_mut()
+                .find(|(t, _)| t.id() == "agy_cli")
+                .unwrap()
+                .1 = Ok(Detection::Single(official.clone()));
+            app.update_tx
+                .send((
+                    app.update_job_id,
+                    UpdateEvent::Cleaned {
+                        target_id: "agy_cli".into(),
+                        outcome: CleanOutcome {
+                            removed: vec![legacy.exe_path],
+                            after: Detection::Single(official),
+                        },
+                        catalog: after_cat,
+                        resolved: HashMap::new(),
+                    },
+                ))
+                .unwrap();
+            app.drain_update_events(&egui::Context::default());
+            assert_eq!(app.updates.phase, UpdatePhase::Idle);
+            assert!(!app.is_config_locked());
+            assert!(app.status_text.contains("已清理 1 份"));
+            let agy_row = app
+                .updates
+                .rows
+                .iter()
+                .find(|r| r.target.id() == "agy_cli")
+                .unwrap();
+            assert!(matches!(agy_row.local, Ok(Detection::Single(_))));
+            assert!(agy_row.diagnosis.is_none());
         }
     }
 }

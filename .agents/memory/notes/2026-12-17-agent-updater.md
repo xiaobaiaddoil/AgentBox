@@ -19,3 +19,8 @@
    - 冲突进程按 `(PID, 创建时间, 完整映像路径)` + 严格 Sandboxie `/listpids` 归属匹配，绝不按 `node.exe` / `powershell.exe` 名称误杀或整箱终止；采用先 `WM_CLOSE` 优雅退出、超时后再由用户二次确认强制终止的两阶段弹窗。
    - 检查/下载不占用 `is_busy` 或 `ModalState`，保证 1.5s 轮询与 Codex 登录轮询持续运行；进入冲突确认/关闭/部署/`DeploymentUnknown` 时纳入 `is_config_locked()` 反向写锁，并与登录状态、沙盒内/管理员/配置损坏/INI 异常双向互锁。
    - `customUpdaterItems` 采用逐条容错反序列化包装，单条损坏绝不触发全局 `AppConfig::load_error` 锁死，并保留原始 JSON 供用户查看或移除。
+
+5. **多副本冲突根因诊断与按官方路径安全清理（零配置污染）**：
+   - 明确不采用 `updaterPinnedPaths` 人工钉死路径或额外隔离区绕过冲突，而是通过 `updater::diagnose_conflict` 自动分析冲突根因并对照各工具官方标准路径、`PATH` 优先级与 Windows Uninstall 注册表（`InstallLocation` / `UninstallString`）。
+   - 典型案例：`agy_cli` 官方已迁移至 `%LocalAppData%\agy\bin\agy.exe`，迁移前残留的 `%UserProfile%\.gemini\bin\agy.exe` 标记为可清理旧副本；`npm` 多 prefix 保留当前 `PATH` 生效副本并对被遮蔽副本调用验签后的 `node.exe + npm-cli.js uninstall --global --prefix`；`WinGet` 冗余副本调用验签后的 `winget.exe uninstall`；`Native` 多文件安装目录或系统级副本绝不暴力删目录，仅引导打开目录/系统卸载。
+   - 清理动作必须经独立确认弹窗展示保留与待删路径，并在 `UpdatePhase::Cleaning`（纳入 `is_config_locked()` 并复用全局 `DEPLOYMENT` 互斥锁）下执行；后端强制守卫：至少保留 1 份有效副本、拒绝删除官方推荐副本、先检运行中冲突进程、便携删除走独占句柄（`share_mode = 0`）+ 祖先目录防重解析点 + 硬链接（`nNumberOfLinks == 1`）拦截。

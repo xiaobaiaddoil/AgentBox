@@ -1520,7 +1520,32 @@ pub fn is_antigravity_wincred_target(target: &str) -> bool {
             || lower.contains("jetski"))
 }
 
-pub fn tombstone_antigravity_wincred_with_guard(in_sandbox: bool) -> Result<Vec<String>, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AntigravityIsolation {
+    Full,
+    UnifiedOnly,
+}
+
+impl AntigravityIsolation {
+    fn targets(self) -> &'static [&'static str] {
+        const UNIFIED: &str = "gemini:antigravity-unified";
+        match self {
+            Self::Full => &[
+                "gemini:antigravity",
+                UNIFIED,
+                "gemini:antigravity-cli",
+                "gemini:antigravity-ide",
+                "antigravity",
+            ],
+            Self::UnifiedOnly => &[UNIFIED],
+        }
+    }
+}
+
+pub fn tombstone_antigravity_wincred_with_guard(
+    in_sandbox: bool,
+    scope: AntigravityIsolation,
+) -> Result<Vec<String>, String> {
     if !in_sandbox {
         return Err(
             "安全保护：clear-antigravity-wincred-in-box 仅允许在沙盒内部执行，已拒绝修改宿主机凭据管理器。"
@@ -1531,36 +1556,36 @@ pub fn tombstone_antigravity_wincred_with_guard(in_sandbox: bool) -> Result<Vec<
     const ERROR_NOT_FOUND: u32 = 1168;
     let mut candidates: Vec<String> = Vec::new();
     let mut errors = Vec::new();
-    unsafe {
-        let mut count: u32 = 0;
-        let mut creds_ptr: *mut *mut CredentialW = ptr::null_mut();
-        if CredEnumerateW(ptr::null(), 0, &mut count, &mut creds_ptr) != 0
-            && !creds_ptr.is_null()
-        {
-            for i in 0..count as usize {
-                let cred = *creds_ptr.add(i);
-                if !cred.is_null()
-                    && (*cred).cred_type == CRED_TYPE_GENERIC
-                    && !(*cred).target_name.is_null()
-                {
-                    let name = wide_ptr_to_string((*cred).target_name);
-                    if is_antigravity_wincred_target(&name) {
-                        candidates.push(name);
+    if scope == AntigravityIsolation::Full {
+        unsafe {
+            let mut count: u32 = 0;
+            let mut creds_ptr: *mut *mut CredentialW = ptr::null_mut();
+            if CredEnumerateW(ptr::null(), 0, &mut count, &mut creds_ptr) != 0
+                && !creds_ptr.is_null()
+            {
+                for i in 0..count as usize {
+                    let cred = *creds_ptr.add(i);
+                    if !cred.is_null()
+                        && (*cred).cred_type == CRED_TYPE_GENERIC
+                        && !(*cred).target_name.is_null()
+                    {
+                        let name = wide_ptr_to_string((*cred).target_name);
+                        if is_antigravity_wincred_target(&name) {
+                            candidates.push(name);
+                        }
                     }
                 }
-            }
-            CredFree(creds_ptr as *mut std::ffi::c_void);
-        } else {
-            let err = GetLastError();
-            if err != ERROR_NOT_FOUND {
-                errors.push(format!("CredEnumerateW (code={err})"));
+                CredFree(creds_ptr as *mut std::ffi::c_void);
+            } else {
+                let err = GetLastError();
+                if err != ERROR_NOT_FOUND {
+                    errors.push(format!("CredEnumerateW (code={err})"));
+                }
             }
         }
     }
 
-    for canonical in ["gemini:antigravity", "gemini:antigravity-cli", "antigravity"] {
-        candidates.push(canonical.to_string());
-    }
+    candidates.extend(scope.targets().iter().map(|s| s.to_string()));
 
     let mut seen = std::collections::HashSet::new();
     let mut deleted = Vec::new();
@@ -1587,8 +1612,8 @@ pub fn tombstone_antigravity_wincred_with_guard(in_sandbox: bool) -> Result<Vec<
     Ok(deleted)
 }
 
-pub fn tombstone_antigravity_wincred_in_sandbox() -> Result<Vec<String>, String> {
-    tombstone_antigravity_wincred_with_guard(is_in_sandbox())
+pub fn tombstone_antigravity_wincred_in_sandbox(scope: AntigravityIsolation) -> Result<Vec<String>, String> {
+    tombstone_antigravity_wincred_with_guard(is_in_sandbox(), scope)
 }
 
 pub fn is_openai_wincred_target(target: &str) -> bool {
@@ -2008,9 +2033,114 @@ pub fn winget_identity(dir: &Path) -> Option<String> {
     None
 }
 
+fn uninstall_string_dir(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    let exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next()?
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        let mut search = 0;
+        let mut found = None;
+        while let Some(rel) = lower[search..].find(".exe") {
+            let end = search + rel + 4;
+            if trimmed[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace())
+            {
+                found = Some(&trimmed[..end]);
+                break;
+            }
+            search = end;
+        }
+        found?
+    };
+    Path::new(exe.trim()).parent().map(Path::to_path_buf)
+}
+
+fn uninstall_entry_matches_dir(
+    install_location: Option<&str>,
+    uninstall_string: Option<&str>,
+    dir: &Path,
+) -> bool {
+    let target = dir.to_string_lossy();
+    let target = target.trim().trim_end_matches('\\');
+    if target.is_empty() {
+        return false;
+    }
+    if install_location
+        .is_some_and(|s| s.trim().trim_matches('"').trim_end_matches('\\').eq_ignore_ascii_case(target))
+    {
+        return true;
+    }
+    uninstall_string
+        .and_then(uninstall_string_dir)
+        .is_some_and(|parent| {
+            parent
+                .to_string_lossy()
+                .trim_end_matches('\\')
+                .eq_ignore_ascii_case(target)
+        })
+}
+
+/// Checks whether `dir` is registered as an official installation directory under Windows
+/// Uninstall registry keys (`InstallLocation` or `UninstallString` executable parent).
+pub fn is_registered_uninstall_dir(dir: &Path) -> bool {
+    let base = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+    let wide = to_wide(base);
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        unsafe {
+            let mut key = ptr::null_mut();
+            if RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+                continue;
+            }
+            let mut matched = false;
+            for i in 0.. {
+                let mut buf = [0u16; 256];
+                let mut len = buf.len() as u32;
+                if RegEnumKeyExW(
+                    key,
+                    i,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ) != 0
+                {
+                    break;
+                }
+                let sub = format!(r"{base}\{}", String::from_utf16_lossy(&buf[..len as usize]));
+                let loc = read_reg_named_str_raw(root, &sub, Some("InstallLocation"));
+                let unins = read_reg_named_str_raw(root, &sub, Some("UninstallString"));
+                if uninstall_entry_matches_dir(loc.as_deref(), unins.as_deref(), dir) {
+                    matched = true;
+                    break;
+                }
+            }
+            RegCloseKey(key);
+            if matched {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_legacy_upgrade_only_targets_unified() {
+        let full = AntigravityIsolation::Full.targets();
+        assert_eq!(full, &["gemini:antigravity", "gemini:antigravity-unified",
+            "gemini:antigravity-cli", "gemini:antigravity-ide", "antigravity"]);
+        assert!(full.iter().all(|s| is_antigravity_wincred_target(s)));
+        assert_eq!(AntigravityIsolation::UnifiedOnly.targets(), &["gemini:antigravity-unified"]);
+        assert!(tombstone_antigravity_wincred_with_guard(false, AntigravityIsolation::UnifiedOnly).is_err());
+    }
 
     #[test]
     fn updater_process_identity_includes_creation_time_and_full_path() {
@@ -2018,6 +2148,30 @@ mod tests {
         assert_ne!(original, ProcessIdentity { creation_time: 6, ..original.clone() });
         assert_ne!(original, ProcessIdentity { image_path: r"D:\two\a.exe".into(), ..original.clone() });
         assert_ne!(original, ProcessIdentity { pid: 43, ..original.clone() });
+    }
+
+    #[test]
+    fn uninstall_entry_matches_install_location_and_nsis_uninstall_string() {
+        assert!(uninstall_entry_matches_dir(
+            Some(r"D:\Program Files\Antigravity IDE\"),
+            None,
+            Path::new(r"d:\program files\antigravity ide"),
+        ));
+        assert!(uninstall_entry_matches_dir(
+            None,
+            Some(r#""C:\Users\cc\AppData\Local\Programs\antigravity\Uninstall Antigravity.exe" /currentuser"#),
+            Path::new(r"C:\Users\cc\AppData\Local\Programs\antigravity"),
+        ));
+        assert!(uninstall_entry_matches_dir(
+            None,
+            Some(r"D:\Apps\My.App\unins000.exe /SILENT"),
+            Path::new(r"D:\Apps\My.App"),
+        ));
+        assert!(!uninstall_entry_matches_dir(
+            None,
+            Some("winget uninstall --product-code Anthropic.ClaudeCode"),
+            Path::new(r"C:\Users\cc\AppData\Local\Programs\antigravity"),
+        ));
     }
 
     #[test]

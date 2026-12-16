@@ -202,7 +202,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::agents::{self, BUILTIN_PRESETS, TargetKind};
 use crate::config::AppConfig;
-use crate::winapi;
+use crate::winapi::{self, AntigravityIsolation};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TargetRunState {
@@ -560,6 +560,15 @@ pub fn required_open_paths(cfg: &AppConfig) -> Vec<String> {
     list
 }
 
+const PSTORE_PATH: &str = r"%SystemRoot%\SbiePst.dat*";
+const CREDENTIAL_PATHS: &[&str] = &[
+    PSTORE_PATH,
+    r"%LocalAppData%\Microsoft\Credentials",
+    r"%AppData%\Microsoft\Credentials",
+    r"%LocalAppData%\Microsoft\Vault",
+    r"%AppData%\Microsoft\Vault",
+];
+
 pub fn required_write_paths(cfg: &AppConfig) -> Vec<String> {
     let u = cfg.user_home.trim_end_matches('\\');
     let home_safe = !u.is_empty() && !u.chars().any(|c| c.is_control());
@@ -583,11 +592,9 @@ pub fn required_write_paths(cfg: &AppConfig) -> Vec<String> {
         }
     }
 
-    // Always isolate OS Credential Manager & Windows Web Vault directories across managed boxes
-    push_unique(r"%LocalAppData%\Microsoft\Credentials".to_string());
-    push_unique(r"%AppData%\Microsoft\Credentials".to_string());
-    push_unique(r"%LocalAppData%\Microsoft\Vault".to_string());
-    push_unique(r"%AppData%\Microsoft\Vault".to_string());
+    for path in CREDENTIAL_PATHS {
+        push_unique((*path).to_string());
+    }
 
     list
 }
@@ -616,6 +623,13 @@ fn conflicting_rule_keys(
         keys.insert(normalize_rule_key(&format!("WriteFilePath={p}")));
     }
     for p in req_write {
+        if let Some(base) = p.strip_suffix('*')
+            && !base.contains('*')
+            && !base.ends_with('.')
+        {
+            keys.insert(normalize_rule_key(&format!("OpenFilePath={base}")));
+            keys.insert(normalize_rule_key(&format!("OpenPipePath={base}")));
+        }
         keys.insert(normalize_rule_key(&format!("OpenFilePath={p}")));
         keys.insert(normalize_rule_key(&format!("OpenPipePath={p}")));
     }
@@ -1017,6 +1031,15 @@ fn stale_managed_rule_keys_with_ini(
     let u = cfg.user_home.trim_end_matches('\\');
     let enabled_ids: HashSet<&str> = enabled_presets(cfg).into_iter().map(|p| p.id).collect();
     for preset in BUILTIN_PRESETS {
+        // Retire only the old exact file paths replaced by atomic-write patterns.
+        for rel in preset.isolated_user_rel_paths {
+            if let Some(old) = rel.strip_suffix('*')
+                && !old.contains('*')
+                && !old.ends_with('.')
+            {
+                insert_if_inactive(format!(r"WriteFilePath={u}\{old}"));
+            }
+        }
         if enabled_ids.contains(preset.id) {
             continue;
         }
@@ -1773,7 +1796,8 @@ fn find_open_credentials_in_templates(lines: &[String], seed_sections: &[&str]) 
     None
 }
 
-pub fn check_open_credentials_error(cfg: &AppConfig, box_name: &str) -> Option<String> {
+#[cfg(test)]
+fn check_open_credentials_error(cfg: &AppConfig, box_name: &str) -> Option<String> {
     let lines = match read_ini_lines_auto(&cfg.ini_path()) {
         Ok(l) => l,
         Err(e) => {
@@ -1782,9 +1806,13 @@ pub fn check_open_credentials_error(cfg: &AppConfig, box_name: &str) -> Option<S
             ));
         }
     };
-    let in_global = section_has_open_credentials(&lines, "GlobalSettings");
-    let in_box = section_has_open_credentials(&lines, box_name);
-    let in_template = find_open_credentials_in_templates(&lines, &["GlobalSettings", box_name]);
+    open_credentials_error(&lines, box_name)
+}
+
+fn open_credentials_error(lines: &[String], box_name: &str) -> Option<String> {
+    let in_global = section_has_open_credentials(lines, "GlobalSettings");
+    let in_box = section_has_open_credentials(lines, box_name);
+    let in_template = find_open_credentials_in_templates(lines, &["GlobalSettings", box_name]);
     if let Some(tpl_sec) = in_template {
         return Some(format!(
             "安全保护：沙盒 [{box_name}] 引用的模板段 [{tpl_sec}] 配置了 OpenCredentials，沙盒内 CredDeleteW 会透传删除宿主机凭据！请手动检查并移除 [{tpl_sec}] 中的 OpenCredentials 后重试。"
@@ -1860,6 +1888,13 @@ fn expand_sandboxie_path_for_check(raw_val: &str, u_norm: &str) -> String {
         .to_ascii_lowercase();
     let appdata = format!(r"{u_norm}\appdata\roaming");
     let local_appdata = format!(r"{u_norm}\appdata\local");
+    let windows = std::env::var("SystemRoot")
+        .unwrap_or_else(|_| r"C:\Windows".into())
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    s = s.replace("%systemroot%", &windows).replace("%windir%", &windows);
     s = s.replace("%userprofile%", u_norm);
     s = s.replace("%appdata%", &appdata);
     s = s.replace("%localappdata%", &local_appdata);
@@ -1943,31 +1978,45 @@ fn open_file_path_conflicts_with_gpt_auth(open_val_norm: &str, u_norm: &str) -> 
     false
 }
 
-/// Fail-Closed preflight check before running GPT/Codex desktop/CLI or in-sandbox auth tombstoning.
-/// Verifies that OpenCredentials is NOT enabled, required GPT WriteFilePath isolation rules ARE present
-/// on `[box_name]`, and no inherited OpenFilePath exposes GPT/Codex auth or desktop session paths to host.
+fn overlaps_isolated_path(rule: &str, target: &str) -> bool {
+    let rule = rule.trim_start_matches('|').trim_end_matches('\\');
+    let prefix = rule.split(['*', '?']).next().unwrap_or_default();
+    let base = target.trim_end_matches('*');
+    prefix.is_empty()
+        || (prefix != rule && base.starts_with(prefix))
+        || (target.ends_with('*') && prefix.starts_with(base))
+        || is_same_or_ancestor_norm(prefix, base)
+        || is_same_or_ancestor_norm(base, prefix)
+}
+
 pub fn check_gpt_auth_isolation_error(cfg: &AppConfig, box_name: &str) -> Option<String> {
-    if let Some(err) = check_open_credentials_error(cfg, box_name) {
-        return Some(err);
-    }
+    check_auth_isolation_error(cfg, box_name, false)
+}
+
+pub fn check_antigravity_auth_isolation_error(cfg: &AppConfig, box_name: &str) -> Option<String> {
+    check_auth_isolation_error(cfg, box_name, true)
+}
+
+fn check_auth_isolation_error(cfg: &AppConfig, box_name: &str, ag: bool) -> Option<String> {
+    let label = if ag { "Antigravity" } else { "GPT/Codex" };
+    let sync = "请先确认已启用对应预设，并点击右上角「同步配置」后重试。";
     let u = cfg.user_home.trim().trim_end_matches('\\');
     if u.is_empty() {
-        return Some("安全保护：用户目录 (user_home) 为空，无法核验 GPT/Codex 隔离规则。".to_string());
+        return Some(format!("安全保护：用户目录为空，无法核验 {label} 隔离规则。{sync}"));
     }
     let u_norm = u.replace('/', "\\").to_ascii_lowercase();
     let lines = match read_ini_lines_auto(&cfg.ini_path()) {
         Ok(l) => l,
-        Err(e) => {
-            return Some(format!(
-                "安全保护：无法读取 Sandboxie.ini ({e})，无法核验 GPT/Codex 隔离规则，已中止操作以防账号串号。"
-            ));
-        }
+        Err(e) => return Some(format!("无法读取 Sandboxie.ini ({e})，已中止操作。{sync}")),
     };
-
+    if is_system_section(box_name) || (cfg.managed_boxes.is_some() && !cfg.is_box_managed(box_name)) {
+        return Some(format!("沙盒 [{box_name}] 不在托管名单内，已中止操作。{sync}"));
+    }
+    if let Some(err) = open_credentials_error(&lines, box_name) {
+        return Some(if err.contains("同步配置") { err } else { format!("{err} {sync}") });
+    }
     let Some((b_start, b_end)) = find_section_bounds(&lines, box_name) else {
-        return Some(format!(
-            "安全保护：Sandboxie.ini 中找不到沙盒 [{box_name}] 的配置段，无法核验 GPT/Codex 隔离规则。"
-        ));
+        return Some(format!("Sandboxie.ini 中找不到沙盒 [{box_name}] 的配置段。{sync}"));
     };
 
     let box_norm_rules: HashSet<String> = lines[b_start + 1..b_end]
@@ -1975,32 +2024,39 @@ pub fn check_gpt_auth_isolation_error(cfg: &AppConfig, box_name: &str) -> Option
         .map(|l| normalize_rule_key(l))
         .collect();
 
-    let required_gpt_writes = [
-        format!(r"WriteFilePath={u}\.codex\auth.json"),
-        format!(r"WriteFilePath={u}\.codex\models_cache.json"),
-        format!(r"WriteFilePath={u}\.codex\sessions"),
-        format!(r"WriteFilePath={u}\.codex\memories"),
-        format!(r"WriteFilePath={u}\.codex\history.jsonl"),
-        format!(r"WriteFilePath={u}\.codex\*.sqlite*"),
-        format!(r"WriteFilePath={u}\.codex\app-server-daemon"),
-        r"WriteFilePath=%AppData%\Codex".to_string(),
-        r"WriteFilePath=%AppData%\ChatGPT".to_string(),
-        r"WriteFilePath=%AppData%\OpenAI".to_string(),
-        r"WriteFilePath=%LocalAppData%\Packages\OpenAI.Codex_*".to_string(),
-        r"WriteFilePath=%LocalAppData%\Packages\OpenAI.ChatGPT_*".to_string(),
-    ];
-    let missing: Vec<&str> = required_gpt_writes
-        .iter()
-        .filter(|rule| !box_norm_rules.contains(&normalize_rule_key(rule)))
-        .map(|s| s.as_str())
-        .collect();
-    if !missing.is_empty() {
+    let mut protected: Vec<String> = CREDENTIAL_PATHS.iter().map(|s| s.to_string()).collect();
+    if ag {
+        let preset = agents::get_preset("antigravity").expect("built-in Antigravity");
+        protected.extend(preset.isolated_user_rel_paths.iter().map(|p| format!(r"{u}\{p}")));
+        protected.extend(preset.isolated_raw_paths.iter().map(|s| s.to_string()));
+    }
+    let mut required = if ag {
+        Vec::new()
+    } else {
+        vec![
+            format!(r"WriteFilePath={u}\.codex\auth.json"),
+            format!(r"WriteFilePath={u}\.codex\models_cache.json*"),
+            format!(r"WriteFilePath={u}\.codex\sessions"),
+            format!(r"WriteFilePath={u}\.codex\memories"),
+            format!(r"WriteFilePath={u}\.codex\history.jsonl"),
+            format!(r"WriteFilePath={u}\.codex\*.sqlite*"),
+            format!(r"WriteFilePath={u}\.codex\app-server-daemon"),
+            r"WriteFilePath=%AppData%\Codex".to_string(),
+            r"WriteFilePath=%AppData%\ChatGPT".to_string(),
+            r"WriteFilePath=%AppData%\OpenAI".to_string(),
+            r"WriteFilePath=%LocalAppData%\Packages\OpenAI.Codex_*".to_string(),
+            r"WriteFilePath=%LocalAppData%\Packages\OpenAI.ChatGPT_*".to_string(),
+        ]
+    };
+    required.extend(protected.iter().map(|p| format!("WriteFilePath={p}")));
+    if let Some(missing) = required.iter().find(|r| !box_norm_rules.contains(&normalize_rule_key(r))) {
         return Some(format!(
-            "安全保护：沙盒 [{box_name}] 尚未同步完整的 GPT/Codex 桌面端+CLI 隔离规则（缺少 {} 项，例如 {}）。为防止读写宿主机账号造成串号，请先在「管理」页启用 OpenAI GPT / Codex 并点击右上角「同步配置」。",
-            missing.len(),
-            missing[0]
+            "安全保护：沙盒 [{box_name}] 尚未同步完整的 {label} 隔离规则（缺少 {missing}）。{sync}"
         ));
     }
+    let protected: Vec<_> = protected.iter()
+        .map(|p| expand_sandboxie_path_for_check(p, &u_norm))
+        .collect();
 
     for sec in collect_inherited_sections(&lines, &["GlobalSettings", box_name]) {
         let Some((s_start, s_end)) = find_section_bounds(&lines, &sec) else {
@@ -2010,24 +2066,56 @@ pub fn check_gpt_auth_isolation_error(cfg: &AppConfig, box_name: &str) -> Option
             let trimmed_line = l.trim();
             if let Some((key, rest)) = trimmed_line.split_once('=') {
                 let key_trimmed = key.trim();
-                if key_trimmed.eq_ignore_ascii_case("OpenFilePath")
-                    || key_trimmed.eq_ignore_ascii_case("OpenPipePath")
+                let key = key_trimmed.to_ascii_lowercase();
+                let value = rest.trim();
+                if (key == "template" && value.eq_ignore_ascii_case("OpenProtectedStorage"))
+                    || (matches!(key.as_str(), "nosecurityisolation" | "openprotectedstorage")
+                        && is_truthy_ini_val(value))
+                    || (key == "openipcpath" && overlaps_isolated_path(
+                        &expand_sandboxie_path_for_check(value, &u_norm), r"\rpc control\protected_storage",
+                    ))
                 {
-                    // When full_host_access is enabled and all required GPT WriteFilePath rules
-                    // are verified present on `[box_name]` above, AgentBox's own unscoped bare
-                    // drive-root `OpenPipePath=X:\` on `[box_name]` sits strictly below every
-                    // `WriteFilePath` in both classical (`Write > Open`) and specificity evaluation.
+                    return Some(format!("安全保护：[{sec}] 的 {trimmed_line} 与凭据隔离冲突，请移除后重载。{sync}"));
+                }
+                if key == "openkeypath" {
+                    let path = expand_sandboxie_path_for_check(value, &u_norm)
+                        .replace("hkey_current_user", "hkcu")
+                        .replace("hkey_classes_root", r"hkcu\software\classes")
+                        .replace("hkcr", r"hkcu\software\classes");
+                    if [
+                        r"hkcu\software\agentbox",
+                        r"hkcu\software\classes\antigravity",
+                        r"hkcu\software\classes\http",
+                        r"hkcu\software\classes\https",
+                        r"hkcu\software\classes\chromehtml",
+                    ].iter().any(|target| overlaps_isolated_path(&path, target)) {
+                        return Some(format!("安全保护：[{sec}] 的 {trimmed_line} 与浏览器绑定或协议隔离冲突，请移除后重载。{sync}"));
+                    }
+                }
+                if matches!(key.as_str(), "openfilepath" | "openpipepath" | "normalfilepath" | "readfilepath") {
+                    let path = expand_sandboxie_path_for_check(rest, &u_norm);
+                    let drive_root = is_unscoped_bare_drive_root(
+                        &normalize_windows_dir_path(path.trim_end_matches('*')),
+                    );
+                    // When full_host_access is enabled and all required WriteFilePath rules
+                    // (including %SystemRoot%\SbiePst.dat*, Credentials/Vault, and all preset
+                    // auth/session rules) are verified present directly on `[box_name]` above,
+                    // AgentBox's own unscoped bare drive-root `OpenPipePath=X:\` on `[box_name]`
+                    // sits strictly below every `WriteFilePath` in both classical (`Write > Open`)
+                    // and specificity evaluation.
                     if cfg.full_host_access
                         && sec.eq_ignore_ascii_case(box_name)
-                        && key_trimmed.eq_ignore_ascii_case("OpenPipePath")
+                        && key == "openpipepath"
                         && is_unscoped_bare_drive_root(rest)
                     {
                         continue;
                     }
-                    let norm_open = expand_sandboxie_path_for_check(rest, &u_norm);
-                    if open_file_path_conflicts_with_gpt_auth(&norm_open, &u_norm) {
+                    if drive_root
+                        || protected.iter().any(|target| overlaps_isolated_path(&path, target))
+                        || (!ag && open_file_path_conflicts_with_gpt_auth(&path, &u_norm))
+                    {
                         return Some(format!(
-                            "安全保护：[{sec}] 中存在会透传 GPT/Codex 凭据或桌面端会话的 {key_trimmed} 规则（{trimmed_line}），已中止操作以防误改宿主机或账号串号！请移除冲突规则后重试。"
+                            "安全保护：[{sec}] 中的 {key_trimmed} 规则（{trimmed_line}）与 {label} 隔离冲突，已中止操作。请移除冲突规则。{sync}"
                         ));
                     }
                 }
@@ -2315,6 +2403,9 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
                         warns.push(format!(
                             "{short} 与宿主机共用同一 Codex 认证（并发刷新 OAuth Token 可能互踢，建议多开改用独立档案）"
                         ));
+                    } else if pid == "antigravity" {
+                        warns.push("AG 与宿主机账号重复，请核对绑定的 Chrome Profile。若为误绑定，请同步配置后在「更多」中选择「重置 AG 登录态」".into());
+                        continue;
                     } else {
                         warns.push(format!("{short} 与宿主机账号重复 / 未独立登录"));
                         continue;
@@ -3824,6 +3915,9 @@ pub fn spawn_in_box_chrome_profile_apply(
 }
 
 const WINCRED_TOMBSTONE_MARKER_FILE: &str = ".agentbox_wincred_tombstoned";
+const UNIFIED_MARKER: &str = ".agentbox_antigravity_unified_tombstoned";
+const UNIFIED_SESSION: &str = r".gemini\antigravity-unified-session";
+const AG_USER_SCOPE: &str = r"AppData\Roaming\Antigravity\credential-user-scope";
 const OPENAI_WINCRED_TOMBSTONE_MARKER_FILE: &str = ".agentbox_openai_wincred_tombstoned";
 const OPENAI_AUTH_FILES_TOMBSTONE_MARKER_FILE: &str = ".agentbox_openai_auth_files_tombstoned";
 
@@ -3844,8 +3938,64 @@ fn remove_wincred_marker_file(box_user: &Path, marker_name: &str) {
     }
 }
 
-fn write_wincred_tombstone_marker(box_user: &Path) {
-    write_wincred_marker_file(box_user, WINCRED_TOMBSTONE_MARKER_FILE);
+fn record_antigravity_isolation(box_user: &Path, scope: AntigravityIsolation) -> Result<(), String> {
+    if scope == AntigravityIsolation::Full {
+        write_file_atomic_checked(box_user, &box_user.join(WINCRED_TOMBSTONE_MARKER_FILE), b"1")?;
+    }
+    write_file_atomic_checked(box_user, &box_user.join(UNIFIED_MARKER), b"1")
+}
+
+fn antigravity_launch_isolation(
+    cfg: &AppConfig,
+    box_name: &str,
+    target: &str,
+    box_user: &Path,
+) -> Result<Option<AntigravityIsolation>, String> {
+    if !matches!(target, "ag_agent" | "ag_ide")
+        && !enabled_presets(cfg).iter().any(|p| p.id == "antigravity")
+    {
+        return Ok(None);
+    }
+    if let Some(err) = check_antigravity_auth_isolation_error(cfg, box_name) {
+        return Err(err);
+    }
+    if path_has_any_reparse_point_from_root(box_user) {
+        return Err("无法安全确认沙盒用户目录，已中止启动。".into());
+    }
+    let present = |rel: &str| -> Result<bool, String> {
+        let path = box_user.join(rel);
+        if path_has_reparse_point_between(box_user, &path)? {
+            return Err(format!("安全拦截：{rel} 含重解析点。"));
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(format!("登录状态路径不是普通文件：{rel}")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("无法核验 {rel}：{e}")),
+        }
+    };
+    if present(UNIFIED_SESSION)? || present(UNIFIED_MARKER)? {
+        return Ok(None);
+    }
+    // An existing box may have a legacy login even if its display name cannot be parsed.
+    let root = box_user.ancestors().nth(2).ok_or("无法定位沙盒根目录")?;
+    let windows = std::env::var("SystemRoot").map_err(|_| "无法定位系统目录")?;
+    let (drive, dir) = windows.split_once(r":\").ok_or("无法核验系统目录")?;
+    let store = root.join("drive").join(drive).join(dir).join("SbiePst.dat");
+    if path_has_reparse_point_between(root, &store)? {
+        return Err("安全拦截：沙盒凭据存储路径含重解析点。".into());
+    }
+    let legacy = store.try_exists().map_err(|e| format!("无法确认沙盒凭据存储：{e}"))?
+        || present(WINCRED_TOMBSTONE_MARKER_FILE)?
+        || present(AG_USER_SCOPE)?
+        || present(r"AppData\Roaming\Antigravity\app_storage.json")?
+        || present(r".gemini\google_accounts.json")?
+        || present(r".gemini\oauth_creds.json")?;
+    Ok(Some(if legacy {
+        AntigravityIsolation::UnifiedOnly
+    } else {
+        AntigravityIsolation::Full
+    }))
 }
 
 fn write_openai_wincred_tombstone_marker(box_user: &Path) {
@@ -3866,118 +4016,73 @@ pub fn resolve_box_data_dir_best_effort(cfg: &AppConfig, box_name: &str) -> Path
 
 /// Cleans Antigravity & Gemini CLI account state files strictly inside `<box_data_dir>\user\current`.
 /// Checks every ancestor component for NTFS junctions/reparse points and quarantines corrupt JSON instead of deleting it.
-pub fn clean_sandbox_antigravity_auth_files(box_user: &Path) -> Vec<String> {
+pub fn clean_sandbox_antigravity_auth_files(box_user: &Path) -> Result<Vec<String>, String> {
+    if path_has_any_reparse_point_from_root(box_user) {
+        return Err("安全拦截：无法确认沙盒用户目录或其上级目录安全。".into());
+    }
+    let checked = |path: &Path| -> Result<(), String> {
+        if path_has_reparse_point_between(box_user, path)? {
+            return Err(format!("安全拦截：{} 含符号链接/Junction。", path.display()));
+        }
+        Ok(())
+    };
+    let mut files = vec![
+        box_user.join(AG_USER_SCOPE),
+        box_user.join(WINCRED_TOMBSTONE_MARKER_FILE),
+        box_user.join(UNIFIED_MARKER),
+    ];
+    let gemini = box_user.join(".gemini");
+    checked(&gemini)?;
+    if gemini.try_exists().map_err(|e| e.to_string())? {
+        for entry in fs::read_dir(&gemini).map_err(|e| format!("读取 .gemini 失败：{e}"))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if ["antigravity-unified-session", "google_accounts.json", "oauth_creds.json"]
+                .iter().any(|prefix| name.starts_with(prefix))
+            {
+                files.push(entry.path());
+            }
+        }
+    }
+    for path in &files {
+        checked(path)?;
+    }
+
     let mut notes = Vec::new();
-
-    let app_storage_path = box_user.join(r"AppData\Roaming\Antigravity\app_storage.json");
-    match path_has_reparse_point_between(box_user, &app_storage_path) {
-        Ok(true) => {
-            notes.push("安全拦截：app_storage.json 或其上级目录含符号链接/Junction，已跳过修改".to_string());
-        }
-        Err(e) => notes.push(e),
-        Ok(false) => {
-            if let Ok(meta) = fs::symlink_metadata(&app_storage_path) {
-                if !is_reparse_point_or_symlink(&meta) && meta.is_file() {
-                    match fs::read_to_string(&app_storage_path) {
-                        Ok(raw) => {
-                            match serde_json::from_str::<serde_json::Value>(
-                                raw.trim_start_matches('\u{feff}'),
-                            ) {
-                                Ok(mut val) => {
-                                    if let Some(obj) = val.as_object_mut() {
-                                        if obj.remove("agy.onboarding.lastLoginUsername").is_some() {
-                                            match serde_json::to_string_pretty(&val) {
-                                                Ok(json) => {
-                                                    let write_ok = (|| -> Result<(), String> {
-                                                        let (tmp_path, mut f) =
-                                                            winapi::create_unique_temp_file(
-                                                                &app_storage_path,
-                                                            )?;
-                                                        if let Err(e) = f.write_all(json.as_bytes())
-                                                        {
-                                                            drop(f);
-                                                            let _ = fs::remove_file(&tmp_path);
-                                                            return Err(format!("{e}"));
-                                                        }
-                                                        let _ = f.sync_all();
-                                                        drop(f);
-                                                        if let Err(e) = winapi::atomic_replace_file(
-                                                            &tmp_path,
-                                                            &app_storage_path,
-                                                        ) {
-                                                            let _ = fs::remove_file(&tmp_path);
-                                                            return Err(e);
-                                                        }
-                                                        Ok(())
-                                                    })();
-                                                    if let Err(e) = write_ok {
-                                                        notes.push(format!(
-                                                            "更新 app_storage.json 失败: {e}"
-                                                        ));
-                                                    }
-                                                }
-                                                Err(e) => notes.push(format!(
-                                                    "序列化 app_storage.json 失败: {e}"
-                                                )),
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(_) => {
-                                    let ts = winapi::local_timestamp_compact();
-                                    let mut quarantined = PathBuf::from(format!(
-                                        "{}.corrupt-{ts}",
-                                        app_storage_path.display()
-                                    ));
-                                    let mut seq = 1usize;
-                                    while quarantined.exists() {
-                                        quarantined = PathBuf::from(format!(
-                                            "{}.corrupt-{ts}-{seq}",
-                                            app_storage_path.display()
-                                        ));
-                                        seq += 1;
-                                    }
-                                    match fs::rename(&app_storage_path, &quarantined) {
-                                        Ok(()) => notes.push(format!(
-                                            "检测到损坏的 app_storage.json，已安全移出至 {}",
-                                            quarantined.display()
-                                        )),
-                                        Err(e) => notes.push(format!(
-                                            "检测到损坏的 app_storage.json 且隔离移出失败: {e}"
-                                        )),
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => notes.push(format!("读取 app_storage.json 失败: {e}")),
-                    }
+    let storage = box_user.join(r"AppData\Roaming\Antigravity\app_storage.json");
+    checked(&storage)?;
+    if storage.try_exists().map_err(|e| e.to_string())? {
+        let raw = fs::read_to_string(&storage).map_err(|e| format!("读取 app_storage.json 失败：{e}"))?;
+        match serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) {
+            Ok(serde_json::Value::Object(mut obj)) => {
+                if obj.remove("agy.onboarding.lastLoginUsername").is_some() {
+                    let json = serde_json::to_vec_pretty(&obj).map_err(|e| e.to_string())?;
+                    write_file_atomic_checked(box_user, &storage, &json)?;
                 }
+            }
+            _ => {
+                let ts = winapi::local_timestamp_compact();
+                let mut backup = storage.with_file_name(format!("app_storage.json.corrupt-{ts}"));
+                let mut seq = 0;
+                while backup.try_exists().map_err(|e| e.to_string())? {
+                    seq += 1;
+                    backup = storage.with_file_name(format!("app_storage.json.corrupt-{ts}-{seq}"));
+                }
+                fs::rename(&storage, &backup).map_err(|e| format!("隔离损坏的 app_storage.json 失败：{e}"))?;
+                notes.push(format!("检测到损坏的 app_storage.json，已安全移出至 {}", backup.display()));
             }
         }
     }
 
-    for rel in [r".gemini\google_accounts.json", r".gemini\oauth_creds.json"] {
-        let p = box_user.join(rel);
-        match path_has_reparse_point_between(box_user, &p) {
-            Ok(true) => {
-                notes.push(format!(
-                    "安全拦截：{rel} 或其上级目录含符号链接/Junction，已跳过删除"
-                ));
-            }
-            Err(e) => notes.push(e),
-            Ok(false) => {
-                if let Ok(meta) = fs::symlink_metadata(&p) {
-                    if !is_reparse_point_or_symlink(&meta) && meta.is_file() {
-                        if let Err(e) = fs::remove_file(&p) {
-                            notes.push(format!("删除 {rel} 失败: {e}"));
-                        }
-                    }
-                }
-            }
+    for path in files {
+        checked(&path)?;
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("删除 {} 失败：{e}", path.display())),
         }
     }
-
-    notes
+    Ok(notes)
 }
 
 pub fn reset_box_antigravity_auth_isolation(
@@ -3987,7 +4092,7 @@ pub fn reset_box_antigravity_auth_isolation(
     if !is_valid_box_name(box_name) {
         return Err(format!("非法沙盒名称: {box_name}"));
     }
-    if let Some(err) = check_open_credentials_error(cfg, box_name) {
+    if let Some(err) = check_antigravity_auth_isolation_error(cfg, box_name) {
         return Err(err);
     }
     let start_exe = cfg.start_exe();
@@ -4008,9 +4113,13 @@ pub fn reset_box_antigravity_auth_isolation(
         }
     }
 
-    let box_data_dir = resolve_box_data_dir_best_effort(cfg, box_name);
+    let lines = read_ini_lines_auto(&cfg.ini_path())?;
+    let box_data_dir = resolve_box_data_dir(cfg, &lines, box_name);
+    if !is_safe_box_data_dir_to_delete(&box_data_dir, box_name, cfg) {
+        return Err(format!("安全拦截：无法核验沙盒 [{box_name}] 的数据目录，已中止重置。"));
+    }
     let box_user = box_data_dir.join(r"user\current");
-    let mut notes = clean_sandbox_antigravity_auth_files(&box_user);
+    let mut notes = clean_sandbox_antigravity_auth_files(&box_user)?;
 
     let chrome = cfg.chrome_exe.trim();
     let apply_chrome = is_safe_exe_path_str(chrome) && Path::new(chrome).is_file();
@@ -4025,7 +4134,7 @@ pub fn reset_box_antigravity_auth_isolation(
         chrome_exe: chrome.to_string(),
         chrome_profile: cfg.get_box_chrome_profile(box_name).map(|s| s.to_string()),
         progids,
-        clear_wincred: true,
+        clear_wincred: Some(AntigravityIsolation::Full),
         clear_openai_wincred: false,
         clear_openai_auth_files: false,
         launch_exe: None,
@@ -4039,7 +4148,7 @@ pub fn reset_box_antigravity_auth_isolation(
             "沙箱 [{box_name}] 内写入 WinCred 凭据隔断标记失败。"
         ));
     }
-    write_wincred_tombstone_marker(&box_user);
+    record_antigravity_isolation(&box_user, AntigravityIsolation::Full)?;
 
     if apply_chrome && (warn_bits & PREPARE_BIT_CHROME_FAILED) != 0 {
         notes.push("重写入 Chrome Profile 失败".to_string());
@@ -4218,7 +4327,7 @@ pub fn reset_box_gpt_auth_isolation(cfg: &AppConfig, box_name: &str) -> Result<S
         chrome_exe: chrome.to_string(),
         chrome_profile: cfg.get_box_chrome_profile(box_name).map(|s| s.to_string()),
         progids,
-        clear_wincred: false,
+        clear_wincred: None,
         clear_openai_wincred: true,
         clear_openai_auth_files: true,
         launch_exe: None,
@@ -5281,12 +5390,23 @@ pub struct PrepareBoxRequest {
     pub chrome_exe: String,
     pub chrome_profile: Option<String>,
     pub progids: Vec<String>,
-    pub clear_wincred: bool,
+    pub clear_wincred: Option<AntigravityIsolation>,
     pub clear_openai_wincred: bool,
     pub clear_openai_auth_files: bool,
     pub launch_exe: Option<String>,
     pub launch_args: Vec<String>,
     pub theme_vbs: Option<String>,
+}
+
+fn prepare_launch_error(req: &PrepareBoxRequest, bits: u8) -> Option<&'static str> {
+    req.launch_exe.as_ref()?;
+    if bits & PREPARE_BIT_WINCRED_FAILED != 0 {
+        return Some("账号隔断失败，已阻止启动。请先点击右上角「同步配置」后重试。");
+    }
+    if req.chrome_profile.is_some() && bits & PREPARE_BIT_CHROME_FAILED != 0 {
+        return Some("绑定 Chrome Profile 写入失败，已阻止启动。");
+    }
+    None
 }
 
 pub fn prepare_box_with_guard(in_sandbox: bool, req: &PrepareBoxRequest) -> u8 {
@@ -5306,7 +5426,9 @@ pub fn prepare_box_with_guard(in_sandbox: bool, req: &PrepareBoxRequest) -> u8 {
         warn_bits |= PREPARE_BIT_CHROME_FAILED;
     }
 
-    if req.clear_wincred && winapi::tombstone_antigravity_wincred_in_sandbox().is_err() {
+    if let Some(scope) = req.clear_wincred
+        && winapi::tombstone_antigravity_wincred_in_sandbox(scope).is_err()
+    {
         warn_bits |= PREPARE_BIT_WINCRED_FAILED;
     }
     if req.clear_openai_wincred && winapi::tombstone_openai_wincred_in_sandbox().is_err() {
@@ -5329,6 +5451,9 @@ pub fn prepare_box_with_guard(in_sandbox: bool, req: &PrepareBoxRequest) -> u8 {
         }
     }
 
+    if prepare_launch_error(req, warn_bits).is_some() {
+        return PREPARE_PARTIAL_BASE + warn_bits;
+    }
     if let Some(ref launch_exe) = req.launch_exe {
         let exe_trimmed = launch_exe.trim();
         if !exe_trimmed.is_empty() {
@@ -5403,8 +5528,11 @@ fn spawn_in_box_prepare(
         }
     }
 
-    if req.clear_wincred {
-        args.push("--clear-wincred".to_string());
+    if let Some(scope) = req.clear_wincred {
+        args.push(match scope {
+            AntigravityIsolation::Full => "--clear-wincred",
+            AntigravityIsolation::UnifiedOnly => "--isolate-ag-unified",
+        }.to_string());
     }
     if req.clear_openai_wincred {
         args.push("--clear-openai-wincred".to_string());
@@ -5444,7 +5572,11 @@ fn spawn_in_box_prepare(
     if code == PREPARE_EXIT_OK as i32 {
         Ok(0)
     } else if code >= PREPARE_PARTIAL_BASE as i32 && code <= (PREPARE_PARTIAL_BASE + 7) as i32 {
-        Ok((code - PREPARE_PARTIAL_BASE as i32) as u8)
+        let bits = (code - PREPARE_PARTIAL_BASE as i32) as u8;
+        if let Some(err) = prepare_launch_error(req, bits) {
+            return Err(err.into());
+        }
+        Ok(bits)
     } else if code == PREPARE_EXIT_LAUNCH_FAILED as i32 {
         Err(format!("在沙箱 [{box_name}] 内启动目标程序失败。"))
     } else if code == PREPARE_EXIT_NOT_IN_SANDBOX as i32 {
@@ -5494,7 +5626,7 @@ fn should_clear_openai_wincred_on_launch(
             || agents::probe_preset_account("codex", box_user).is_none();
     }
     cfg.is_agent_enabled("codex")
-        && check_open_credentials_error(cfg, box_name).is_none()
+        && check_gpt_auth_isolation_error(cfg, box_name).is_none()
         && (bound_codex_profile.is_some()
             || (agents::probe_preset_account("codex", box_user).is_none()
                 && box_has_codex_auth_write_isolation_rule(cfg, box_name)))
@@ -5518,6 +5650,12 @@ pub fn launch_target_in_box(
 ) -> Result<(String, bool), String> {
     if !is_valid_box_name(box_name) {
         return Err(format!("非法沙盒名称: {box_name}"));
+    }
+    let box_user = resolve_box_data_dir_best_effort(cfg, box_name).join(r"user\current");
+    let clear_wincred = antigravity_launch_isolation(cfg, box_name, target_id, &box_user)?;
+    let is_gpt_target = matches!(target_id, "gpt_desktop" | "codex_cli");
+    if is_gpt_target && let Some(err) = check_gpt_auth_isolation_error(cfg, box_name) {
+        return Err(err);
     }
     let start_exe = cfg.start_exe();
     if !start_exe.is_file() {
@@ -5548,35 +5686,13 @@ pub fn launch_target_in_box(
         }
     }
 
-    let box_data_dir = resolve_box_data_dir_best_effort(cfg, box_name);
-    let box_user = box_data_dir.join(r"user\current");
-
     let chrome = cfg.chrome_exe.trim();
     let apply_chrome = is_safe_exe_path_str(chrome) && Path::new(chrome).is_file();
 
-    let mut isolation_failed = false;
-    let mut preflight_warns: Vec<String> = Vec::new();
-    let want_wincred = (target_id == "ag_agent" || target_id == "ag_ide")
-        && !box_user.join(WINCRED_TOMBSTONE_MARKER_FILE).is_file()
-        && agents::probe_preset_account("antigravity", &box_user).is_none();
-    let clear_wincred = if want_wincred {
-        if let Some(err) = check_open_credentials_error(cfg, box_name) {
-            preflight_warns.push(format!("WinCred 隔断提示: {err}"));
-            false
-        } else {
-            true
-        }
-    } else {
-        false
-    };
-
-    let is_gpt_target = target_id == "gpt_desktop" || target_id == "codex_cli";
-    if is_gpt_target {
-        if let Some(err) = check_gpt_auth_isolation_error(cfg, box_name) {
-            return Err(err);
-        }
+    if !apply_chrome && cfg.get_box_chrome_profile(box_name).is_some() {
+        return Err("无法应用已绑定的 Chrome Profile，已阻止启动。请在「管理」核对 Chrome 路径。".into());
     }
-
+    let mut preflight_warns: Vec<String> = Vec::new();
     let bound_codex_profile = cfg
         .get_box_codex_auth_profile(box_name)
         .map(|s| s.to_string());
@@ -5647,7 +5763,7 @@ pub fn launch_target_in_box(
         }
     };
 
-    if apply_chrome || clear_wincred || clear_openai_wincred || clear_openai_auth_files {
+    if apply_chrome || clear_wincred.is_some() || clear_openai_wincred || clear_openai_auth_files {
         let progids = if apply_chrome {
             chrome_profile_target_progids(&winapi::detect_url_progids())
         } else {
@@ -5671,21 +5787,16 @@ pub fn launch_target_in_box(
         if (warn_bits & PREPARE_BIT_CHROME_FAILED) != 0 {
             preflight_warns.push("Chrome Profile 预写入失败".to_string());
         }
-        if clear_wincred || clear_openai_wincred || clear_openai_auth_files {
-            if (warn_bits & PREPARE_BIT_WINCRED_FAILED) != 0 {
-                isolation_failed = true;
-                preflight_warns.push("凭据/登录态隔断写入失败".to_string());
-            } else {
-                if clear_wincred {
-                    write_wincred_tombstone_marker(&box_user);
-                }
-                if clear_openai_wincred {
-                    write_openai_wincred_tombstone_marker(&box_user);
-                }
-                if clear_openai_auth_files {
-                    write_openai_auth_files_tombstone_marker(&box_user);
-                }
+        if let Some(scope) = clear_wincred {
+            if let Err(e) = record_antigravity_isolation(&box_user, scope) {
+                preflight_warns.push(format!("隔断已完成，但保存本地标记失败：{e}"));
             }
+        }
+        if clear_openai_wincred {
+            write_openai_wincred_tombstone_marker(&box_user);
+        }
+        if clear_openai_auth_files {
+            write_openai_auth_files_tombstone_marker(&box_user);
         }
     } else if is_gui {
         let mut cmd = Command::new(&start_exe);
@@ -5719,7 +5830,7 @@ pub fn launch_target_in_box(
     if !preflight_warns.is_empty() {
         msg.push_str(&format!("（{}）", preflight_warns.join("；")));
     }
-    Ok((msg, isolation_failed))
+    Ok((msg, false))
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -6072,7 +6183,7 @@ fn launch_codex_login_in_box_with_override(
     let chrome = cfg.chrome_exe.trim();
     let apply_chrome = is_safe_exe_path_str(chrome) && Path::new(chrome).is_file();
 
-    let mut isolation_failed = false;
+    let clear_wincred = antigravity_launch_isolation(cfg, box_name, "codex_cli", &box_user)?;
     let mut preflight_warns: Vec<String> = Vec::new();
     let no_codex_acc = agents::probe_preset_account("codex", &box_user).is_none();
     let clear_openai_wincred =
@@ -6084,6 +6195,9 @@ fn launch_codex_login_in_box_with_override(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| cfg.get_box_chrome_profile(box_name));
+    if !apply_chrome && effective_chrome_prof.is_some() {
+        return Err("无法应用登录所需的 Chrome Profile，请在「管理」核对 Chrome 路径。".into());
+    }
     let workdir = cfg.default_cli_workdir();
     let encoded =
         build_powershell_codex_login_command(box_name, &workdir, &cli_exe, effective_chrome_prof);
@@ -6093,7 +6207,7 @@ fn launch_codex_login_in_box_with_override(
         encoded,
     ];
 
-    if apply_chrome || clear_openai_wincred || clear_openai_auth_files {
+    if apply_chrome || clear_wincred.is_some() || clear_openai_wincred || clear_openai_auth_files {
         let progids = if apply_chrome {
             chrome_profile_target_progids(&winapi::detect_url_progids())
         } else {
@@ -6104,7 +6218,7 @@ fn launch_codex_login_in_box_with_override(
             chrome_exe: chrome.to_string(),
             chrome_profile: effective_chrome_prof.map(|s| s.to_string()),
             progids,
-            clear_wincred: false,
+            clear_wincred,
             clear_openai_wincred,
             clear_openai_auth_files,
             launch_exe: Some("powershell.exe".to_string()),
@@ -6115,18 +6229,16 @@ fn launch_codex_login_in_box_with_override(
         if (warn_bits & PREPARE_BIT_CHROME_FAILED) != 0 {
             preflight_warns.push("Chrome Profile 预写入失败".to_string());
         }
-        if clear_openai_wincred || clear_openai_auth_files {
-            if (warn_bits & PREPARE_BIT_WINCRED_FAILED) != 0 {
-                isolation_failed = true;
-                preflight_warns.push("凭据/登录态隔断写入失败".to_string());
-            } else {
-                if clear_openai_wincred {
-                    write_openai_wincred_tombstone_marker(&box_user);
-                }
-                if clear_openai_auth_files {
-                    write_openai_auth_files_tombstone_marker(&box_user);
-                }
+        if let Some(scope) = clear_wincred {
+            if let Err(e) = record_antigravity_isolation(&box_user, scope) {
+                preflight_warns.push(format!("隔断已完成，但保存本地标记失败：{e}"));
             }
+        }
+        if clear_openai_wincred {
+            write_openai_wincred_tombstone_marker(&box_user);
+        }
+        if clear_openai_auth_files {
+            write_openai_auth_files_tombstone_marker(&box_user);
         }
     } else {
         let mut cmd = Command::new(&start_exe);
@@ -6144,7 +6256,7 @@ fn launch_codex_login_in_box_with_override(
     if !preflight_warns.is_empty() {
         msg.push_str(&format!("（{}）", preflight_warns.join("；")));
     }
-    Ok((msg, isolation_failed))
+    Ok((msg, false))
 }
 
 pub fn wake_target_in_box(
@@ -6882,7 +6994,7 @@ mod tests {
         // Claude Code rules
         assert!(b1_slice
             .iter()
-            .any(|l| l.ends_with(r"\.claude.json") && l.starts_with("WriteFilePath=")));
+            .any(|l| l.ends_with(r"\.claude.json*") && l.starts_with("WriteFilePath=")));
         assert!(b1_slice
             .iter()
             .any(|l| l.ends_with(r"\.claude\skills") && l.starts_with("OpenFilePath=")));
@@ -7022,6 +7134,12 @@ mod tests {
         )
         .unwrap();
 
+        for home in [&host_home, &b1] {
+            let ag = home.join(r"AppData\Roaming\Antigravity");
+            fs::create_dir_all(&ag).unwrap();
+            fs::write(ag.join("app_storage.json"),
+                r#"{"agy.onboarding.lastLoginUsername":"same@example.test"}"#).unwrap();
+        }
         let b2 = custom_sb_root.join("box2").join(r"user\current");
         fs::create_dir_all(&b2).unwrap();
         fs::write(
@@ -7058,7 +7176,7 @@ mod tests {
             chrome_shared_extension_ids: Vec::new(),
             box_codex_auth_profiles: HashMap::new(),
             host_codex_auth_profile: None,
-            enabled_agents: vec!["claude_code".to_string()],
+            enabled_agents: vec!["claude_code".into(), "antigravity".into()],
             custom_tool_paths: HashMap::new(),
             full_host_access: true,
             custom_updater_items: Vec::new(),
@@ -7068,6 +7186,8 @@ mod tests {
         };
 
         let snap = get_sandbox_snapshot(&cfg);
+        let warn = snap.managed[0].account_warning.as_deref().unwrap();
+        assert!(warn.contains("AG 与宿主机账号重复") && warn.contains("重置 AG 登录态"));
         assert!(snap.managed[0]
             .account_warning
             .as_deref()
@@ -7603,7 +7723,7 @@ mod tests {
         assert!(!winapi::is_antigravity_wincred_target("WindowsLive:target=virtualapp/didlogical"));
         assert!(!winapi::is_antigravity_wincred_target("GitHub - https://github.com"));
 
-        let res = winapi::tombstone_antigravity_wincred_with_guard(false);
+        let res = winapi::tombstone_antigravity_wincred_with_guard(false, AntigravityIsolation::Full);
         assert!(res.is_err());
         assert!(res.unwrap_err().contains("宿主机"));
     }
@@ -7777,7 +7897,7 @@ mod tests {
         let writes = required_write_paths(&cfg);
         assert!(writes
             .iter()
-            .any(|p| p.ends_with(r"\.claude\.credentials.json")));
+            .any(|p| p.ends_with(r"\.claude\.credentials.json*")));
 
         let u = host_home.to_string_lossy().into_owned();
         fs::write(
@@ -7875,11 +7995,24 @@ mod tests {
     }
 
     #[test]
+    fn failed_isolation_or_bound_browser_prevents_launch() {
+        let mut req = PrepareBoxRequest {
+            launch_exe: Some("never-run.exe".into()),
+            ..Default::default()
+        };
+        assert!(prepare_launch_error(&req, PREPARE_BIT_WINCRED_FAILED).is_some());
+        assert!(prepare_launch_error(&req, PREPARE_BIT_CHROME_FAILED).is_none());
+        req.chrome_profile = Some("Profile 1".into());
+        assert!(prepare_launch_error(&req, PREPARE_BIT_CHROME_FAILED).is_some());
+        assert!(prepare_launch_error(&req, 0).is_none());
+    }
+
+    #[test]
     fn test_prepare_box_with_guard_refuses_host() {
         let req = PrepareBoxRequest {
             apply_chrome: true,
             chrome_exe: r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
-            clear_wincred: true,
+            clear_wincred: Some(AntigravityIsolation::Full),
             launch_exe: Some("notepad.exe".to_string()),
             ..PrepareBoxRequest::default()
         };
@@ -8011,7 +8144,21 @@ mod tests {
         fs::write(&g_accounts, r#"{"active":"alice@example.com"}"#).unwrap();
         fs::write(&oauth_creds, r#"{"token":"secret"}"#).unwrap();
 
-        let notes = clean_sandbox_antigravity_auth_files(&box_user);
+        let extras = [
+            AG_USER_SCOPE, UNIFIED_SESSION, WINCRED_TOMBSTONE_MARKER_FILE, UNIFIED_MARKER,
+            r".gemini\antigravity-unified-session.123.tmp",
+            r".gemini\google_accounts.json.bak", r".gemini\OAUTH_CREDS.JSON.tmp",
+        ];
+        for rel in extras {
+            fs::write(box_user.join(rel), b"test").unwrap();
+        }
+        let settings = gemini_dir.join("settings.json");
+        fs::write(&settings, b"shared").unwrap();
+        let notes = clean_sandbox_antigravity_auth_files(&box_user).unwrap();
+        for rel in extras {
+            assert!(!box_user.join(rel).exists(), "left behind {rel}");
+        }
+        assert_eq!(fs::read(settings).unwrap(), b"shared");
         assert!(notes.is_empty());
         let updated: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&app_storage).unwrap()).unwrap();
@@ -8022,7 +8169,7 @@ mod tests {
 
         // Corrupt app_storage.json must be quarantined to `.corrupt-*` with a warning note instead of deleted
         fs::write(&app_storage, "{truncated json").unwrap();
-        let notes2 = clean_sandbox_antigravity_auth_files(&box_user);
+        let notes2 = clean_sandbox_antigravity_auth_files(&box_user).unwrap();
         assert_eq!(notes2.len(), 1);
         assert!(notes2[0].contains(".corrupt-"));
         assert!(!app_storage.exists());
@@ -8459,8 +8606,8 @@ mod tests {
         assert!(status.success());
 
         // 1) clean_sandbox_antigravity_auth_files must NOT delete host google_accounts.json through `.gemini` junction
-        let auth_notes = clean_sandbox_antigravity_auth_files(&box_user);
-        assert!(auth_notes.iter().any(|n| n.contains("安全拦截")));
+        let err = clean_sandbox_antigravity_auth_files(&box_user).unwrap_err();
+        assert!(err.contains("安全拦截"));
         assert!(external_host_dir.join("google_accounts.json").is_file());
 
         // 2) quarantine_and_rescue_shadows must NOT rename host conversations through `.gemini` junction
@@ -8990,7 +9137,7 @@ mod tests {
             r"C:\Users\demo\.codex\archived_sessions",
             r"C:\Users\demo\.codex\memories",
             r"C:\Users\demo\.codex\history.jsonl",
-            r"C:\Users\demo\.codex\models_cache.json",
+            r"C:\Users\demo\.codex\models_cache.json*",
             r"C:\Users\demo\.codex\app-server-daemon",
             r"C:\Users\demo\.codex\.codex-global-state.json*",
             r"C:\Users\demo\.codex\*.sqlite*",
@@ -9018,6 +9165,178 @@ mod tests {
     }
 
     #[test]
+    fn atomic_write_rules_upgrade_and_roll_back_without_touching_shared_files() {
+        let tmp = make_temp_test_dir("atomic_rules");
+        let mut cfg = AppConfig {
+            user_home: tmp.join("home").display().to_string(),
+            sandboxie_dir: tmp.display().to_string(),
+            sandbox_root_dir: tmp.join("boxes").display().to_string(),
+            enabled_agents: BUILTIN_PRESETS.iter().map(|p| p.id.into()).collect(),
+            protect_install_dirs: false,
+            ..AppConfig::default()
+        };
+        let u = &cfg.user_home;
+        let mut lines = vec!["[box1]".to_string()];
+        let expected = [
+            r".gemini\google_accounts.json", r".gemini\oauth_creds.json",
+            r".gemini\antigravity-unified-session", r".gemini\installation_id",
+            r".gemini\antigravity\installation_id", r".gemini\antigravity-cli\installation_id",
+            r".gemini\antigravity\agyhub_summaries_proto.pb",
+            r".gemini\antigravity-cli\jetbox_summaries_proto.pb",
+            r".gemini\antigravity\antigravity_state.pbtxt",
+            r".gemini\antigravity-cli\jetski_state.pbtxt",
+            r".cursor\ide_state.json", r".codeium\windsurf\user_settings.pb",
+            r".claude.json", r".claude\.credentials.json", r".codex\models_cache.json",
+            r".gemini\state.json",
+        ];
+        for rel in expected {
+            lines.push(format!(r"WriteFilePath={u}\{rel}"));
+            lines.push(format!(r"OpenFilePath={u}\{rel}"));
+        }
+        let custom = format!(r"WriteFilePath={u}\.gemini\custom.json");
+        lines.push(custom.clone());
+        let boxes = ["box1".into()];
+        apply_sync_rules_in_memory(&mut lines, &cfg, &boxes);
+        let synced = lines.clone();
+        apply_sync_rules_in_memory(&mut lines, &cfg, &boxes);
+        assert_eq!(lines, synced);
+        for rel in expected {
+            let exact = format!(r"WriteFilePath={u}\{rel}");
+            assert!(!lines.contains(&exact));
+            assert!(!lines.contains(&format!(r"OpenFilePath={u}\{rel}")));
+            assert!(lines.contains(&format!("{exact}*")), "{rel}");
+            assert!(overlaps_isolated_path(&format!("{exact}.uuid.tmp"), &format!("{exact}*")));
+        }
+        for shared in required_open_paths(&cfg) {
+            assert!(!required_write_paths(&cfg).iter().any(|p| overlaps_isolated_path(&shared, p)),
+                "shared path covered: {shared}");
+        }
+        cfg.enabled_agents = vec!["gemini_cli".into()];
+        cfg.full_host_access = false;
+        apply_sync_rules_in_memory(&mut lines, &cfg, &boxes);
+        assert!(lines.contains(&custom));
+        assert!(lines.contains(&format!("WriteFilePath={PSTORE_PATH}")));
+        assert!(lines.contains(&format!(r"WriteFilePath={u}\.gemini\google_accounts.json*")));
+        assert!(!lines.iter().any(|s| s.contains("antigravity-unified") || s.contains("OpenPipePath=")));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn antigravity_preflight_and_migration_are_independent_of_launch_target() {
+        let tmp = make_temp_test_dir("ag_preflight");
+        let mut cfg = AppConfig {
+            user_home: tmp.join("home").display().to_string(),
+            sandboxie_dir: tmp.display().to_string(),
+            sandbox_root_dir: tmp.join("boxes").display().to_string(),
+            managed_boxes: Some(vec!["box1".into()]),
+            enabled_agents: vec!["antigravity".into(), "codex".into()],
+            protect_install_dirs: false,
+            full_host_access: true,
+            ..AppConfig::default()
+        };
+        let user = tmp.join(r"boxes\box1\user\current");
+        let ini = cfg.ini_path();
+        let mut lines = vec!["[GlobalSettings]".into(), "[box1]".into(), "Enabled=y".into()];
+        apply_sync_rules_in_memory(&mut lines, &cfg, &["box1".into()]);
+        let full = lines.join("\r\n");
+        fs::write(&ini, &full).unwrap();
+        // With full_host_access=true and ALL required WriteFilePath guards (including SbiePst.dat*
+        // and antigravity-unified-session*) synced on [box1], both AG and GPT pass preflight.
+        assert_eq!(check_antigravity_auth_isolation_error(&cfg, "box1"), None);
+        assert_eq!(check_gpt_auth_isolation_error(&cfg, "box1"), None);
+        // Removing SbiePst.dat* while full_host_access=true MUST block both AG and GPT.
+        let full_no_pstore = lines
+            .iter()
+            .filter(|l| **l != format!("WriteFilePath={PSTORE_PATH}"))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        fs::write(&ini, &full_no_pstore).unwrap();
+        assert!(check_antigravity_auth_isolation_error(&cfg, "box1").unwrap().contains("SbiePst"));
+        assert!(check_gpt_auth_isolation_error(&cfg, "box1").unwrap().contains("SbiePst"));
+        // Unsafe OpenPipePath variants MUST still be blocked even when full_host_access=true.
+        for bad_full in [
+            r"OpenPipePath=agy.exe,C:\",
+            r"OpenPipePath=Z:\*",
+            r"OpenFilePath=C:\",
+            "Template=One\r\n[Template_One]\r\nOpenPipePath=C:\\",
+        ] {
+            fs::write(&ini, format!("{full}\r\n{bad_full}\r\n")).unwrap();
+            assert!(check_antigravity_auth_isolation_error(&cfg, "box1").is_some(), "{bad_full}");
+        }
+        // Stale OpenPipePath=C:\ when full_host_access=false MUST be blocked until re-synced.
+        fs::write(&ini, &full).unwrap();
+        cfg.full_host_access = false;
+        assert!(check_antigravity_auth_isolation_error(&cfg, "box1").is_some());
+        apply_sync_rules_in_memory(&mut lines, &cfg, &["box1".into()]);
+        let good = lines.join("\r\n");
+        fs::write(&ini, &good).unwrap();
+        assert_eq!(check_antigravity_auth_isolation_error(&cfg, "box1"), None);
+        assert_eq!(check_gpt_auth_isolation_error(&cfg, "box1"), None);
+        for bad in [
+            "OpenCredentials=y", "Template=OpenProtectedStorage",
+            r"OpenIpcPath=\RPC Control\protected_storage", "NoSecurityIsolation=y",
+            r"OpenPipePath=agy.exe,C:\", r"OpenFilePath=%WinDir%\SbiePst.dat",
+            r"OpenPipePath=Z:\*", r"OpenKeyPath=HKCU\Software\AgentBox",
+            r"OpenKeyPath=chrome.exe,HKEY_CURRENT_USER\Software\Classes\antigravity",
+            r"OpenFilePath=%UserProfile%\.gemini\antigravity-unified-session.tmp",
+            r"OpenFilePath=%AppData%\Antigravity\credential-user-scope",
+            r"OpenFilePath=%LocalAppData%\Microsoft\Vault",
+            "Template=One\r\n[Template_One]\r\nTemplate=Two\r\n[Template_Two]\r\nOpenCredentials=yes",
+            "Template=One\r\n[Template_One]\r\nOpenPipePath=C:\\",
+        ] {
+            fs::write(&ini, format!("{good}\r\n{bad}\r\n")).unwrap();
+            let err = check_antigravity_auth_isolation_error(&cfg, "box1");
+            assert!(err.is_some_and(|e| e.contains("同步配置")), "{bad}");
+        }
+        for missing in [PSTORE_PATH, r"%AppData%\Antigravity", r"%AppData%\Antigravity IDE",
+            &format!(r"{}\{UNIFIED_SESSION}*", cfg.user_home)] {
+            let bad = lines.iter().filter(|l| **l != format!("WriteFilePath={missing}"))
+                .cloned().collect::<Vec<_>>().join("\r\n");
+            fs::write(&ini, bad).unwrap();
+            if missing == PSTORE_PATH {
+                assert!(check_gpt_auth_isolation_error(&cfg, "box1").unwrap().contains("SbiePst"));
+            }
+            for target in ["ag_agent", "ag_ide", "codex_cli"] {
+                assert!(launch_target_in_box(&cfg, "box1", target).unwrap_err().contains("同步配置"));
+            }
+            assert!(reset_box_antigravity_auth_isolation(&cfg, "box1").unwrap_err().contains("同步配置"));
+            assert!(!user.exists());
+        }
+
+        fs::write(&ini, &good).unwrap();
+        let plan = |target| antigravity_launch_isolation(&cfg, "box1", target, &user).unwrap();
+        assert_eq!(plan("ag_agent"), Some(AntigravityIsolation::Full));
+        let windows = std::env::var("SystemRoot").unwrap();
+        let (drive, dir) = windows.split_once(r":\").unwrap();
+        let store = tmp.join(r"boxes\box1\drive").join(drive).join(dir).join("SbiePst.dat");
+        fs::create_dir_all(store.parent().unwrap()).unwrap();
+        fs::write(&store, b"existing").unwrap();
+        assert_eq!(plan("ag_agent"), Some(AntigravityIsolation::UnifiedOnly));
+        fs::remove_file(store).unwrap();
+        fs::create_dir_all(user.join(".gemini")).unwrap();
+        fs::write(user.join(WINCRED_TOMBSTONE_MARKER_FILE), b"1").unwrap();
+        assert_eq!(plan("ag_ide"), Some(AntigravityIsolation::UnifiedOnly));
+        assert_eq!(plan("codex_cli"), Some(AntigravityIsolation::UnifiedOnly));
+        fs::remove_file(user.join(WINCRED_TOMBSTONE_MARKER_FILE)).unwrap();
+        let storage = user.join(r"AppData\Roaming\Antigravity\app_storage.json");
+        fs::create_dir_all(storage.parent().unwrap()).unwrap();
+        fs::write(&storage, r#"{"agy.onboarding.lastLoginUsername":"box@example.test"}"#).unwrap();
+        assert_eq!(plan("claude_cli"), Some(AntigravityIsolation::UnifiedOnly));
+        fs::write(user.join(UNIFIED_SESSION), b"local").unwrap();
+        assert_eq!(plan("ag_ide"), None);
+        fs::remove_file(user.join(UNIFIED_SESSION)).unwrap();
+        record_antigravity_isolation(&user, AntigravityIsolation::UnifiedOnly).unwrap();
+        assert!(!user.join(WINCRED_TOMBSTONE_MARKER_FILE).exists());
+        assert_eq!(plan("ag_agent"), None);
+        assert_eq!(agents::probe_preset_account("antigravity", &user).as_deref(), Some("box@example.test"));
+        record_antigravity_isolation(&user, AntigravityIsolation::Full).unwrap();
+        assert!(user.join(WINCRED_TOMBSTONE_MARKER_FILE).is_file());
+        assert!(user.join(UNIFIED_MARKER).is_file());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
     fn test_gpt_auth_isolation_preflight_fail_closed() {
         let tmp = make_temp_test_dir("gpt_preflight");
         let ini_path = tmp.join("Sandboxie.ini");
@@ -9039,7 +9358,7 @@ OpenFilePath=C:\\Users\\demo\\.codex\\AGENTS.md\r\n\
 OpenFilePath=C:\\Users\\demo\\.codex\\config.toml\r\n\
 OpenFilePath=C:\\Users\\demo\\.codex\\skills\r\n\
 WriteFilePath=C:\\Users\\demo\\.codex\\auth.json\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\models_cache.json\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\models_cache.json*\r\n\
 WriteFilePath=C:\\Users\\demo\\.codex\\sessions\r\n\
 WriteFilePath=C:\\Users\\demo\\.codex\\memories\r\n\
 WriteFilePath=C:\\Users\\demo\\.codex\\history.jsonl\r\n\
@@ -9049,7 +9368,12 @@ WriteFilePath=%AppData%\\Codex\r\n\
 WriteFilePath=%AppData%\\ChatGPT\r\n\
 WriteFilePath=%AppData%\\OpenAI\r\n\
 WriteFilePath=%LocalAppData%\\Packages\\OpenAI.Codex_*\r\n\
-WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n";
+WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n\
+WriteFilePath=%SystemRoot%\\SbiePst.dat*\r\n\
+WriteFilePath=%AppData%\\Microsoft\\Credentials\r\n\
+WriteFilePath=%LocalAppData%\\Microsoft\\Credentials\r\n\
+WriteFilePath=%AppData%\\Microsoft\\Vault\r\n\
+WriteFilePath=%LocalAppData%\\Microsoft\\Vault\r\n";
         fs::write(&ini_path, valid_box).unwrap();
         assert_eq!(check_gpt_auth_isolation_error(&cfg, "gpt1"), None);
 
@@ -10094,6 +10418,12 @@ WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n";
         // 1) Non-GPT target (Antigravity) still triggers OpenAI WinCred tombstoning when Codex is enabled
         let box_a_user = sb_root.join(r"boxA\user\current");
         fs::create_dir_all(&box_a_user).unwrap();
+        assert!(!should_clear_openai_wincred_on_launch(
+            &cfg, "boxA", &box_a_user, false, Some("prof_shared")
+        ));
+        let mut lines = read_ini_lines_auto(&ini_path).unwrap();
+        apply_sync_rules_in_memory(&mut lines, &cfg, &["boxA".into(), "boxB".into()]);
+        fs::write(&ini_path, lines.join("\r\n")).unwrap();
         assert!(should_clear_openai_wincred_on_launch(
             &cfg,
             "boxA",
@@ -10158,7 +10488,7 @@ WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n";
         let base_ini = format!(
             "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\n\
              WriteFilePath={u}\\.codex\\auth.json\r\n\
-             WriteFilePath={u}\\.codex\\models_cache.json\r\n\
+             WriteFilePath={u}\\.codex\\models_cache.json*\r\n\
              WriteFilePath={u}\\.codex\\sessions\r\n\
              WriteFilePath={u}\\.codex\\memories\r\n\
              WriteFilePath={u}\\.codex\\history.jsonl\r\n\
@@ -10168,7 +10498,12 @@ WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n";
              WriteFilePath=%AppData%\\ChatGPT\r\n\
              WriteFilePath=%AppData%\\OpenAI\r\n\
              WriteFilePath=%LocalAppData%\\Packages\\OpenAI.Codex_*\r\n\
-             WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n",
+             WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n\
+WriteFilePath=%SystemRoot%\\SbiePst.dat*\r\n\
+WriteFilePath=%AppData%\\Microsoft\\Credentials\r\n\
+WriteFilePath=%LocalAppData%\\Microsoft\\Credentials\r\n\
+WriteFilePath=%AppData%\\Microsoft\\Vault\r\n\
+WriteFilePath=%LocalAppData%\\Microsoft\\Vault\r\n",
             sb_root.display()
         );
         fs::write(&ini_path, &base_ini).unwrap();
@@ -10432,7 +10767,7 @@ WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n";
 [gpt1]\r\n\
 Enabled=y\r\n\
 WriteFilePath=C:\\Users\\demo\\.codex\\auth.json\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\models_cache.json\r\n\
+WriteFilePath=C:\\Users\\demo\\.codex\\models_cache.json*\r\n\
 WriteFilePath=C:\\Users\\demo\\.codex\\sessions\r\n\
 WriteFilePath=C:\\Users\\demo\\.codex\\memories\r\n\
 WriteFilePath=C:\\Users\\demo\\.codex\\history.jsonl\r\n\
@@ -10442,7 +10777,12 @@ WriteFilePath=%AppData%\\Codex\r\n\
 WriteFilePath=%AppData%\\ChatGPT\r\n\
 WriteFilePath=%AppData%\\OpenAI\r\n\
 WriteFilePath=%LocalAppData%\\Packages\\OpenAI.Codex_*\r\n\
-WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n";
+WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n\
+WriteFilePath=%SystemRoot%\\SbiePst.dat*\r\n\
+WriteFilePath=%AppData%\\Microsoft\\Credentials\r\n\
+WriteFilePath=%LocalAppData%\\Microsoft\\Credentials\r\n\
+WriteFilePath=%AppData%\\Microsoft\\Vault\r\n\
+WriteFilePath=%LocalAppData%\\Microsoft\\Vault\r\n";
 
         // Allowed: unscoped bare drive-root OpenPipePath + \Device\Mup\* directly on [gpt1]
         fs::write(

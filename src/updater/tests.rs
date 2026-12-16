@@ -688,3 +688,123 @@ fn cancellation_during_preparation_skips_conflict_resolution() {
     assert!(b.entries.iter().all(|e| e.status == Status::Cancelled));
     assert!(f.closes.borrow().is_empty());
 }
+
+#[test]
+fn clean_duplicate_copies_enforces_official_keep_running_guard_and_reprobe() {
+    let cfg = AppConfig {
+        user_home: r"C:\Users\cc".into(),
+        ..Default::default()
+    };
+    let official = LocalInstall {
+        exe_path: PathBuf::from(r"C:\Users\cc\AppData\Local\agy\bin\agy.exe"),
+        install_dir: PathBuf::from(r"C:\Users\cc\AppData\Local\agy\bin"),
+        version: "1.5.31".into(),
+        kind: InstallKind::Portable,
+        scope: InstallScope::User,
+    };
+    let legacy = LocalInstall {
+        exe_path: PathBuf::from(r"C:\Users\cc\.gemini\bin\agy.exe"),
+        install_dir: PathBuf::from(r"C:\Users\cc\.gemini\bin"),
+        version: "1.5.24".into(),
+        kind: InstallKind::Portable,
+        scope: InstallScope::User,
+    };
+    let path_dirs = vec![r"c:\users\cc\appdata\local\agy\bin".to_string()];
+    let diag_fn = |c: &AppConfig, t: &Target, copies: &[LocalInstall]| {
+        detect::diagnose_conflict_with(c, t, copies, &path_dirs, |_| false)
+    };
+    let cancel = AtomicBool::new(false);
+
+    // 1. Refuses deleting official canonical copy.
+    let err = clean_duplicate_copies_with(
+        &cfg,
+        "agy_cli",
+        std::slice::from_ref(&official.exe_path),
+        &cancel,
+        |_| Ok(Detection::Conflict(vec![official.clone(), legacy.clone()])),
+        diag_fn,
+        |_| Ok(vec![]),
+        |_, _, _| unreachable!(),
+    )
+    .unwrap_err();
+    assert!(err.contains("官方标准保留副本"), "{err}");
+
+    // 2. Refuses deleting all copies (even when neither is canonical).
+    let extra_a = LocalInstall {
+        exe_path: PathBuf::from(r"C:\Temp\a\agy.exe"),
+        install_dir: PathBuf::from(r"C:\Temp\a"),
+        version: "1.5.20".into(),
+        kind: InstallKind::Portable,
+        scope: InstallScope::User,
+    };
+    let extra_b = LocalInstall {
+        exe_path: PathBuf::from(r"C:\Temp\b\agy.exe"),
+        install_dir: PathBuf::from(r"C:\Temp\b"),
+        version: "1.5.21".into(),
+        kind: InstallKind::Portable,
+        scope: InstallScope::User,
+    };
+    let err = clean_duplicate_copies_with(
+        &cfg,
+        "agy_cli",
+        &[extra_a.exe_path.clone(), extra_b.exe_path.clone()],
+        &cancel,
+        |_| Ok(Detection::Conflict(vec![extra_a.clone(), extra_b.clone()])),
+        diag_fn,
+        |_| Ok(vec![]),
+        |_, _, _| unreachable!(),
+    )
+    .unwrap_err();
+    assert!(err.contains("至少必须保留 1 份"), "{err}");
+
+    // 3. Refuses when target duplicate is currently running.
+    let running_conflict = Conflict {
+        process: ProcessIdentity {
+            pid: 999,
+            creation_time: 1,
+            image_path: legacy.exe_path.clone(),
+        },
+        owner: ProcessOwner::Host,
+    };
+    let err = clean_duplicate_copies_with(
+        &cfg,
+        "agy_cli",
+        std::slice::from_ref(&legacy.exe_path),
+        &cancel,
+        |_| Ok(Detection::Conflict(vec![official.clone(), legacy.clone()])),
+        diag_fn,
+        |_| Ok(vec![running_conflict.clone()]),
+        |_, _, _| unreachable!(),
+    )
+    .unwrap_err();
+    assert!(err.contains("正在运行中") && err.contains("999"), "{err}");
+
+    // 4. Succeeds cleanly on legacy copy and returns re-probed Single official copy.
+    let mut cleaned = Vec::new();
+    let mut calls = 0usize;
+    let outcome = clean_duplicate_copies_with(
+        &cfg,
+        "agy_cli",
+        std::slice::from_ref(&legacy.exe_path),
+        &cancel,
+        |_| {
+            calls += 1;
+            if calls == 1 {
+                Ok(Detection::Conflict(vec![official.clone(), legacy.clone()]))
+            } else {
+                Ok(Detection::Single(official.clone()))
+            }
+        },
+        diag_fn,
+        |_| Ok(vec![]),
+        |copy, method, _| {
+            assert_eq!(*method, CleanupMethod::DeletePortableFile);
+            cleaned.push(copy.exe_path.clone());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(cleaned, vec![legacy.exe_path.clone()]);
+    assert_eq!(outcome.removed, vec![legacy.exe_path]);
+    assert_eq!(outcome.after, Detection::Single(official));
+}

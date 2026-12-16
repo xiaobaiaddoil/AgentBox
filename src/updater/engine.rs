@@ -173,7 +173,7 @@ fn cache_path(root: &Path, t: &Target, r: &Release) -> Result<PathBuf> {
 }
 
 // Mark the exact checked object for deletion while its ancestors remain locked.
-fn remove_cached_file(path: &Path) -> Result<bool> {
+fn remove_exact_file(path: &Path) -> Result<bool> {
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES | DELETE)
         .share_mode(0)
@@ -222,7 +222,7 @@ fn clear_under(dir: &Path, depth: usize) -> Result<usize> {
             "setup.exe" | "package.tgz" | "package.msix" | "package.zip"
         ) && meta.is_file()
             && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-            && remove_cached_file(&item.path())?
+            && remove_exact_file(&item.path())?
         {
             removed += 1;
         }
@@ -757,6 +757,122 @@ pub fn deploy(
     }
 }
 
+pub(super) fn clean_copy(
+    copy: &LocalInstall,
+    method: &detect::CleanupMethod,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    transport::check(cancel)?;
+    match method {
+        detect::CleanupMethod::DeletePortableFile => {
+            if copy.kind != InstallKind::Portable || copy.scope != InstallScope::User {
+                return Err("仅允许自动删除用户级便携单文件副本。".into());
+            }
+            safe_path(&copy.exe_path)?;
+            if shared_host(&copy.exe_path)
+                || !copy
+                    .exe_path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            {
+                return Err("安全保护：拒绝删除系统共享宿主或非可执行文件。".into());
+            }
+            let parent = copy.exe_path.parent().ok_or("无效副本路径")?;
+            let dirs = directories(parent, false)?;
+            let removed = remove_exact_file(&copy.exe_path)?;
+            drop(dirs);
+            if !removed {
+                return Err("目标不是普通文件或含重解析点，已拒绝删除。".into());
+            }
+            // Gently remove dedicated legacy `.gemini\bin` directory ONLY if completely empty.
+            if copy
+                .install_dir
+                .to_string_lossy()
+                .replace('/', r"\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+                .ends_with(r"\.gemini\bin")
+            {
+                let _ = fs::remove_dir(&copy.install_dir);
+            }
+            Ok(())
+        }
+        detect::CleanupMethod::NpmUninstall { prefix, package } => {
+            if !matches!(&copy.kind, InstallKind::NpmGlobal { prefix: p, package: pkg } if p == prefix && pkg == package)
+            {
+                return Err("npm 副本身份与卸载参数不匹配。".into());
+            }
+            safe_path(prefix)?;
+            if !npm_name(package) {
+                return Err("非法 npm 包名。".into());
+            }
+            let (node, cli) = npm_tools(prefix)?;
+            let _dirs = directories(cli.parent().unwrap(), false)?;
+            let node_file = lock_file(&node)?;
+            if !matches!(
+                trust::publisher(&node, &node_file).as_deref(),
+                Some("OpenJS Foundation" | "Node.js Foundation")
+            ) {
+                return Err("Node 运行时数字签名不可信，已拒绝执行 npm 卸载。".into());
+            }
+            let _cli = lock_file(&cli)?;
+            transport::check(cancel)?;
+            let mut cmd = Command::new(node);
+            cmd.arg(cli)
+                .args(["uninstall", "--global", "--prefix"])
+                .arg(prefix)
+                .args(["--no-audit", "--no-fund"])
+                .arg(package)
+                .creation_flags(CREATE_NO_WINDOW);
+            let out = sandboxie::run_command_output_with_timeout(&mut cmd, 120_000, "npm uninstall")?;
+            transport::check(cancel)?;
+            if !out.status.success() {
+                let err_msg = String::from_utf8_lossy(&out.stderr);
+                let brief = err_msg.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                return Err(format!(
+                    "npm uninstall 失败 ({:?}){}",
+                    out.status.code(),
+                    if brief.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {brief}")
+                    }
+                ));
+            }
+            Ok(())
+        }
+        detect::CleanupMethod::WingetUninstall { package_id } => {
+            if !matches!(&copy.kind, InstallKind::Winget { package_id: id } if id == package_id) {
+                return Err("WinGet 副本身份与卸载参数不匹配。".into());
+            }
+            if !atom(package_id) || !package_id.contains('.') {
+                return Err("非法 WinGet 包 ID。".into());
+            }
+            let path = winget()?;
+            let file = lock_file(&path)?;
+            if trust::publisher(&path, &file).as_deref() != Some("Microsoft Corporation") {
+                return Err("WinGet 数字签名不可信，已拒绝执行卸载。".into());
+            }
+            transport::check(cancel)?;
+            let mut cmd = Command::new(&path);
+            cmd.args(["uninstall", "--id", package_id, "--exact", "--disable-interactivity"])
+                .creation_flags(CREATE_NO_WINDOW);
+            let out =
+                sandboxie::run_command_output_with_timeout(&mut cmd, 120_000, "WinGet uninstall")?;
+            transport::check(cancel)?;
+            if !out.status.success() {
+                return Err(format!("WinGet 卸载失败 ({:?})", out.status.code()));
+            }
+            Ok(())
+        }
+        detect::CleanupMethod::ManualNativeUninstall => {
+            Err("原生安装目录或系统级应用不支持自动删除，请通过 Windows 卸载程序或打开目录手动移除。".into())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,5 +1055,95 @@ mod tests {
             query("ChatGPT 9PLM9XGG6VKS 2.9.0 2.10.0.7\nChatGPT 9PLM9XGG6VKS 2.9.0 2.10.0.7")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn clean_portable_copy_deletes_exact_file_and_rejects_hardlink_junction_and_shared_host() {
+        let root = winapi::unique_temp_path(&env::temp_dir().join("agentbox-clean-copy"));
+        let bin = root.join(r".gemini\bin");
+        fs::create_dir_all(&bin).unwrap();
+        let legacy = bin.join("agy.exe");
+        let sibling = root.join("official_agy.exe");
+        fs::write(&legacy, b"old-agy").unwrap();
+        fs::write(&sibling, b"new-agy").unwrap();
+
+        let copy = LocalInstall {
+            exe_path: legacy.clone(),
+            install_dir: bin.clone(),
+            version: "1.5.24".into(),
+            kind: InstallKind::Portable,
+            scope: InstallScope::User,
+        };
+        let cancel = AtomicBool::new(false);
+        clean_copy(&copy, &detect::CleanupMethod::DeletePortableFile, &cancel).unwrap();
+        assert!(!legacy.exists());
+        // Empty `.gemini\bin` is tidied automatically, while sibling official file stays intact.
+        assert!(!bin.exists());
+        assert_eq!(fs::read(&sibling).unwrap(), b"new-agy");
+
+        // Hardlink to official binary must be rejected without deleting either file.
+        fs::create_dir_all(&bin).unwrap();
+        fs::hard_link(&sibling, &legacy).unwrap();
+        assert!(clean_copy(&copy, &detect::CleanupMethod::DeletePortableFile, &cancel).is_err());
+        assert!(legacy.exists() && sibling.exists());
+        fs::remove_file(&legacy).unwrap();
+
+        // Shared host executable (e.g. node.exe) and Machine-scope portable must be rejected.
+        let node = bin.join("node.exe");
+        fs::write(&node, b"node").unwrap();
+        let shared_copy = LocalInstall {
+            exe_path: node.clone(),
+            ..copy.clone()
+        };
+        assert!(
+            clean_copy(&shared_copy, &detect::CleanupMethod::DeletePortableFile, &cancel).is_err()
+        );
+        assert!(node.exists());
+        fs::remove_file(&node).unwrap();
+
+        let machine_copy = LocalInstall {
+            exe_path: sibling.clone(),
+            install_dir: root.clone(),
+            scope: InstallScope::Machine,
+            ..copy
+        };
+        assert!(
+            clean_copy(&machine_copy, &detect::CleanupMethod::DeletePortableFile, &cancel).is_err()
+        );
+        assert!(sibling.exists());
+
+        // Junction ancestor must be rejected without touching the external target.
+        let external = winapi::unique_temp_path(&env::temp_dir().join("agentbox-clean-ext"));
+        fs::create_dir(&external).unwrap();
+        let ext_exe = external.join("agy.exe");
+        fs::write(&ext_exe, b"keep-external").unwrap();
+        let link = root.join("junc");
+        let mk = Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&external)
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(mk.status.success());
+        let junc_copy = LocalInstall {
+            exe_path: link.join("agy.exe"),
+            install_dir: link.clone(),
+            version: "1.5.24".into(),
+            kind: InstallKind::Portable,
+            scope: InstallScope::User,
+        };
+        assert!(
+            clean_copy(&junc_copy, &detect::CleanupMethod::DeletePortableFile, &cancel).is_err()
+        );
+        assert_eq!(fs::read(&ext_exe).unwrap(), b"keep-external");
+
+        fs::remove_dir(link).unwrap();
+        fs::remove_file(ext_exe).unwrap();
+        fs::remove_dir(external).unwrap();
+        fs::remove_file(sibling).unwrap();
+        fs::remove_dir(&bin).unwrap();
+        fs::remove_dir(bin.parent().unwrap()).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 }

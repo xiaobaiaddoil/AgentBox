@@ -372,6 +372,519 @@ pub(super) fn probe_inner(cfg: &AppConfig, t: &Target, run_cli: bool) -> Result<
     Ok(unique(found))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyRole {
+    /// Matches official documented path / active registered install — recommended to keep.
+    OfficialCanonical,
+    /// Non-official legacy or redundant path — safe to auto-clean.
+    RemovableDuplicate,
+    /// Ambiguous, newer non-official copy, or native directory requiring manual review.
+    ManualReview,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CleanupMethod {
+    /// Safely delete single user-scope portable executable (exclusive handle, no reparse/hardlink).
+    DeletePortableFile,
+    /// Run `node.exe npm-cli.js uninstall --global --prefix <prefix> <package>`.
+    NpmUninstall { prefix: PathBuf, package: String },
+    /// Run verified `winget.exe uninstall --id <package_id> --exact --disable-interactivity`.
+    WingetUninstall { package_id: String },
+    /// Native multi-file directory, MSIX, or machine-scope copy — never blindly deleted.
+    ManualNativeUninstall,
+}
+
+impl CleanupMethod {
+    pub fn is_automated(&self) -> bool {
+        !matches!(self, Self::ManualNativeUninstall)
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Self::DeletePortableFile => "安全删除该非官方便携可执行文件".into(),
+            Self::NpmUninstall { prefix, package } => {
+                format!("通过 npm 卸载 {package}（prefix: {}）", prefix.display())
+            }
+            Self::WingetUninstall { package_id } => format!("通过 WinGet 卸载 {package_id}"),
+            Self::ManualNativeUninstall => "需通过 Windows 卸载程序或打开所在目录手动移除".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyDiagnosis {
+    pub install: LocalInstall,
+    pub role: CopyRole,
+    pub active_in_path: bool,
+    pub cleanup: Option<CleanupMethod>,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictDiagnosis {
+    pub cause: String,
+    pub official_path_guide: String,
+    pub copies: Vec<CopyDiagnosis>,
+}
+
+impl ConflictDiagnosis {
+    pub fn official_count(&self) -> usize {
+        self.copies
+            .iter()
+            .filter(|c| c.role == CopyRole::OfficialCanonical)
+            .count()
+    }
+
+    pub fn removable_copies(&self) -> Vec<&CopyDiagnosis> {
+        self.copies
+            .iter()
+            .filter(|c| {
+                c.role == CopyRole::RemovableDuplicate
+                    && c.cleanup.as_ref().is_some_and(CleanupMethod::is_automated)
+            })
+            .collect()
+    }
+
+    pub fn can_auto_clean(&self) -> bool {
+        self.official_count() == 1 && !self.removable_copies().is_empty()
+    }
+}
+
+fn norm_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', r"\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn path_match_index(copy: &LocalInstall, path_dirs: &[String]) -> Option<usize> {
+    let dir = match &copy.kind {
+        InstallKind::NpmGlobal { prefix, .. } => norm_path(prefix),
+        InstallKind::Portable | InstallKind::Native | InstallKind::Winget { .. } => {
+            norm_path(&copy.install_dir)
+        }
+        InstallKind::Msix { .. } => return None,
+    };
+    path_dirs.iter().position(|p| p == &dir)
+}
+
+fn is_strictly_newer(a: &LocalInstall, b: &LocalInstall) -> bool {
+    matches!(
+        (Version::parse(&a.version), Version::parse(&b.version)),
+        (Ok(va), Ok(vb)) if va > vb
+    )
+}
+
+pub(super) fn cleanup_method_for(copy: &LocalInstall) -> CleanupMethod {
+    match &copy.kind {
+        InstallKind::Portable
+            if copy.scope == InstallScope::User
+                && engine::safe_path(&copy.exe_path).is_ok()
+                && !engine::shared_host(&copy.exe_path)
+                && copy
+                    .exe_path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe")) =>
+        {
+            CleanupMethod::DeletePortableFile
+        }
+        InstallKind::NpmGlobal { prefix, package }
+            if engine::safe_path(prefix).is_ok() && npm_name(package) =>
+        {
+            CleanupMethod::NpmUninstall {
+                prefix: prefix.clone(),
+                package: package.clone(),
+            }
+        }
+        InstallKind::Winget { package_id } if atom(package_id) && package_id.contains('.') => {
+            CleanupMethod::WingetUninstall {
+                package_id: package_id.clone(),
+            }
+        }
+        _ => CleanupMethod::ManualNativeUninstall,
+    }
+}
+
+fn official_gui_dir_name(id: &str) -> Option<&'static str> {
+    match id {
+        "ag_agent" => Some("Antigravity"),
+        "ag_ide" => Some("Antigravity IDE"),
+        "cursor" => Some("Cursor"),
+        "windsurf" => Some("Windsurf"),
+        _ => None,
+    }
+}
+
+pub fn diagnose_conflict(
+    cfg: &AppConfig,
+    target: &Target,
+    copies: &[LocalInstall],
+) -> ConflictDiagnosis {
+    let paths = env::var_os("PATH").unwrap_or_default();
+    let path_dirs: Vec<String> = env::split_paths(&paths)
+        .filter(|p| p.is_absolute())
+        .map(|p| norm_path(&p))
+        .collect();
+    diagnose_conflict_with(cfg, target, copies, &path_dirs, |dir| {
+        winapi::is_registered_uninstall_dir(dir)
+    })
+}
+
+pub(super) fn diagnose_conflict_with(
+    cfg: &AppConfig,
+    target: &Target,
+    copies: &[LocalInstall],
+    path_dirs: &[String],
+    mut is_registered: impl FnMut(&Path) -> bool,
+) -> ConflictDiagnosis {
+    let home = Path::new(&cfg.user_home);
+    let id = target.id();
+    let path_indices: Vec<Option<usize>> = copies
+        .iter()
+        .map(|c| path_match_index(c, path_dirs))
+        .collect();
+    let best_path_idx = path_indices.iter().flatten().copied().min();
+    let active_flags: Vec<bool> = path_indices
+        .iter()
+        .map(|idx| idx.is_some() && *idx == best_path_idx)
+        .collect();
+    let unique_active = {
+        let mut iter = active_flags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &active)| active.then_some(i));
+        match (iter.next(), iter.next()) {
+            (Some(i), None) => Some(i),
+            _ => None,
+        }
+    };
+
+    let agy_official = norm_path(&home.join(r"AppData\Local\agy\bin\agy.exe"));
+    let agy_legacy = norm_path(&home.join(r".gemini\bin\agy.exe"));
+    let claude_native = norm_path(&home.join(r".local\bin\claude.exe"));
+
+    let (canonical, cause, official_path_guide): (Option<usize>, String, String) =
+        if let Some(spec) = target.custom_spec() {
+            let guide = "自定义程序以配置中指定的应用路径或当前 PATH 唯一生效的 npm prefix 为准。"
+                .to_string();
+            if let Some(expected) = &spec.exe_path {
+                let want = norm_path(Path::new(expected));
+                let matches: Vec<usize> = copies
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| (norm_path(&c.exe_path) == want).then_some(i))
+                    .collect();
+                if matches.len() == 1 {
+                    (
+                        Some(matches[0]),
+                        "同时检测到配置指定的目标路径与其他位置的同名副本。".into(),
+                        guide,
+                    )
+                } else {
+                    (
+                        None,
+                        "检测到多个副本，请核对自定义配置路径后清理多余副本。".into(),
+                        guide,
+                    )
+                }
+            } else if spec.package.is_some() && unique_active.is_some() {
+                (
+                    unique_active,
+                    "在多个 npm 全局 prefix 中检测到同一个包，当前 PATH 仅生效其中 1 份，其余副本被遮蔽。"
+                        .into(),
+                    guide,
+                )
+            } else {
+                (
+                    None,
+                    "检测到多个 npm 全局副本且未在 PATH 中唯一命中，请核对后选择清理多余副本。"
+                        .into(),
+                    guide,
+                )
+            }
+        } else {
+            match id {
+                "agy_cli" => {
+                    let guide = "官方标准路径：%LocalAppData%\\agy\\bin\\agy.exe（antigravity.google 官方安装脚本默认目录）"
+                        .to_string();
+                    let official_matches: Vec<usize> = copies
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| (norm_path(&c.exe_path) == agy_official).then_some(i))
+                        .collect();
+                    let has_legacy = copies
+                        .iter()
+                        .any(|c| norm_path(&c.exe_path) == agy_legacy);
+                    if official_matches.len() == 1 {
+                        let cause = if has_legacy {
+                            "Antigravity CLI (agy) 官方安装目录已从早期 %UserProfile%\\.gemini\\bin 迁移至 %LocalAppData%\\agy\\bin\\agy.exe，旧目录残留的 agy.exe 导致多副本冲突。"
+                        } else {
+                            "同时检测到官方标准目录 (%LocalAppData%\\agy\\bin\\agy.exe) 与其他非标准路径的 agy.exe 副本，导致更新器无法确定唯一目标。"
+                        };
+                        (Some(official_matches[0]), cause.into(), guide)
+                    } else {
+                        (
+                            None,
+                            "在多个非官方路径检测到 agy.exe 副本，均不位于官方标准路径 %LocalAppData%\\agy\\bin\\agy.exe，请核对后清理或改用官方脚本重装。"
+                                .into(),
+                            guide,
+                        )
+                    }
+                }
+                "claude_cli" => {
+                    let guide = "Anthropic 官方 Windows 原生路径为 %UserProfile%\\.local\\bin\\claude.exe；若使用 npm 全局安装，应仅保留当前 PATH 生效的唯一 npm prefix。"
+                        .to_string();
+                    let native_idx = copies
+                        .iter()
+                        .position(|c| norm_path(&c.exe_path) == claude_native);
+                    match (native_idx, unique_active) {
+                        (Some(ni), Some(ai)) if ni == ai => (
+                            Some(ni),
+                            "同时检测到官方原生路径 (%UserProfile%\\.local\\bin\\claude.exe) 与其他渠道（npm / WinGet / 旧目录）副本，当前 PATH 已优先命中官方原生副本。"
+                                .into(),
+                            guide,
+                        ),
+                        (Some(ni), None) => (
+                            Some(ni),
+                            "同时检测到官方原生路径 (%UserProfile%\\.local\\bin\\claude.exe) 与其他非标准路径副本。"
+                                .into(),
+                            guide,
+                        ),
+                        (None, Some(ai)) => (
+                            Some(ai),
+                            "在多个安装渠道或 npm prefix 中检测到重复的 Claude Code CLI，当前 PATH 仅生效其中 1 份，其余副本已被遮蔽。"
+                                .into(),
+                            guide,
+                        ),
+                        (Some(ni), Some(ai)) => {
+                            if is_strictly_newer(&copies[ai], &copies[ni]) {
+                                (
+                                    Some(ai),
+                                    "同时存在当前 PATH 生效的新版渠道副本与未生效的旧版原生路径副本，其余副本已被遮蔽。"
+                                        .into(),
+                                    guide,
+                                )
+                            } else {
+                                (
+                                    None,
+                                    "同时存在官方原生路径 (%UserProfile%\\.local\\bin\\claude.exe) 与 PATH 优先命中的另一渠道副本，请确认希望保留的安装渠道后再清理多余副本。"
+                                        .into(),
+                                    guide,
+                                )
+                            }
+                        }
+                        (None, None) => (
+                            None,
+                            "检测到多个 Claude Code CLI 副本且未在 PATH 中唯一命中，请核对版本与路径后清理多余副本。"
+                                .into(),
+                            guide,
+                        ),
+                    }
+                }
+                "codex_cli" | "gemini_cli" => {
+                    let guide = if id == "codex_cli" {
+                        "官方推荐使用 npm 全局安装（@openai/codex），本机应仅保留当前 PATH 生效的唯一 npm prefix 副本。"
+                    } else {
+                        "官方推荐使用 npm 全局安装（@google/gemini-cli），本机应仅保留当前 PATH 生效的唯一 npm prefix 副本。"
+                    }
+                    .to_string();
+                    if let Some(ai) = unique_active {
+                        (
+                            Some(ai),
+                            "检测到多个 npm prefix 或多渠道重复安装（常见于切换 Node/npm 全局目录后残留旧副本），当前 PATH 仅命中其中 1 份，其余副本已被遮蔽。"
+                                .into(),
+                            guide,
+                        )
+                    } else {
+                        (
+                            None,
+                            "检测到多个安装副本但均未出现在当前 PATH 中，无法自动确定生效副本，请核对后清理多余副本。"
+                                .into(),
+                            guide,
+                        )
+                    }
+                }
+                "gpt_desktop" => {
+                    let guide = "官方 Windows 桌面端通过 Microsoft Store (MSIX: OpenAI.Codex_2p2nqsd0c76g0) 分发。"
+                        .to_string();
+                    let store_matches: Vec<usize> = copies
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| {
+                            matches!(&c.kind, InstallKind::Msix { package_family } if package_family == DESKTOP)
+                                .then_some(i)
+                        })
+                        .collect();
+                    if store_matches.len() == 1 {
+                        (
+                            Some(store_matches[0]),
+                            "同时检测到 Microsoft Store 官方应用包 (OpenAI.Codex) 与其他旧版包或独立可执行副本。"
+                                .into(),
+                            guide,
+                        )
+                    } else {
+                        (
+                            None,
+                            "检测到多个桌面端副本，请通过 Windows「已安装的应用」保留唯一官方版本。"
+                                .into(),
+                            guide,
+                        )
+                    }
+                }
+                _ if official_gui_dir_name(id).is_some() => {
+                    let app_name = official_gui_dir_name(id).unwrap();
+                    let guide = format!(
+                        "官方默认用户安装目录为 %LocalAppData%\\Programs\\{app_name}，或以 Windows 卸载注册表登记的正式安装目录为准。"
+                    );
+                    let default_dir =
+                        norm_path(&home.join(r"AppData\Local\Programs").join(app_name));
+                    let registered_matches: Vec<usize> = copies
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| is_registered(&c.install_dir).then_some(i))
+                        .collect();
+                    let default_matches: Vec<usize> = copies
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| (norm_path(&c.install_dir) == default_dir).then_some(i))
+                        .collect();
+                    if registered_matches.len() == 1 {
+                        (
+                            Some(registered_matches[0]),
+                            "同时检测到 Windows 卸载注册表登记的正式安装目录与未登记目录（常见于更改安装路径或残留旧目录）。"
+                                .into(),
+                            guide,
+                        )
+                    } else if registered_matches.is_empty() && default_matches.len() == 1 {
+                        (
+                            Some(default_matches[0]),
+                            "同时检测到官方默认用户目录与其他目录副本（可能同时存在用户级与系统级安装）。"
+                                .into(),
+                            guide,
+                        )
+                    } else {
+                        (
+                            None,
+                            "同时检测到多个桌面程序安装目录（例如用户级与系统级并存），请通过 Windows「已安装的应用」卸载多余版本。"
+                                .into(),
+                            guide,
+                        )
+                    }
+                }
+                _ => (
+                    None,
+                    "检测到多个安装副本，请核对路径与版本后保留唯一副本。".into(),
+                    "请保留唯一正式安装路径并移除其余旧副本。".into(),
+                ),
+            }
+        };
+
+    let mut diagnosed: Vec<CopyDiagnosis> = copies
+        .iter()
+        .enumerate()
+        .map(|(i, copy)| {
+            let active_in_path = active_flags[i];
+            if canonical == Some(i) {
+                let reason = if id == "agy_cli" && norm_path(&copy.exe_path) == agy_official {
+                    if active_in_path {
+                        "位于官方标准安装路径 (%LocalAppData%\\agy\\bin\\agy.exe) 且当前 PATH 优先命中，推荐保留。"
+                    } else {
+                        "位于官方标准安装路径 (%LocalAppData%\\agy\\bin\\agy.exe)，推荐保留。"
+                    }
+                } else if id == "claude_cli" && norm_path(&copy.exe_path) == claude_native {
+                    if active_in_path {
+                        "位于 Anthropic 官方原生安装路径 (%UserProfile%\\.local\\bin\\claude.exe) 且当前 PATH 生效，推荐保留。"
+                    } else {
+                        "位于 Anthropic 官方原生安装路径 (%UserProfile%\\.local\\bin\\claude.exe)，推荐保留。"
+                    }
+                } else if matches!(&copy.kind, InstallKind::Msix { package_family } if package_family == DESKTOP) {
+                    "Microsoft Store 官方分发包 (OpenAI.Codex)，推荐保留。"
+                } else if active_in_path {
+                    "当前系统 PATH 优先命中的生效安装路径，推荐保留。"
+                } else if official_gui_dir_name(id).is_some() {
+                    "系统卸载注册表登记或官方默认安装目录，推荐保留。"
+                } else {
+                    "匹配推荐主路径，建议保留。"
+                };
+                CopyDiagnosis {
+                    install: copy.clone(),
+                    role: CopyRole::OfficialCanonical,
+                    active_in_path,
+                    cleanup: None,
+                    reason: reason.into(),
+                }
+            } else {
+                let method = cleanup_method_for(copy);
+                if let Some(ci) = canonical {
+                    if is_strictly_newer(copy, &copies[ci]) {
+                        CopyDiagnosis {
+                            install: copy.clone(),
+                            role: CopyRole::ManualReview,
+                            active_in_path,
+                            cleanup: Some(method),
+                            reason: "虽不在推荐主路径，但版本号高于推荐副本，请核对后再决定清理或升级官方副本。"
+                                .into(),
+                        }
+                    } else if method.is_automated() {
+                        let reason = if id == "agy_cli" && norm_path(&copy.exe_path) == agy_legacy {
+                            "早期版本迁路径前的非官方旧副本 (%UserProfile%\\.gemini\\bin\\agy.exe)，已被官方目录替代，建议删除。"
+                        } else if matches!(copy.kind, InstallKind::NpmGlobal { .. }) {
+                            "未被当前 PATH 命中的冗余 npm 全局副本，建议通过 npm uninstall 卸载。"
+                        } else if matches!(copy.kind, InstallKind::Winget { .. }) {
+                            "被当前生效通道遮蔽的冗余 WinGet 副本，建议通过 WinGet 卸载。"
+                        } else {
+                            "位于非官方路径的多余便携副本，建议删除。"
+                        };
+                        CopyDiagnosis {
+                            install: copy.clone(),
+                            role: CopyRole::RemovableDuplicate,
+                            active_in_path,
+                            cleanup: Some(method),
+                            reason: reason.into(),
+                        }
+                    } else {
+                        CopyDiagnosis {
+                            install: copy.clone(),
+                            role: CopyRole::ManualReview,
+                            active_in_path,
+                            cleanup: Some(method),
+                            reason: "非推荐路径的原生目录或系统级应用，为防误删请通过 Windows 卸载程序或打开目录手动移除。"
+                                .into(),
+                        }
+                    }
+                } else {
+                    let reason = if !method.is_automated() {
+                        "原生目录或系统级安装，请先人工核对后通过系统卸载程序处理。"
+                    } else if active_in_path {
+                        "当前 PATH 命中此副本，但与另一路径/渠道冲突，请确认保留哪一份。"
+                    } else {
+                        "未自动确定唯一官方主副本，请核对版本与路径后按需清理多余副本。"
+                    };
+                    CopyDiagnosis {
+                        install: copy.clone(),
+                        role: CopyRole::ManualReview,
+                        active_in_path,
+                        cleanup: Some(method),
+                        reason: reason.into(),
+                    }
+                }
+            }
+        })
+        .collect();
+
+    diagnosed.sort_by_key(|c| match c.role {
+        CopyRole::OfficialCanonical => 0,
+        CopyRole::RemovableDuplicate => 1,
+        CopyRole::ManualReview => 2,
+    });
+
+    ConflictDiagnosis {
+        cause,
+        official_path_guide,
+        copies: diagnosed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +992,161 @@ mod tests {
         assert_eq!(
             scope(Path::new(r"D:\Program Files Other\Cursor")),
             InstallScope::User
+        );
+    }
+
+    #[test]
+    fn agy_conflict_identifies_official_path_and_legacy_gemini_copy() {
+        let cfg = AppConfig {
+            user_home: r"C:\Users\cc".into(),
+            ..Default::default()
+        };
+        let target = Target {
+            id: "agy_cli".into(),
+            custom: None,
+            trusted: true,
+        };
+        let official = LocalInstall {
+            exe_path: PathBuf::from(r"C:\Users\cc\AppData\Local\agy\bin\agy.exe"),
+            install_dir: PathBuf::from(r"C:\Users\cc\AppData\Local\agy\bin"),
+            version: "1.5.31".into(),
+            kind: InstallKind::Portable,
+            scope: InstallScope::User,
+        };
+        let legacy = LocalInstall {
+            exe_path: PathBuf::from(r"C:\Users\cc\.gemini\bin\agy.exe"),
+            install_dir: PathBuf::from(r"C:\Users\cc\.gemini\bin"),
+            version: "1.5.24".into(),
+            kind: InstallKind::Portable,
+            scope: InstallScope::User,
+        };
+        let path_dirs = vec![r"c:\users\cc\appdata\local\agy\bin".into()];
+        let diag = diagnose_conflict_with(
+            &cfg,
+            &target,
+            &[legacy.clone(), official.clone()],
+            &path_dirs,
+            |_| false,
+        );
+        assert!(diag.can_auto_clean());
+        assert_eq!(diag.official_count(), 1);
+        assert_eq!(diag.copies[0].role, CopyRole::OfficialCanonical);
+        assert_eq!(diag.copies[0].install.exe_path, official.exe_path);
+        assert!(diag.copies[0].active_in_path);
+        assert!(diag.copies[0].cleanup.is_none());
+        assert_eq!(diag.copies[1].role, CopyRole::RemovableDuplicate);
+        assert_eq!(diag.copies[1].install.exe_path, legacy.exe_path);
+        assert_eq!(diag.copies[1].cleanup, Some(CleanupMethod::DeletePortableFile));
+        assert!(diag.cause.contains(".gemini\\bin"));
+        assert!(diag.official_path_guide.contains("%LocalAppData%\\agy\\bin\\agy.exe"));
+
+        // Safety: if the legacy copy is strictly newer than official, require manual review.
+        let newer_legacy = LocalInstall {
+            version: "1.6.0".into(),
+            ..legacy
+        };
+        let guarded = diagnose_conflict_with(
+            &cfg,
+            &target,
+            &[official, newer_legacy],
+            &path_dirs,
+            |_| false,
+        );
+        assert!(!guarded.can_auto_clean());
+        assert_eq!(guarded.copies[1].role, CopyRole::ManualReview);
+    }
+
+    #[test]
+    fn npm_multi_prefix_conflict_keeps_active_path_and_marks_shadowed_uninstall() {
+        let cfg = AppConfig {
+            user_home: r"C:\Users\cc".into(),
+            ..Default::default()
+        };
+        let target = Target {
+            id: "codex_cli".into(),
+            custom: None,
+            trusted: true,
+        };
+        let active = LocalInstall {
+            exe_path: PathBuf::from(r"E:\Env\nodejs\node_modules\@openai\codex\bin\codex.js"),
+            install_dir: PathBuf::from(r"E:\Env\nodejs\node_modules\@openai\codex"),
+            version: "0.177.4".into(),
+            kind: InstallKind::NpmGlobal {
+                prefix: PathBuf::from(r"E:\Env\nodejs"),
+                package: "@openai/codex".into(),
+            },
+            scope: InstallScope::User,
+        };
+        let shadowed = LocalInstall {
+            exe_path: PathBuf::from(
+                r"C:\Users\cc\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js",
+            ),
+            install_dir: PathBuf::from(
+                r"C:\Users\cc\AppData\Roaming\npm\node_modules\@openai\codex",
+            ),
+            version: "0.150.0".into(),
+            kind: InstallKind::NpmGlobal {
+                prefix: PathBuf::from(r"C:\Users\cc\AppData\Roaming\npm"),
+                package: "@openai/codex".into(),
+            },
+            scope: InstallScope::User,
+        };
+        let path_dirs = vec![
+            r"e:\env\nodejs".into(),
+            r"c:\users\cc\appdata\roaming\npm".into(),
+        ];
+        let diag =
+            diagnose_conflict_with(&cfg, &target, &[shadowed, active], &path_dirs, |_| false);
+        assert!(diag.can_auto_clean());
+        assert_eq!(diag.copies[0].role, CopyRole::OfficialCanonical);
+        assert!(diag.copies[0].active_in_path);
+        assert_eq!(diag.copies[1].role, CopyRole::RemovableDuplicate);
+        assert!(!diag.copies[1].active_in_path);
+        assert_eq!(
+            diag.copies[1].cleanup,
+            Some(CleanupMethod::NpmUninstall {
+                prefix: PathBuf::from(r"C:\Users\cc\AppData\Roaming\npm"),
+                package: "@openai/codex".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn gui_native_conflict_never_recommends_raw_directory_deletion() {
+        let cfg = AppConfig {
+            user_home: r"C:\Users\cc".into(),
+            ..Default::default()
+        };
+        let target = Target {
+            id: "ag_ide".into(),
+            custom: None,
+            trusted: true,
+        };
+        let registered = LocalInstall {
+            exe_path: PathBuf::from(r"D:\Program Files\Antigravity IDE\Antigravity IDE.exe"),
+            install_dir: PathBuf::from(r"D:\Program Files\Antigravity IDE"),
+            version: "2.9.0".into(),
+            kind: InstallKind::Native,
+            scope: InstallScope::Machine,
+        };
+        let extra = LocalInstall {
+            exe_path: PathBuf::from(
+                r"C:\Users\cc\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
+            ),
+            install_dir: PathBuf::from(r"C:\Users\cc\AppData\Local\Programs\Antigravity IDE"),
+            version: "2.8.0".into(),
+            kind: InstallKind::Native,
+            scope: InstallScope::User,
+        };
+        let diag = diagnose_conflict_with(&cfg, &target, &[extra, registered], &[], |dir| {
+            dir == Path::new(r"D:\Program Files\Antigravity IDE")
+        });
+        assert!(!diag.can_auto_clean());
+        assert_eq!(diag.copies[0].role, CopyRole::OfficialCanonical);
+        assert_eq!(diag.copies[1].role, CopyRole::ManualReview);
+        assert_eq!(
+            diag.copies[1].cleanup,
+            Some(CleanupMethod::ManualNativeUninstall)
         );
     }
 }
