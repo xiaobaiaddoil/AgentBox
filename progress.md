@@ -1154,3 +1154,20 @@
   - `src/ui.rs`：同步重置 Antigravity 登录态确认弹窗文案。
   - `docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/notes/2026-12-17-sandbox-full-host-access.md`、`progress.md`：同步架构说明、长期记忆与进度日志。
 - 回滚方式：改动全部位于本地独立分支 `fix/antigravity-auth-isolation`（基于 `feature/updater-conflict-cleanup`，未合并 `main`、未推送远端），可随时 `git checkout main` 或 `git revert` 回退。
+
+
+## 2026-12-17 - Task: 将 `feature/updater-conflict-cleanup`（`26c9820`）与 `fix/antigravity-auth-isolation`（`b653531`）合并至 `main`
+
+### What was done
+- 按用户确认将 `fix/antigravity-auth-isolation`（包含其父提交 `26c9820` 多副本官方路径冲突诊断/安全清理，以及 `b653531` 全盘直通下 `SbiePst.dat*` 与 Antigravity Unified Session 隔离修复）通过 `--no-ff` 无冲突合并至 `main`（合并提交 `2011bdd`）。
+- 未推送远端、未删除任何本地分支。
+
+### Testing
+- `cargo test --offline`（在 `main` 上）：**179 passed; 0 failed**（1.80s）。
+- `cargo clippy --offline --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**0 errors; 0 warnings**。
+- 源码树与 `b653531` 逐文件一致（`git diff b653531..HEAD` 为空）；根目录 `AgentBox.exe`（`5,789,696` bytes）SHA-256 = `04D61DA89D41EBCCC277E35EE4132ADF027B101C93F00AA76F099E59CC84ADD7`，与 Release 构建产物逐字节一致。
+
+### Notes
+- 改动文件清单：
+  - `progress.md`：追加 `2011bdd` 合入 `main` 记录。
+- 回滚方式：在 `main` 执行 `git revert -m 1 2011bdd` 可完整回退本次合并（原分支 `feature/updater-conflict-cleanup` 与 `fix/antigravity-auth-isolation` 均保留未删除）。
