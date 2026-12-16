@@ -14,3 +14,4 @@
 - [2026-12-14 - OpenAI GPT / Codex 桌面端与 CLI 多账号沙箱隔离原则](./notes/2026-12-14-gpt-desktop-cli-isolation.md)：桌面端与 CLI 同沙盒共用独立账号、跨沙盒严格隔离；采用沙盒内原生删除墓碑阻断宿主机 `auth.json` Copy-on-Write 串号与 Fail-Closed INI 预检。
 - [2026-12-15 - Google × Codex 独立账号集合自由组合与可切换 Codex 认证档案库](./notes/2026-12-15-codex-auth-vault-composition.md)：建立受 `ClosedFilePath` 保护的 Codex 认证档案库，支持沙盒热切换/启动自愈、宿主机一键切换（含首次自动备份与 Token 回写）以及 Google × Codex 正交组合。
 - [2026-12-16 - 彻底移除代理功能与 Less-is-More 三标签页极简 UI 重构](./notes/2026-12-16-no-proxy-less-is-more-ui.md)：全链路去除本地中继与宿主机代理回退（兼容旧 `config.json`），将 UI 收敛为「工作台 / 账号 / 管理」三标签页并保持全部 P0 安全与状态机不变量。
+- [2026-12-17 - 本机 AI Agent 程序更新中心架构与安全边界](./notes/2026-12-17-agent-updater.md)：新增第四标签页「更新」与零新增第三方 crate 的原生 WinHTTP/BCrypt/WinTrust 更新引擎，确立 9 项内置目录、生效副本探测、精确冲突关闭、独立状态机互锁与自定义条目逐条容错约定。

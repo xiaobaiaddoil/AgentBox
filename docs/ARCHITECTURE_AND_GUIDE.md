@@ -7,12 +7,14 @@
 ## 1. 模块结构
 
 - `src/agents.rs`：声明式多 Agent 预设注册表（`BUILTIN_PRESETS`），统一定义 **Google Antigravity、Cursor、Windsurf、Claude Code、OpenAI GPT / Codex (桌面端 + CLI)、Gemini CLI** 的共享路径、隔离路径、驻留回收进程、路径自动探测（含 `WindowsApps` 重解析点别名与 AppModel 注册表识别）与只读账号识别探针（含 Codex JWT 载荷只读提取邮箱与套餐计划）。
-- `src/config.rs`：`config.json` 原子读写、损坏备份保护（`config.json.corrupt-*`）、v1 → v2 无损向后兼容升级（旧配置自动保持 `enabledAgents: ["antigravity"]` 不破坏现有沙盒；遗留的 `enableLocalRelay` / `localRelayPort` 字段读取时自动忽略、保存时不再写回）、Chrome `Local State` Profile 枚举。
-- `src/sandboxie.rs`：Sandboxie-Plus 核心引擎——按已启用预设汇总去重 `OpenFilePath` / `WriteFilePath` / `ReadFilePath` / `ClosedFilePath` / `LingerProcess`；托管白名单过滤；时间戳轮转备份与原子写；无损隔离区影子迁移（`_agbm_quarantine`）；多目标进程与窗口可见性探测；原生 Win32 沙盒内 Chrome Profile 绑定与启动自愈；GUI 防双开与 CLI 隔离 PowerShell 终端启动（全链路不探测、不注入任何代理配置）。
-- `src/winapi.rs`：Win32 封装（UAC 提权、`MoveFileExW` 原子替换、`GetLocalTime`、SCM `SbieSvc` 状态、`OpenProcess`+`QueryFullProcessImageNameW`、`EnumWindows` 可见性检测与窗口唤起、Chrome 与系统 `UserChoice` ProgId 注册表探测、`HKCR`/`HKCU` 写入）。
-- `src/ui.rs`：3 标签页极简异步暗色界面（Less is More，1.5 秒后台轮询）：
+- `src/config.rs`：`config.json` 原子读写、损坏备份保护（`config.json.corrupt-*`）、v1 → v2 无损向后兼容升级（旧配置自动保持 `enabledAgents: ["antigravity"]` 不破坏现有沙盒；遗留的 `enableLocalRelay` / `localRelayPort` 字段读取时自动忽略、保存时不再写回）、逐条容错的 `customUpdaterItems` 与 `managedInstallDirHistory` 持久化、Chrome `Local State` Profile 枚举。
+- `src/sandboxie.rs`：Sandboxie-Plus 核心引擎——按已启用预设汇总去重 `OpenFilePath` / `WriteFilePath` / `ReadFilePath` / `ClosedFilePath` / `LingerProcess`；托管白名单过滤；时间戳轮转备份与原子写；无损隔离区影子迁移（`_agbm_quarantine`）；多目标进程与窗口可见性探测；严格 PID 完整性校验与沙盒归属分类（`Host` / `ManagedBox` / `UnmanagedBox` / `Unknown`）；原生 Win32 沙盒内 Chrome Profile 绑定与启动自愈；GUI 防双开与 CLI 隔离 PowerShell 终端启动（全链路不探测、不注入任何代理配置）。
+- `src/winapi.rs`：Win32 封装（UAC 提权、`MoveFileExW` 原子替换、`GetLocalTime`、SCM `SbieSvc` 状态、`OpenProcess`+`QueryFullProcessImageNameW`、ToolHelp32 全机进程快照与 `(PID, 创建时间, 完整路径)` 精准身份复核/关闭、PE `GetFileVersionInfoW` 版本读取、`EnumWindows` 可见性检测与窗口唤起、Chrome 与系统 `UserChoice` ProgId 注册表探测、`HKCR`/`HKCU` 写入）。
+- `src/updater.rs` 及 `src/updater/{detect,source,transport,trust,engine,tests}.rs`：零新增第三方 crate 的本机 AI Agent 程序更新引擎——独立维护 9 个内置程序（Antigravity Agent / IDE / `agy` CLI、OpenAI Codex CLI & 桌面端、Claude Code CLI、Gemini CLI、Cursor IDE、Windsurf IDE）与 4 类自定义程序来源（`npm` / `WinGet` / `GitHub Release` / `HTTPS 直链`）；基于原生 WinHTTP (`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`)、手动逐跳重定向校验、BCrypt SHA-256/512、Authenticode (`WinVerifyTrust` + 发布者 CN 核验)、缓存重解析点/硬链接防护与 NSIS/Inno/npm/WinGet/Store/Portable 串行部署编排。
+- `src/ui.rs`：4 标签页极简异步暗色界面（Less is More，1.5 秒后台轮询）：
   - **「工作台」**：左栏沙盒列表 + 右栏当前沙盒控制区（运行状态、实际登录态、`结束沙盒`、`更多 ▾` 次级动作菜单、Chrome / Codex 身份绑定与变更才启用的 `应用` 按钮、GUI / CLI 启动行）；
   - **「账号」**：统一内联 `+ 添加账号` 面板（浏览器登录 / 从宿主机导入 / 从本地 JSON 导入 / 从已有沙盒导入单选切换，不阻塞后台 1.5s 登录轮询）、Codex 账号列表、宿主机 Codex 切换、默认折叠的 `Chrome Profiles` 与 `Chrome 扩展同步`；
+  - **「更新」**：独立更新状态机驱动的本机程序更新中心（检查更新、一键更新全部、仅下载预缓存、内联 `+ 添加` 自定义程序编辑器、缓存目录打开与安全清理、两阶段精确冲突进程确认弹窗与部署后同步提醒）；
   - **「管理」**：统一收纳沙盒新建/纳管/编辑、单行 `Agent 预设`（展开查看/修改可执行路径）、支持行内移除的共享/冲突目录（发现不安全目录自动展开）、默认折叠的运行选项 / 基础路径 / 宿主机协议辅助与 `打开 Sandboxie` 入口；顶部全局栏集中展示「刷新」「同步配置」与独立异常/登录恢复条。
 
 ---
@@ -46,15 +48,25 @@
      2. 仅为已勾选的商店扩展追加当前 Windows 用户的外部安装注册。非商店扩展只复制数据。
    - 切换源时剔除新源不存在的勾选项。单一目标失效后必须重新选择。复制失败时还原当前子目录，保留已完成的目录，后续目标不执行。检查结果弹窗中的还原状态和备份路径。
 10. **零代理干预边界（Zero Proxy Config）**：AgentBox 完全不关注也不管理任何代理设置——不提供本地中继配置，不读取宿主机 WinINET `ProxyEnable` / `ProxyServer`，不向沙盒 RegHive、环境变量（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`）或浏览器/CLI 启动参数注入任何代理信息，全部网络接管交由操作系统或外部网络工具（如透明接管/分流软件）统一处理。旧版 `config.json` 中遗留的 `enableLocalRelay` / `localRelayPort` 字段会在反序列化时静默忽略，再次保存配置后自动去除。
+11. **本机 AI Agent 程序更新安全与信任边界**：
+    - **独立目录与生效副本识别**：固定维护 9 个内置程序（不自动改动已启用 Agent 预设或沙盒隔离规则），按实际生效的安装形态（`Native` / `NpmGlobal` / `Winget` / `Msix` / `Portable` 与 `User` / `Machine`）执行精准探测与数字防降级比对；发现多副本冲突时暂停自动部署。
+    - **传输、校验与缓存防护**：仅允许 HTTPS（手动逐跳验证重定向最多 5 跳；内置官方源绑定厂商域名白名单并自动兼容系统代理/TUN Fake-IP，自定义直链额外启用公网 IP 与解析绑定防 SSRF）；下载文件落位于 `%LocalAppData%\AgentBox\updates\<id>\<version>\`，使用程序生成文件名、`CREATE_NEW` 临时文件与逐层祖先目录重解析点拦截；严格区分下载、校验与允许部署三个独立状态，仅通过哈希/Authenticode 签名与发布者核验、且产品身份匹配的构件允许静默部署（如 Windsurf 上游改名 `Devin*` 时自动拦截静默覆盖，仅允许下载核查）。
+    - **无通用提权入口与精确冲突关闭**：绝不新增通用提权 CLI 参数；用户级更新以普通权限运行，仅对已二次复核通过的内置机器级官方安装器直接通过 `ShellExecuteExW("runas")` 申请系统 UAC（区分用户取消与安装超时 `DeploymentUnknown`）；部署前按 `(PID, 创建时间, 完整映像路径)` 与 Sandboxie `/listpids` 精确归属冲突进程，先优雅 `WM_CLOSE`，超时后再由用户二次确认是否强制终止，绝不按 `node.exe` / `powershell.exe` 名称误杀或整箱终止。
+    - **独立更新状态机与双向互锁**：检查与下载不占用 `is_busy` 或弹窗，不中断 1.5s 后台轮询与 Codex 登录轮询；进入冲突关闭、串行部署或 `DeploymentUnknown` 时自动锁定其他配置写操作与登录操作；存在活跃/异常 Codex 登录、沙盒内运行、管理员权限、配置损坏或 INI 读取/重载错误时一律拦截部署。自定义条目逐条容错反序列化并绑定内容指纹，首次添加或修改来源后必须人工点击「确认信任」方可执行更新。
 
 ---
 
 ## 3. 宿主机验收清单
 
 1. 关闭旧版 `AgentBox.exe`，从宿主机直接双击根目录 **`AgentBox.exe`**。
-2. 确认界面已收敛为 **「工作台 / 账号 / 管理」** 3 个顶层标签页，且不再出现任何代理/中继配置项；原有托管沙盒、登录账号与 Chrome / Codex 绑定均原样继承（旧 `config.json` 若含 `enableLocalRelay` / `localRelayPort` 不报错且不丢失数据）。
-3. 切到 **「管理」**，确认沙盒列表、单行 `Agent 预设`（含展开路径检查）、默认折叠的共享/冲突目录与系统选项均可正常展开保存，并点一次右上角 **「同步配置」**。
-4. 切到 **「账号」**，点击 **「+ 添加账号」** 确认内联面板的 4 种添加模式（浏览器登录 / 从宿主机导入 / 从本地 JSON 导入 / 从已有沙盒导入）切换流畅，宿主机 Codex 切换与默认折叠的 `Chrome Profiles` / `Chrome 扩展同步` 正常可用。
-5. 回到 **「工作台」**，验证左栏选盒、右栏身份绑定（变更后 `应用` 按钮高亮可用）、`更多 ▾` 次级动作菜单，以及 GUI 防双开/后台唤起与 CLI 隔离 PowerShell 终端启动（且终端内无 `AgentBox` 注入的 `HTTP_PROXY` 等代理变量）。
+2. 确认界面已升级为 **「工作台 / 账号 / 更新 / 管理」** 4 个顶层标签页，且不再出现任何代理/中继配置项；原有托管沙盒、登录账号与 Chrome / Codex 绑定均原样继承（旧 `config.json` 若含 `enableLocalRelay` / `localRelayPort` 不报错且不丢失数据）。
+3. 切到 **「更新」**，验证：
+   - 初始即展示全部 9 个内置程序的本地安装状态与版本号（无需联网等待）；
+   - 点击 **「检查更新」**，核对各官方版本比对结果（如 Antigravity IDE `2.9.0 → 2.10.0`、Codex CLI、Antigravity CLI `agy` 等）及筛选器（全部 / 可更新 / 已安装 / 未安装）；
+   - 对单个可更新程序分别验证 **「下载」**（进度条、取消、缓存复用与「打开位置」精准高亮）和 **「更新」**（冲突进程按宿主机/沙盒分组确认弹窗、优雅关闭、保留原目录静默覆盖、部署后自动重探版本及路径变更时的「同步配置」提醒）；
+   - 点击 **「+ 添加」** 验证 4 类自定义来源（`npm` / `WinGet` / `GitHub Release` / `HTTPS 直链`）的表单校验、保存、**「确认信任」**、编辑与删除，以及 **「缓存 ▾」** 的打开目录与安全清理缓存。
+4. 切到 **「管理」**，确认沙盒列表、单行 `Agent 预设`（含展开路径检查）、默认折叠的共享/冲突目录与系统选项均可正常展开保存，并点一次右上角 **「同步配置」**。
+5. 切到 **「账号」**，点击 **「+ 添加账号」** 确认内联面板的 4 种添加模式（浏览器登录 / 从宿主机导入 / 从本地 JSON 导入 / 从已有沙盒导入）切换流畅，宿主机 Codex 切换与默认折叠的 `Chrome Profiles` / `Chrome 扩展同步` 正常可用。
+6. 回到 **「工作台」**，验证左栏选盒、右栏身份绑定（变更后 `应用` 按钮高亮可用）、`更多 ▾` 次级动作菜单，以及 GUI 防双开/后台唤起与 CLI 隔离 PowerShell 终端启动（且终端内无 `AgentBox` 注入的 `HTTP_PROXY` 等代理变量）。
    - 选中正在运行的沙盒，确认标题右侧的 **「结束沙盒」** 可用。点击会终止该沙盒内的全部进程。沙盒已停止、状态未知、配置忙碌或待重载、在沙盒内运行时，按钮保留原位并禁用，悬停可查看原因。
    - 沙盒被登录会话占用时，**「结束沙盒」** 和 **「更多 ▾」** 同时隐藏。等待授权期间只能通过顶部 **「取消并还原」** 结束该登录流程。
