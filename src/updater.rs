@@ -398,8 +398,145 @@ pub enum Status {
     Failed(String),
 }
 
+pub use detect::{CleanupMethod, ConflictDiagnosis, CopyDiagnosis, CopyRole, diagnose_conflict};
 pub use engine::{Artifact, cache_root, clear_cache};
 pub use source::{Method, Release};
+
+static DEPLOYMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CleanOutcome {
+    pub removed: Vec<PathBuf>,
+    pub after: Detection,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_duplicate_copies_with(
+    cfg: &AppConfig,
+    target_id: &str,
+    remove_exes: &[PathBuf],
+    cancel: &AtomicBool,
+    mut detect_fn: impl FnMut(&Target) -> Result<Detection>,
+    diagnose_fn: impl Fn(&AppConfig, &Target, &[LocalInstall]) -> ConflictDiagnosis,
+    mut conflicts_fn: impl FnMut(&LocalInstall) -> Result<Vec<Conflict>>,
+    mut clean_fn: impl FnMut(&LocalInstall, &CleanupMethod, &AtomicBool) -> Result<()>,
+) -> Result<CleanOutcome> {
+    let target = UpdateCatalog::new(cfg)
+        .targets
+        .into_iter()
+        .find(|t| t.id() == target_id)
+        .ok_or_else(|| format!("未知或已禁用的目标：{target_id}"))?;
+    if target.needs_trust() {
+        return Err("自定义条目尚未确认信任，拒绝清理副本。".into());
+    }
+    let Detection::Conflict(copies) = detect_fn(&target)? else {
+        return Err("当前未检测到多副本冲突，无需清理。".into());
+    };
+    if copies.len() < 2 {
+        return Err("当前仅存在单个副本，拒绝清理。".into());
+    }
+    let diag = diagnose_fn(cfg, &target, &copies);
+    let mut selected = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in remove_exes {
+        let key = raw
+            .to_string_lossy()
+            .replace('/', r"\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let Some(copy_diag) = diag.copies.iter().find(|c| {
+            c.install
+                .exe_path
+                .to_string_lossy()
+                .replace('/', r"\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+                == key
+        }) else {
+            return Err(format!("待清理副本已不存在或路径不匹配：{}", raw.display()));
+        };
+        if copy_diag.role == CopyRole::OfficialCanonical {
+            return Err(format!(
+                "安全保护：拒绝删除官方标准保留副本 {}",
+                copy_diag.install.exe_path.display()
+            ));
+        }
+        let method = copy_diag
+            .cleanup
+            .clone()
+            .unwrap_or_else(|| detect::cleanup_method_for(&copy_diag.install));
+        if !method.is_automated() {
+            return Err(format!(
+                "该副本不支持自动删除，请手动卸载或打开目录移除：{}",
+                copy_diag.install.exe_path.display()
+            ));
+        }
+        selected.push((copy_diag.install.clone(), method));
+    }
+    if selected.is_empty() {
+        return Err("未选择需要清理的副本。".into());
+    }
+    if selected.len() >= copies.len() {
+        return Err("安全保护：至少必须保留 1 份有效副本，拒绝清理全部副本。".into());
+    }
+    for (copy, _) in &selected {
+        let running = conflicts_fn(copy)?;
+        if !running.is_empty() {
+            let pids: Vec<String> = running
+                .iter()
+                .map(|c| {
+                    let owner = match &c.owner {
+                        ProcessOwner::Host => "宿主机".to_string(),
+                        ProcessOwner::ManagedBox(name) => format!("沙盒 {name}"),
+                        ProcessOwner::UnmanagedBox(name) => format!("未托管沙盒 {name}"),
+                        ProcessOwner::Unknown => "未知来源".to_string(),
+                    };
+                    format!("PID {} ({owner})", c.process.pid)
+                })
+                .collect();
+            return Err(format!(
+                "待清理副本正在运行中（{}），请先关闭对应程序后再清理：{}",
+                pids.join("、"),
+                copy.exe_path.display()
+            ));
+        }
+    }
+    let mut removed = Vec::with_capacity(selected.len());
+    for (copy, method) in &selected {
+        clean_fn(copy, method, cancel)?;
+        removed.push(copy.exe_path.clone());
+    }
+    let after = detect_fn(&target)?;
+    Ok(CleanOutcome { removed, after })
+}
+
+/// Safely removes/uninstalls verified duplicate non-official copies of `target_id`.
+/// Guarantees at least 1 valid copy stays untouched and checks running process locks first.
+pub fn clean_duplicate_copies(
+    cfg: &AppConfig,
+    target_id: &str,
+    remove_exes: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Result<CleanOutcome> {
+    if winapi::is_in_sandbox() || winapi::is_admin() || cfg.load_error.is_some() {
+        return Err("请在普通权限宿主机中检查配置后再清理冲突副本。".into());
+    }
+    let _guard = DEPLOYMENT.lock().unwrap_or_else(|e| e.into_inner());
+    let win = Windows(cfg);
+    clean_duplicate_copies_with(
+        cfg,
+        target_id,
+        remove_exes,
+        cancel,
+        |t| t.detect(cfg),
+        diagnose_conflict,
+        |l| win.conflicts(l),
+        engine::clean_copy,
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confirmation {
@@ -830,8 +967,7 @@ impl Batch {
         Ok(())
     }
     pub fn deploy(&mut self, cancel: &AtomicBool) {
-        // Even distinct UI batches cannot run two npm installs concurrently.
-        static DEPLOYMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // Even distinct UI batches and conflict cleanups cannot run npm/installer work concurrently.
         let _guard = DEPLOYMENT.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = self.cfg.clone();
         self.deploy_with(&Windows(&cfg), cancel)

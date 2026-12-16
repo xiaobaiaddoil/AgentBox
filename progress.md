@@ -1080,3 +1080,40 @@
 - 改动文件清单：
   - `progress.md`：追加 `feature/agent-updater`（`21b7437`）合入 `main` 记录。
 - 回滚方式：在 `main` 上执行 `git revert -m 1 17cc841` 可安全回退本次合并（原 `0d47cbb` 仍保留在 `feature/agent-updater` 分支未删除）。
+
+
+## 2026-12-17 - Task: 本机程序更新多副本冲突根因诊断与官方路径安全清理（分支 `feature/updater-conflict-cleanup`）
+
+### What was done
+- **零配置污染实现根因诊断与官方标准路径判定**：
+  - 在 `src/winapi.rs` 新增 `is_registered_uninstall_dir`（同时兼容 Inno `InstallLocation` 与 NSIS `UninstallString` 可执行文件父目录匹配，识别 Windows Uninstall 正式安装目录）。
+  - 在 `src/updater/detect.rs` 新增 `ConflictDiagnosis`、`CopyDiagnosis`、`CopyRole`（`OfficialCanonical` / `RemovableDuplicate` / `ManualReview`）、`CleanupMethod` 与 `diagnose_conflict`：
+    - `agy_cli`：对照官方文档标准路径 `%LocalAppData%\agy\bin\agy.exe` 与迁移前遗留路径 `%UserProfile%\.gemini\bin\agy.exe`，自动说明迁路径冲突根因并推荐保留官方副本、清理非官方旧副本（若非官方副本版本严格更新则自动降级为人工核对）。
+    - `codex_cli` / `gemini_cli` / `claude_cli`：结合官方原生路径（`%UserProfile%\.local\bin\claude.exe`）与系统 `PATH` 生效顺序判定唯一生效副本与被遮蔽的冗余 npm / WinGet / 便携副本。
+    - `ag_agent` / `ag_ide` / `cursor` / `windsurf` / `gpt_desktop`：结合 Windows Uninstall 注册表正式目录、官方默认用户目录与 Store MSIX（`OpenAI.Codex_2p2nqsd0c76g0`）定位主副本，原生多文件目录绝不推荐暴力删除。
+- **Fail-Closed 非官方冗余副本清理引擎**：
+  - 在 `src/updater/engine.rs` 与 `src/updater.rs` 新增 `clean_duplicate_copies`、`CleanOutcome` 与模块级 `DEPLOYMENT` 互斥锁（防止清理与部署并发冲突）：
+    - 强制守卫：须在普通权限宿主机且配置正常下运行；清理前实时重探并校验待删路径均为当前冲突子集、绝不删除官方保留副本、至少保留 1 份有效副本、先检运行中冲突进程；
+    - 便携单文件（如 `.gemini\bin\agy.exe`）：校验用户级与非系统宿主，逐层祖先无重解析点锁定，以 `share_mode(0)` + `FILE_FLAG_OPEN_REPARSE_POINT` + `nNumberOfLinks == 1`（拒硬链接）经 `FileDispositionInfo` 精确删除（仅在旧 `.gemini\bin` 完全为空时温和移除空目录）；
+    - 冗余 `npm` / `WinGet` 副本：分别校验 `OpenJS/Node.js Foundation` 与 `Microsoft Corporation` 数字签名后调用官方 `npm uninstall --global --prefix` / `winget uninstall --exact --disable-interactivity`；原生多文件安装目录或系统级副本拒绝自动删除。
+- **更新页极简交互与显式确认弹窗**：
+  - 在 `src/ui.rs` 扩展 `UpdatePhase::Cleaning`（纳入 `is_config_locked()` 写锁）、`UpdateEvent::Cleaned`、`ModalState::ConfirmCleanDuplicateCopies` 及 `UpdateRow.diagnosis` 缓存（避免渲染帧重复枚举注册表，并修复后台刷新对冲突副本已探测版本号的保留）。
+  - 冲突行显示 **「解决冲突」** 按钮（点击自动展开诊断卡片并补探缺失版本如 `agy --version`），卡片展示冲突原因、官方标准路径、各副本角色与 `PATH 生效` 标识、**「一键清理非官方旧副本」**、单副本 **「清理此副本…」** 及 **「打开目录」**；执行清理前必须经确认弹窗核对保留副本、待清理路径与清理方式。
+- 同步更新 `docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/notes/2026-12-17-agent-updater.md` 与 `progress.md`，并重新编译部署根目录 `AgentBox.exe`。
+
+### Testing
+- `cargo test --offline`：**175 passed; 0 failed**（1.72s；新增 7 项回归单测，覆盖 `winapi` NSIS/Inno 注册表识别、`agy_cli` 官方路径与旧路径诊断及新版保护、`npm` 多 prefix 诊断、GUI 原生目录防删、便携精确删除与硬链接/Junction/共享宿主/系统级拦截、`clean_duplicate_copies` 全守卫与重探，以及 `960×650` & `1140×760` 双尺寸无头指针点击诊断卡片与确认弹窗测试）。
+- `cargo clippy --offline --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**0 errors; 0 warnings**。
+- `git diff --check`：**0 异常**；`src/ui.rs` 裸 `ui.button`/`ui.small_button` 扫描：**0 命中**。
+- `cargo build --release --offline --target-dir target\release_stage`：**0 errors; 0 warnings**（40.16s）；已部署根目录 `AgentBox.exe`（`5,766,144` bytes），SHA-256 = `956088512F30909945C16039A18DC398AE6C96AC8CDC8F24A7C8B8F2C66C83F5`（逐字节一致；旧占用进程文件已备份为 `AgentBox.old.20261217-032032.exe`）。
+- **验证缺口说明**：自动化测试未直接删除你宿主机真实的 `C:\Users\cc\.gemini\bin\agy.exe`，需你在宿主机重启新版根目录 `AgentBox.exe` → 进入「更新」页点击 `Antigravity CLI (agy)` 的「解决冲突」→「一键清理非官方旧副本」实机验收。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`：新增 `is_registered_uninstall_dir` 及单元测试。
+  - `src/updater/detect.rs`：新增 `ConflictDiagnosis`、`CopyDiagnosis`、`CopyRole`、`CleanupMethod`、`diagnose_conflict` 及 3 项离线诊断单测。
+  - `src/updater/engine.rs`：新增 `remove_exact_file`、`clean_copy`（便携精确删除 / 验签 npm 卸载 / 验签 WinGet 卸载 / 原生目录拒绝直删）及离线安全边界单测。
+  - `src/updater.rs` & `src/updater/tests.rs`：导出诊断与清理 API，提升全局 `DEPLOYMENT` 互斥锁，新增 `clean_duplicate_copies` Fail-Closed 编排与单测。
+  - `src/ui.rs`：新增 `UpdatePhase::Cleaning`、`ModalState::ConfirmCleanDuplicateCopies`、冲突行「解决冲突」按钮、根因诊断卡片、确认清理弹窗及双尺寸无头 UI 测试。
+  - `docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/notes/2026-12-17-agent-updater.md`、`progress.md`：同步文档、长期架构决策与进度日志。
+- 回滚方式：改动全部位于本地独立分支 `feature/updater-conflict-cleanup`（未合并 `main`、未推送远端），可随时 `git checkout main` 切回主线，并将 `AgentBox.old.20261217-032032.exe` 恢复为 `AgentBox.exe`。
