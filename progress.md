@@ -1198,3 +1198,20 @@
   - `src/ui.rs`：优化 npm 包 SHA-512 完整性校验展示文案。
   - `docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/notes/2026-12-17-agent-updater.md`、`progress.md`：同步文档、长期记忆与进度日志。
 - 回滚方式：改动全部位于本地分支 `fix/updater-npm-hardlink`（未合并 `main`、未推送远端），可随时 `git checkout main` 切回主线，并将 `AgentBox.old.20261217-041036.exe` 恢复为 `AgentBox.exe`。
+
+
+## 2026-12-17 - Task: 将 `fix/updater-npm-hardlink`（`8ddddb8`）合并至 `main`
+
+### What was done
+- 按用户确认将 `fix/updater-npm-hardlink`（`8ddddb8`，适配 npm 原生二进制包装包 `node_modules` 内部硬链接与 SHA-512 校验展示）通过 `--no-ff` 无冲突合并至 `main`（合并提交 `af09a78`）。
+- 未推送远端、未删除任何本地分支。
+
+### Testing
+- `cargo test --offline`（在 `main` 上）：**180 passed; 0 failed**（1.92s）。
+- `cargo clippy --offline --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**0 errors; 0 warnings**。
+- 源码树与 `8ddddb8` 逐文件一致（`git diff 8ddddb8..HEAD` 为空）；根目录 `AgentBox.exe`（`5,798,400` bytes）SHA-256 = `349772363EAD0CF26851CF08AE442C3B38221EDD01C9312D1991B5F44E7B3200`，与 Release 构建产物逐字节一致。
+
+### Notes
+- 改动文件清单：
+  - `progress.md`：追加 `af09a78` 合入 `main` 记录。
+- 回滚方式：在 `main` 执行 `git revert -m 1 af09a78` 可完整回退本次合并（原分支 `fix/updater-npm-hardlink` 保留未删除）。
