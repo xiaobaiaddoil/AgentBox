@@ -22,3 +22,12 @@
    - 通配符 `*` / `C:\*`、带进程前缀规则（如 `codex.exe,C:\`）、`OpenFilePath=C:\`、`[GlobalSettings]`/`[Template_*]` 继承开放规则及覆盖 `.codex` / `%AppData%\Codex` 的规则一律保持 Fail-Closed 拦截。
 4. **双向对称切换**
    - `stale_managed_rule_keys_with_ini` 收纳全部全盘直通规则、跨盒 `ClosedFilePath` 与 `Sandboxie.ini` `ReadFilePath`；将 `fullHostAccess` 切为 `false` 并同步即可无损清理并回退至 `projectDirs` 白名单模式。
+
+
+## 2026-12-17 补充修复：PStore (`%SystemRoot%\SbiePst.dat*`) 与 Antigravity Unified Session 隔离不变量
+- **核心发现**：`OpenPipePath=C:\` 若未配套 `WriteFilePath=%SystemRoot%\SbiePst.dat*`，会绕过 Sandboxie 自身存放虚拟 WinCred 凭据与删除墓碑的 `<box>\drive\C\Windows\SbiePst.dat`，使沙盒原有凭据不可见并读穿宿主机 Windows 凭据管理器；同时 Antigravity 2.41+ 新增 `.gemini\antigravity-unified-session` 与 WinCred `gemini:antigravity-unified` 及 `%AppData%\Antigravity\credential-user-scope`，且原子 `.tmp` 写文件会因精确文件名规则跨界失败。
+- **永久不变量**：
+  1. `CREDENTIAL_PATHS` 必须始终包含 `%SystemRoot%\SbiePst.dat*` 及 OS Credentials/Vault 目录；
+  2. 所有会被原子重命名的隔离文件（如 `.gemini\antigravity-unified-session*`、`agyhub_summaries_proto.pb*`、`antigravity_state.pbtxt*`、`models_cache.json*` 等）统一使用 `*` 通配并在同步时通过 `stale_managed_rule_keys_with_ini` 自动淘汰旧精确规则；
+  3. Antigravity 与 GPT 共享统一的 Fail-Closed 预检（核验 `SbiePst.dat*`、Credentials/Vault、预设核心 `WriteFilePath`、无 `OpenCredentials`/`OpenProtectedStorage`/`NoSecurityIsolation`/冲突 `OpenIpcPath`/冲突 `OpenKeyPath`），仅在规则全部完整同步到 `[box_name]` 后放行无进程前缀裸盘符根 `OpenPipePath=X:\`；
+  4. 新盒执行全量 WinCred 隔断（含 `gemini:antigravity-unified`），已有旧盒执行 `UnifiedOnly` 增量隔断以保护原 `gemini:antigravity`；凭据隔断或已绑定 Chrome Profile 写入失败时 `prepare_box_with_guard` 直接中止启动，绝不继续拉起目标进程。

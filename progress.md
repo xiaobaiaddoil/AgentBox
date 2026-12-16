@@ -1117,3 +1117,40 @@
   - `src/ui.rs`：新增 `UpdatePhase::Cleaning`、`ModalState::ConfirmCleanDuplicateCopies`、冲突行「解决冲突」按钮、根因诊断卡片、确认清理弹窗及双尺寸无头 UI 测试。
   - `docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/notes/2026-12-17-agent-updater.md`、`progress.md`：同步文档、长期架构决策与进度日志。
 - 回滚方式：改动全部位于本地独立分支 `feature/updater-conflict-cleanup`（未合并 `main`、未推送远端），可随时 `git checkout main` 切回主线，并将 `AgentBox.old.20261217-032032.exe` 恢复为 `AgentBox.exe`。
+
+
+## 2026-12-17 - Task: 修复全盘直通下沙盒反重力拉起宿主机登录态与绑定错乱（Codex 实施 + 审查收口，分支 `fix/antigravity-auth-isolation`）
+
+### What was done
+- **实时采证定位 4 项根因并由 Codex（`gpt-6.3-astra`，`high`）实施修复 + 主协调者代码审查收口**：
+  1. **修复 Sandboxie PStore (`%SystemRoot%\SbiePst.dat*`) 被 `OpenPipePath=C:\` 绕过（致命根因）**：
+     - 在 `src/sandboxie.rs` 将 `PSTORE_PATH = r"%SystemRoot%\SbiePst.dat*"` 加入全局必选 `CREDENTIAL_PATHS`（始终写入 `WriteFilePath`），确保开启全盘直通（`OpenPipePath=A:\..Z:\`）后 Sandboxie 自身的 WinCred/PStore 虚拟凭据存储仍严格重定向至各沙盒 `<box>\drive\C\Windows\SbiePst.dat`，恢复已有沙盒独立凭据并阻止 `CredReadW` / `CredEnumerateW` 读穿宿主机凭据管理器。
+  2. **补齐 Antigravity 2.41+ Unified Session 隔离与老沙盒无损增量隔断**：
+     - 在 `src/agents.rs` 的 `antigravity` 预设补充 `.gemini\antigravity-unified-session*` 隔离规则；
+     - 在 `src/winapi.rs` 新增 `AntigravityIsolation::{Full, UnifiedOnly}`，补齐 `"gemini:antigravity-unified"`、`"gemini:antigravity-ide"` canonical 目标；在 `src/main.rs` 新增 `--isolate-ag-unified`；
+     - 在 `src/sandboxie.rs` 新增 `antigravity_launch_isolation`：全新沙盒执行 `Full` 全量隔断，已有老沙盒（存在 `SbiePst.dat` / `app_storage.json` / 旧标记但尚无沙盒本地 `antigravity-unified-session`）仅执行 `UnifiedOnly` 增量隔断以阻断读穿宿主机 `gemini:antigravity-unified` 且绝不误删老盒原有 `gemini:antigravity`；启用 `antigravity` 预设后启动任意目标及 Codex 登录终端均统一执行保护；
+     - 升级 `clean_sandbox_antigravity_auth_files` 与重置弹窗说明（`src/ui.rs`），清理 `app_storage.json` 登录字段、`credential-user-scope`、`.gemini\antigravity-unified-session*`、Gemini 登录文件及其临时副本与隔断标记，并在工作台对 AG 宿主机重号给出明确「同步配置 + 重置 AG 登录态」指引。
+  3. **修复原子写入临时文件跨界重命名失败**：
+     - 在 `src/agents.rs` 为 6 个内置预设的原子写隔离文件补齐 `*` 通配后缀（如 `agyhub_summaries_proto.pb*`、`antigravity_state.pbtxt*`、`installation_id*`、`models_cache.json*`、`ide_state.json*`、`.claude.json*` 等），并在 `stale_managed_rule_keys_with_ini` 自动淘汰旧精确文件名规则，同时保持共享目录不被误覆盖。
+  4. **补齐 Antigravity / GPT 统一 Fail-Closed 预检与启动防泄漏收口（含代码审查修正）**：
+     - 新增 `check_antigravity_auth_isolation_error`（并与 `check_gpt_auth_isolation_error` 共用 `check_auth_isolation_error`），除校验 `%SystemRoot%\SbiePst.dat*`、Credentials/Vault 与预设核心 `WriteFilePath` 外，同步拦截 `OpenCredentials`、`Template=OpenProtectedStorage`、`NoSecurityIsolation`、`OpenProtectedStorage`、冲突 `OpenIpcPath`（`\RPC Control\protected_storage`）与冲突 `OpenKeyPath`（`HKCU\Software\AgentBox` / `antigravity` / `http` / `https` / `ChromeHTML`）；
+     - 审查修正 Codex 初版中对 Antigravity 过度无条件拦截 `fullHostAccess` 盘符根直通的回归问题：改为与 GPT 一致，仅在全部核心 `WriteFilePath`（含 `SbiePst.dat*` 与 `antigravity-unified-session*`）已完整同步到 `[box_name]` 且 `fullHostAccess=true` 时放行无进程前缀裸盘符根 `OpenPipePath=X:\`，其余未同步、继承、进程限定、通配 `C:\*` 与 `OpenFilePath=C:\` 一律保持 Fail-Closed 拦截；
+     - `prepare_box_with_guard` / `spawn_in_box_prepare` 改为在凭据隔断失败或已绑定 Chrome Profile 写入失败时直接阻止拉起目标进程。
+- 同步更新 `docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/notes/2026-12-17-sandbox-full-host-access.md` 与 `progress.md`，并编译部署根目录 `AgentBox.exe`。
+
+### Testing
+- `cargo test --offline`：**179 passed; 0 failed**（1.76s；新增 4 项回归测试，覆盖 `AntigravityIsolation::{Full, UnifiedOnly}`、`failed_isolation_or_bound_browser_prevents_launch`、`atomic_write_rules_upgrade_and_roll_back_without_touching_shared_files`、`antigravity_preflight_and_migration_are_independent_of_launch_target`，涵盖 `full_host_access=true` 同步后放行、缺失 `SbiePst.dat*` 拦截、不安全直通变体拦截及旧盒 `UnifiedOnly` 增量迁移）。
+- `cargo clippy --offline --all-targets -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find`：**0 errors; 0 warnings**。
+- `git diff --check`：**0 异常**；`src/ui.rs` 裸按钮扫描：**0 命中**。
+- `cargo build --release --offline --target-dir target\release_stage`：**0 errors; 0 warnings**（39.56s）；已部署根目录 `AgentBox.exe`（`5,789,696` bytes），SHA-256 = `04D61DA89D41EBCCC277E35EE4132ADF027B101C93F00AA76F099E59CC84ADD7`（逐字节一致）。
+- **验证缺口说明**：离线测试未直接修改宿主机真实 `Sandboxie.ini` 或重启运行中沙盒；需用户在宿主机双击新版根目录 `AgentBox.exe` → 点击右上角 **「同步配置」**（将 `WriteFilePath=%SystemRoot%\SbiePst.dat*` 与 `.gemini\antigravity-unified-session*` 写入 `Sandboxie.ini` 并重载）→ 结束并重开沙盒实机验收（已被宿主机邮箱污染的沙盒如 `kimberlycj354` 若仍显示宿主机账号，可在同步后点击「更多 → 重置 AG 登录态」再重新登录）。
+
+### Notes
+- 改动文件清单：
+  - `src/agents.rs`：补充 `.gemini\antigravity-unified-session*` 及 6 预设原子写入通配规则。
+  - `src/winapi.rs`：新增 `AntigravityIsolation::{Full, UnifiedOnly}`、补齐 `gemini:antigravity-unified` / `gemini:antigravity-ide` 及单测。
+  - `src/main.rs`：新增 `--isolate-ag-unified` 预置参数与单测。
+  - `src/sandboxie.rs`：新增 `%SystemRoot%\SbiePst.dat*` 必选隔离、`check_antigravity_auth_isolation_error` 与统一安全预检、`antigravity_launch_isolation` 增量隔断、Fail-Closed 启动拦截、重置清理升级、旧精确规则淘汰及回归测试。
+  - `src/ui.rs`：同步重置 Antigravity 登录态确认弹窗文案。
+  - `docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/notes/2026-12-17-sandbox-full-host-access.md`、`progress.md`：同步架构说明、长期记忆与进度日志。
+- 回滚方式：改动全部位于本地独立分支 `fix/antigravity-auth-isolation`（基于 `feature/updater-conflict-cleanup`，未合并 `main`、未推送远端），可随时 `git checkout main` 或 `git revert` 回退。

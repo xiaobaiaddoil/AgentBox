@@ -4471,7 +4471,7 @@ impl BoxManagerApp {
                     .show(ctx, |ui| {
                         ui.set_width(480.0);
                         ui.label(format!(
-                            "即将对沙盒 [{target}] 执行以下操作（绝不影响宿主机或其他沙盒）：\n1. 若沙盒正在运行，先关闭其所有进程\n2. 在沙盒内部写入 Windows 凭据隔断标记（阻断读取宿主机 WinCred Token）\n3. 清除沙盒 app_storage.json 中的 agy.onboarding.lastLoginUsername 缓存（若 JSON 损坏则移出为 .corrupt-* 备份，不直接删除）\n4. 清除该沙盒内的 Gemini CLI 本地登录文件（.gemini\\google_accounts.json 与 oauth_creds.json）\n5. 重新向沙盒注册表写入当前绑定的 Chrome Profile\n\n确认重置 [{target}] 的 Antigravity / Gemini 登录态吗？"
+                            "将先核验隔离规则，未通过时请先点击右上角「同步配置」。\n\n1. 关闭沙盒 [{target}] 内的进程\n2. 清除 app_storage.json 中的登录账号、credential-user-scope、统一会话标记、Gemini 登录文件及其临时副本。保留其他设置，损坏的 JSON 会移出备份\n3. 在沙盒内重新隔断 Antigravity 和 Gemini 凭据，包括 Unified Session\n4. 重新应用已绑定的 Chrome Profile\n\n确认重置 [{target}] 的 Antigravity / Gemini 登录态吗？"
                         ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {

@@ -1520,7 +1520,32 @@ pub fn is_antigravity_wincred_target(target: &str) -> bool {
             || lower.contains("jetski"))
 }
 
-pub fn tombstone_antigravity_wincred_with_guard(in_sandbox: bool) -> Result<Vec<String>, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AntigravityIsolation {
+    Full,
+    UnifiedOnly,
+}
+
+impl AntigravityIsolation {
+    fn targets(self) -> &'static [&'static str] {
+        const UNIFIED: &str = "gemini:antigravity-unified";
+        match self {
+            Self::Full => &[
+                "gemini:antigravity",
+                UNIFIED,
+                "gemini:antigravity-cli",
+                "gemini:antigravity-ide",
+                "antigravity",
+            ],
+            Self::UnifiedOnly => &[UNIFIED],
+        }
+    }
+}
+
+pub fn tombstone_antigravity_wincred_with_guard(
+    in_sandbox: bool,
+    scope: AntigravityIsolation,
+) -> Result<Vec<String>, String> {
     if !in_sandbox {
         return Err(
             "安全保护：clear-antigravity-wincred-in-box 仅允许在沙盒内部执行，已拒绝修改宿主机凭据管理器。"
@@ -1531,36 +1556,36 @@ pub fn tombstone_antigravity_wincred_with_guard(in_sandbox: bool) -> Result<Vec<
     const ERROR_NOT_FOUND: u32 = 1168;
     let mut candidates: Vec<String> = Vec::new();
     let mut errors = Vec::new();
-    unsafe {
-        let mut count: u32 = 0;
-        let mut creds_ptr: *mut *mut CredentialW = ptr::null_mut();
-        if CredEnumerateW(ptr::null(), 0, &mut count, &mut creds_ptr) != 0
-            && !creds_ptr.is_null()
-        {
-            for i in 0..count as usize {
-                let cred = *creds_ptr.add(i);
-                if !cred.is_null()
-                    && (*cred).cred_type == CRED_TYPE_GENERIC
-                    && !(*cred).target_name.is_null()
-                {
-                    let name = wide_ptr_to_string((*cred).target_name);
-                    if is_antigravity_wincred_target(&name) {
-                        candidates.push(name);
+    if scope == AntigravityIsolation::Full {
+        unsafe {
+            let mut count: u32 = 0;
+            let mut creds_ptr: *mut *mut CredentialW = ptr::null_mut();
+            if CredEnumerateW(ptr::null(), 0, &mut count, &mut creds_ptr) != 0
+                && !creds_ptr.is_null()
+            {
+                for i in 0..count as usize {
+                    let cred = *creds_ptr.add(i);
+                    if !cred.is_null()
+                        && (*cred).cred_type == CRED_TYPE_GENERIC
+                        && !(*cred).target_name.is_null()
+                    {
+                        let name = wide_ptr_to_string((*cred).target_name);
+                        if is_antigravity_wincred_target(&name) {
+                            candidates.push(name);
+                        }
                     }
                 }
-            }
-            CredFree(creds_ptr as *mut std::ffi::c_void);
-        } else {
-            let err = GetLastError();
-            if err != ERROR_NOT_FOUND {
-                errors.push(format!("CredEnumerateW (code={err})"));
+                CredFree(creds_ptr as *mut std::ffi::c_void);
+            } else {
+                let err = GetLastError();
+                if err != ERROR_NOT_FOUND {
+                    errors.push(format!("CredEnumerateW (code={err})"));
+                }
             }
         }
     }
 
-    for canonical in ["gemini:antigravity", "gemini:antigravity-cli", "antigravity"] {
-        candidates.push(canonical.to_string());
-    }
+    candidates.extend(scope.targets().iter().map(|s| s.to_string()));
 
     let mut seen = std::collections::HashSet::new();
     let mut deleted = Vec::new();
@@ -1587,8 +1612,8 @@ pub fn tombstone_antigravity_wincred_with_guard(in_sandbox: bool) -> Result<Vec<
     Ok(deleted)
 }
 
-pub fn tombstone_antigravity_wincred_in_sandbox() -> Result<Vec<String>, String> {
-    tombstone_antigravity_wincred_with_guard(is_in_sandbox())
+pub fn tombstone_antigravity_wincred_in_sandbox(scope: AntigravityIsolation) -> Result<Vec<String>, String> {
+    tombstone_antigravity_wincred_with_guard(is_in_sandbox(), scope)
 }
 
 pub fn is_openai_wincred_target(target: &str) -> bool {
@@ -2106,6 +2131,16 @@ pub fn is_registered_uninstall_dir(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_legacy_upgrade_only_targets_unified() {
+        let full = AntigravityIsolation::Full.targets();
+        assert_eq!(full, &["gemini:antigravity", "gemini:antigravity-unified",
+            "gemini:antigravity-cli", "gemini:antigravity-ide", "antigravity"]);
+        assert!(full.iter().all(|s| is_antigravity_wincred_target(s)));
+        assert_eq!(AntigravityIsolation::UnifiedOnly.targets(), &["gemini:antigravity-unified"]);
+        assert!(tombstone_antigravity_wincred_with_guard(false, AntigravityIsolation::UnifiedOnly).is_err());
+    }
 
     #[test]
     fn updater_process_identity_includes_creation_time_and_full_path() {

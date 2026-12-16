@@ -64,7 +64,7 @@ struct CliArgs {
     clear_profile: bool,
     progids: Option<String>,
     apply_chrome: bool,
-    clear_wincred: bool,
+    clear_wincred: Option<winapi::AntigravityIsolation>,
     clear_openai_wincred: bool,
     clear_openai_auth_files: bool,
     launch_exe: Option<String>,
@@ -90,7 +90,7 @@ fn parse_cli_args_from<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
         clear_profile: false,
         progids: None,
         apply_chrome: false,
-        clear_wincred: false,
+        clear_wincred: None,
         clear_openai_wincred: false,
         clear_openai_auth_files: false,
         launch_exe: None,
@@ -135,7 +135,8 @@ fn parse_cli_args_from<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
             "--clear-profile" => out.clear_profile = true,
             "--progids" => out.progids = iter.next(),
             "--apply-chrome" => out.apply_chrome = true,
-            "--clear-wincred" => out.clear_wincred = true,
+            "--clear-wincred" => out.clear_wincred = Some(winapi::AntigravityIsolation::Full),
+            "--isolate-ag-unified" => out.clear_wincred = Some(winapi::AntigravityIsolation::UnifiedOnly),
             "--clear-openai-wincred" => out.clear_openai_wincred = true,
             "--clear-openai-auth-files" => out.clear_openai_auth_files = true,
             "--launch-exe" => out.launch_exe = iter.next(),
@@ -278,7 +279,7 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
 
     // In-sandbox native WinCred tombstone writer (never touches host Credential Manager)
     if action == "clear-antigravity-wincred-in-box" {
-        return match winapi::tombstone_antigravity_wincred_in_sandbox() {
+        return match winapi::tombstone_antigravity_wincred_in_sandbox(winapi::AntigravityIsolation::Full) {
             Ok(_) => ExitCode::SUCCESS,
             Err(_) => ExitCode::from(1),
         };
@@ -661,7 +662,9 @@ mod tests {
         ]);
         assert_eq!(parsed.action.as_deref(), Some("prepare-box-in-box"));
         assert!(parsed.apply_chrome);
-        assert!(parsed.clear_wincred);
+        assert_eq!(parsed.clear_wincred, Some(winapi::AntigravityIsolation::Full));
+        let upgrade = parse_cli_args_from(["--isolate-ag-unified".to_string()]);
+        assert_eq!(upgrade.clear_wincred, Some(winapi::AntigravityIsolation::UnifiedOnly));
         assert!(parsed.clear_openai_wincred);
         assert!(parsed.clear_openai_auth_files);
         assert_eq!(
