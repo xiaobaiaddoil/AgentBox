@@ -29,7 +29,6 @@ struct SnapshotPayload {
     codex_auth_profiles: Vec<CodexAuthProfileInfo>,
     resolved_target_exes: HashMap<String, Option<PathBuf>>,
     antigravity_protocol_blocked: bool,
-    relay_online: bool,
     sync_path_fields: bool,
 }
 
@@ -247,7 +246,6 @@ enum WorkerEvent {
         ag_accounts: HashMap<String, Option<String>>,
         vault_login_ready: bool,
         vault_login_key: Option<(String, u64)>,
-        relay_online: bool,
     },
     VaultCodexLoginStarted {
         session: Box<sandboxie::VaultCodexLoginSession>,
@@ -372,7 +370,6 @@ pub struct BoxManagerApp {
     launch_chrome_profile_sel: String,
     launch_codex_profile_sel: String,
     launch_synced_box: Option<String>,
-    relay_online: bool,
 
     // Create new box state
     create_box_name: String,
@@ -387,7 +384,6 @@ pub struct BoxManagerApp {
     path_root_dir: String,
     path_chrome_exe: String,
     path_protect_install_dirs: bool,
-    relay_port_buf: String,
     antigravity_protocol_blocked: bool,
 
     // Async worker & polling state
@@ -442,7 +438,6 @@ impl BoxManagerApp {
             path_root_dir: cfg.sandbox_root_dir.clone(),
             path_chrome_exe: cfg.chrome_exe.clone(),
             path_protect_install_dirs: cfg.protect_install_dirs,
-            relay_port_buf: cfg.local_relay_port.to_string(),
             antigravity_protocol_blocked: winapi::is_antigravity_protocol_blocked(),
             cfg,
             cfg_path,
@@ -473,7 +468,6 @@ impl BoxManagerApp {
             launch_chrome_profile_sel: String::new(),
             launch_codex_profile_sel: String::new(),
             launch_synced_box: None,
-            relay_online: false,
             create_box_name: String::new(),
             create_box_color: "#00cc66".to_string(),
             selected_proj_dir: None,
@@ -542,7 +536,6 @@ impl BoxManagerApp {
             let codex_auth_profiles = sandboxie::list_codex_auth_profiles(&cfg);
             let resolved_target_exes = collect_resolved_target_exes(&cfg);
             let antigravity_protocol_blocked = winapi::is_antigravity_protocol_blocked();
-            let relay_online = cfg.active_relay_port().is_some();
             guard.send(WorkerEvent::SnapshotReady {
                 epoch,
                 payload: Box::new(SnapshotPayload {
@@ -554,7 +547,6 @@ impl BoxManagerApp {
                     codex_auth_profiles,
                     resolved_target_exes,
                     antigravity_protocol_blocked,
-                    relay_online,
                     sync_path_fields,
                 }),
             });
@@ -612,7 +604,6 @@ impl BoxManagerApp {
             let vault_login_key = pending_session
                 .as_ref()
                 .map(|s| (s.runner_box.clone(), s.started_at));
-            let relay_online = cfg.active_relay_port().is_some();
             guard.send(WorkerEvent::RunningPollReady {
                 epoch,
                 states,
@@ -620,7 +611,6 @@ impl BoxManagerApp {
                 ag_accounts,
                 vault_login_ready,
                 vault_login_key,
-                relay_online,
             });
         });
     }
@@ -647,7 +637,6 @@ impl BoxManagerApp {
         self.codex_auth_profiles = payload.codex_auth_profiles;
         self.resolved_target_exes = payload.resolved_target_exes;
         self.antigravity_protocol_blocked = payload.antigravity_protocol_blocked;
-        self.relay_online = payload.relay_online;
 
         if self.host_codex_profile_sel.is_empty()
             || sync_path_fields
@@ -708,7 +697,6 @@ impl BoxManagerApp {
             self.path_root_dir = self.cfg.sandbox_root_dir.clone();
             self.path_chrome_exe = self.cfg.chrome_exe.clone();
             self.path_protect_install_dirs = self.cfg.protect_install_dirs;
-            self.relay_port_buf = self.cfg.local_relay_port.to_string();
             self.launch_synced_box = None;
         }
     }
@@ -770,13 +758,11 @@ impl BoxManagerApp {
                     mut ag_accounts,
                     vault_login_ready,
                     vault_login_key,
-                    relay_online,
                 } => {
                     self.refresh_in_flight = false;
                     let mut accounts_changed = false;
                     let mut newly_logged_codex: Option<(String, String)> = None;
                     if epoch == self.config_epoch {
-                        self.relay_online = relay_online;
                         for info in &mut self.sandboxes {
                             if let Some(st) = states.remove(&info.name) {
                                 info.running_pids = st.total_pids;
@@ -1265,7 +1251,6 @@ impl BoxManagerApp {
             }
             Err(e) => {
                 self.cfg = prev;
-                self.relay_port_buf = self.cfg.local_relay_port.to_string();
                 self.status_text = e.clone();
                 self.modal = ModalState::Alert {
                     title: "保存配置失败".to_string(),
@@ -2389,22 +2374,6 @@ impl eframe::App for BoxManagerApp {
                                         BG_ELEVATED,
                                         egui::Color32::from_rgb(147, 197, 253),
                                     );
-                                    if self.cfg.enable_local_relay {
-                                        let (r_txt, r_bg, r_fg) = if self.relay_online {
-                                            (
-                                                format!("中继 :{} 在线", self.cfg.local_relay_port),
-                                                egui::Color32::from_rgb(6, 78, 59),
-                                                egui::Color32::from_rgb(110, 231, 183),
-                                            )
-                                        } else {
-                                            (
-                                                format!("中继 :{} 离线", self.cfg.local_relay_port),
-                                                BG_ELEVATED,
-                                                TEXT_MUTED,
-                                            )
-                                        };
-                                        pill_badge(ui, &r_txt, r_bg, r_fg);
-                                    }
                                 });
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3116,7 +3085,7 @@ impl BoxManagerApp {
                     section_title(
                         ui,
                         "② 启动隔离工具",
-                        "启动前自动应用当前沙盒的 Chrome Profile、Codex 认证与本地统一中继",
+                        "启动前自动应用当前沙盒的 Chrome Profile 与 Codex 认证",
                     );
                     ui.add_space(6.0);
 
@@ -4184,79 +4153,16 @@ impl BoxManagerApp {
         egui::ScrollArea::vertical()
             .id_salt("settings_tab_scroll")
             .show(ui, |ui| {
-                // Card 1: Network Relay & Runtime Options (decluttered from Workbench!)
+                // Card 1: Runtime Options
                 card_frame(ui, |ui| {
                     section_title(
                         ui,
-                        "网络中继与运行选项",
-                        "全局生效：控制本地统一代理中继接入、Antigravity 主题 CDP 守护与 GUI 安装目录只读保护",
+                        "运行选项",
+                        "全局生效：控制 Antigravity 主题 CDP 守护与 GUI 安装目录只读保护",
                     );
                     ui.add_space(8.0);
                     sub_panel(ui, |ui| {
                         ui.add_enabled_ui(!self.is_config_locked(), |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                let mut relay_enabled = self.cfg.enable_local_relay;
-                                ui.checkbox(&mut relay_enabled, "自动接入本地统一中继")
-                                    .on_hover_text(
-                                        "在线时注入沙盒独立代理（不影响宿主机），离线自动回退宿主机系统代理/默认网络",
-                                    );
-                                if relay_enabled != self.cfg.enable_local_relay {
-                                    self.mutate_and_save_cfg(
-                                        ctx,
-                                        |c| c.enable_local_relay = relay_enabled,
-                                        format!(
-                                            "已{}本地统一中继自动接入。",
-                                            if relay_enabled { "开启" } else { "关闭" }
-                                        ),
-                                        None,
-                                    );
-                                }
-                                if self.cfg.enable_local_relay {
-                                    ui.label(
-                                        egui::RichText::new("端口:")
-                                            .size(12.0)
-                                            .color(TEXT_MUTED),
-                                    );
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(&mut self.relay_port_buf)
-                                            .desired_width(64.0),
-                                    );
-                                    let enter_pressed = resp.has_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                    if resp.lost_focus() || enter_pressed {
-                                        if let Ok(port) = self.relay_port_buf.trim().parse::<u16>()
-                                        {
-                                            if port > 0 && port != self.cfg.local_relay_port {
-                                                self.mutate_and_save_cfg(
-                                                    ctx,
-                                                    |c| c.local_relay_port = port,
-                                                    format!("已更新本地统一中继端口为 {port}。"),
-                                                    Some(false),
-                                                );
-                                            }
-                                        }
-                                        self.relay_port_buf =
-                                            self.cfg.local_relay_port.to_string();
-                                    }
-                                    if self.relay_online {
-                                        pill_badge(
-                                            ui,
-                                            &format!("中继在线 :{}", self.cfg.local_relay_port),
-                                            egui::Color32::from_rgb(20, 83, 45),
-                                            egui::Color32::from_rgb(134, 239, 172),
-                                        );
-                                    } else {
-                                        pill_badge(
-                                            ui,
-                                            "离线（自动回退宿主机代理）",
-                                            BG_ELEVATED,
-                                            TEXT_MUTED,
-                                        );
-                                    }
-                                }
-                            });
-
-                            ui.add_space(6.0);
                             if self.cfg.is_agent_enabled("antigravity") {
                                 let mut cdp_enabled = self.cfg.enable_cdp_theme_daemon;
                                 ui.checkbox(
