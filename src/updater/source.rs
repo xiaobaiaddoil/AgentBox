@@ -50,7 +50,8 @@ impl Release {
         }
         if let Some(s) = &t.custom {
             if let Some(url) = &s.url {
-                return Ok(vec![url[8..].split(['/', '?']).next().ok_or("来源缺失")?]);
+                let rest = url.strip_prefix("https://").ok_or("仅支持 HTTPS")?;
+                return Ok(vec![rest.split(['/', '?']).next().ok_or("来源缺失")?]);
             }
         }
         Ok(match t.id() {
@@ -154,7 +155,11 @@ fn github(j: &Value, repo: &str, pattern: &str, method: Method) -> Result<Releas
         return Err("匹配到多个资产".into());
     }
     let url = field(asset, "browser_download_url")?;
-    if !url.starts_with(&format!("https://github.com/{repo}/releases/download/")) {
+    let expected_prefix = format!("https://github.com/{repo}/releases/download/");
+    if !url
+        .get(..expected_prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(&expected_prefix))
+    {
         return Err("资产来源不符".into());
     }
     let v = field(j, "tag_name")?.trim_start_matches("rust-");
@@ -261,6 +266,23 @@ fn platform(id: &str, scope: InstallScope) -> String {
     };
     format!("win32-{ARCH}{user}")
 }
+pub fn expected_winget_package_id(t: &Target) -> Option<&str> {
+    match t.id() {
+        "codex_cli" => Some("OpenAI.Codex"),
+        "claude_cli" => Some("Anthropic.ClaudeCode"),
+        "cursor" => Some("Anysphere.Cursor"),
+        "windsurf" => Some("Codeium.Windsurf"),
+        "ag_agent" => Some("Google.Antigravity"),
+        "ag_ide" => Some("Google.AntigravityIDE"),
+        _ => t.custom.as_ref().and_then(|s| s.package_id.as_deref()),
+    }
+}
+
+pub fn winget_package_allowed(t: &Target, package_id: &str) -> bool {
+    expected_winget_package_id(t)
+        .is_some_and(|expected| expected.eq_ignore_ascii_case(package_id))
+}
+
 pub fn resolve(
     t: &Target,
     local: Option<&LocalInstall>,
@@ -283,16 +305,7 @@ pub fn resolve(
         );
     }
     if let Some(InstallKind::Winget { package_id }) = kind {
-        let expected = match id {
-            "codex_cli" => Some("OpenAI.Codex"),
-            "claude_cli" => Some("Anthropic.ClaudeCode"),
-            "cursor" => Some("Anysphere.Cursor"),
-            "windsurf" => Some("Codeium.Windsurf"),
-            "ag_agent" => Some("Google.Antigravity"),
-            "ag_ide" => Some("Google.AntigravityIDE"),
-            _ => t.custom.as_ref().and_then(|s| s.package_id.as_deref()),
-        };
-        if expected != Some(package_id) {
+        if !winget_package_allowed(t, package_id) {
             return Err("WinGet 包身份不匹配".into());
         }
         if action != Action::Download && id != "windsurf" {

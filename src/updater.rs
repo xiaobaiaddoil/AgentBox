@@ -322,6 +322,7 @@ pub struct UpdateCatalog {
 }
 impl UpdateCatalog {
     pub fn new(cfg: &AppConfig) -> Self {
+        let host_trust = cfg.load_updater_trust_map();
         let mut targets: Vec<_> = BUILTINS
             .iter()
             .map(|id| Target {
@@ -339,10 +340,11 @@ impl UpdateCatalog {
                 }
                 Ok(s) => targets.push(Target {
                     id: s.id.clone(),
-                    trusted: s
-                        .trusted_fingerprint
-                        .as_ref()
-                        .is_some_and(|h| s.fingerprint().as_ref() == Ok(h)),
+                    trusted: s.fingerprint().ok().is_some_and(|fp| {
+                        host_trust
+                            .get(&s.id)
+                            .is_some_and(|stored| stored.eq_ignore_ascii_case(&fp))
+                    }),
                     custom: Some(s.clone()),
                 }),
             }
@@ -405,21 +407,116 @@ pub use source::{Method, Release};
 static DEPLOYMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenCleanCopy {
+    pub exe_path: PathBuf,
+    pub install_dir: PathBuf,
+    pub version: String,
+    pub kind: InstallKind,
+    pub scope: InstallScope,
+    pub method: CleanupMethod,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CleanPlan {
+    pub remove: Vec<FrozenCleanCopy>,
+    pub keep: Vec<LocalInstall>,
+}
+
+impl CleanPlan {
+    pub fn from_diagnosis(diag: &ConflictDiagnosis, selected_exes: &[PathBuf]) -> Result<Self> {
+        let mut remove = Vec::new();
+        let mut selected_keys = HashSet::new();
+        for raw in selected_exes {
+            let key = canonical_lex_norm(raw);
+            if !selected_keys.insert(key.clone()) {
+                continue;
+            }
+            let Some(copy_diag) = diag
+                .copies
+                .iter()
+                .find(|c| canonical_lex_norm(&c.install.exe_path) == key)
+            else {
+                return Err(format!("待清理副本已不存在或路径不匹配：{}", raw.display()));
+            };
+            if copy_diag.role != CopyRole::RemovableDuplicate {
+                return Err(format!(
+                    "安全保护：仅允许自动清理已确认的冗余副本，拒绝清理 {}",
+                    copy_diag.install.exe_path.display()
+                ));
+            }
+            let Some(method) = copy_diag.cleanup.clone().filter(CleanupMethod::is_automated) else {
+                return Err(format!(
+                    "该副本不支持自动删除，请手动卸载或打开目录移除：{}",
+                    copy_diag.install.exe_path.display()
+                ));
+            };
+            remove.push(FrozenCleanCopy {
+                exe_path: copy_diag.install.exe_path.clone(),
+                install_dir: copy_diag.install.install_dir.clone(),
+                version: copy_diag.install.version.clone(),
+                kind: copy_diag.install.kind.clone(),
+                scope: copy_diag.install.scope,
+                method,
+            });
+        }
+        if remove.is_empty() {
+            return Err("未选择需要清理的副本。".into());
+        }
+        let keep: Vec<LocalInstall> = diag
+            .copies
+            .iter()
+            .filter(|c| !selected_keys.contains(&canonical_lex_norm(&c.install.exe_path)))
+            .map(|c| c.install.clone())
+            .collect();
+        if keep.is_empty() {
+            return Err("安全保护：至少必须保留 1 份有效副本，拒绝清理全部副本。".into());
+        }
+        Ok(Self { remove, keep })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CleanOutcome {
     pub removed: Vec<PathBuf>,
     pub after: Detection,
+}
+
+fn canonical_lex_norm(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', r"\");
+    let mut collapsed = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch == '\\' {
+            if !prev_sep || (collapsed.len() == 1 && raw.starts_with(r"\\")) {
+                collapsed.push('\\');
+            }
+            prev_sep = true;
+        } else {
+            collapsed.push(ch);
+            prev_sep = false;
+        }
+    }
+    collapsed.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn install_identity_matches(a: &LocalInstall, b: &LocalInstall) -> bool {
+    canonical_lex_norm(&a.exe_path) == canonical_lex_norm(&b.exe_path)
+        && canonical_lex_norm(&a.install_dir) == canonical_lex_norm(&b.install_dir)
+        && a.version == b.version
+        && a.kind == b.kind
+        && a.scope == b.scope
 }
 
 #[allow(clippy::too_many_arguments)]
 fn clean_duplicate_copies_with(
     cfg: &AppConfig,
     target_id: &str,
-    remove_exes: &[PathBuf],
+    plan: &CleanPlan,
     cancel: &AtomicBool,
     mut detect_fn: impl FnMut(&Target) -> Result<Detection>,
     diagnose_fn: impl Fn(&AppConfig, &Target, &[LocalInstall]) -> ConflictDiagnosis,
     mut conflicts_fn: impl FnMut(&LocalInstall) -> Result<Vec<Conflict>>,
-    mut clean_fn: impl FnMut(&LocalInstall, &CleanupMethod, &AtomicBool) -> Result<()>,
+    mut clean_fn: impl FnMut(&Target, &LocalInstall, &CleanupMethod, &AtomicBool) -> Result<()>,
 ) -> Result<CleanOutcome> {
     let target = UpdateCatalog::new(cfg)
         .targets
@@ -429,34 +526,55 @@ fn clean_duplicate_copies_with(
     if target.needs_trust() {
         return Err("自定义条目尚未确认信任，拒绝清理副本。".into());
     }
+    if plan.keep.is_empty() {
+        return Err("安全保护：至少必须保留 1 份有效副本，拒绝清理全部副本。".into());
+    }
     let Detection::Conflict(copies) = detect_fn(&target)? else {
         return Err("当前未检测到多副本冲突，无需清理。".into());
     };
-    if copies.len() < 2 {
-        return Err("当前仅存在单个副本，拒绝清理。".into());
+    let distinct_copy_keys: HashSet<String> = copies
+        .iter()
+        .map(|c| canonical_lex_norm(&c.exe_path))
+        .collect();
+    if distinct_copy_keys.len() < 2 {
+        return Err("当前仅存在单个有效副本，拒绝清理。".into());
     }
     let diag = diagnose_fn(cfg, &target, &copies);
+    // Verify every preserved copy confirmed by the user is still present and unchanged.
+    for kept in &plan.keep {
+        let Some(fresh_kept) = copies
+            .iter()
+            .find(|c| canonical_lex_norm(&c.exe_path) == canonical_lex_norm(&kept.exe_path))
+        else {
+            return Err(format!(
+                "安全中止：原定保留的副本在确认后已消失（{}），请重新检查。",
+                kept.exe_path.display()
+            ));
+        };
+        if !install_identity_matches(fresh_kept, kept) {
+            return Err(format!(
+                "安全中止：原定保留的副本在确认后发生变更（{}），请重新检查并确认。",
+                kept.exe_path.display()
+            ));
+        }
+    }
+
     let mut selected = Vec::new();
     let mut seen = HashSet::new();
-    for raw in remove_exes {
-        let key = raw
-            .to_string_lossy()
-            .replace('/', r"\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase();
+    for frozen in &plan.remove {
+        let key = canonical_lex_norm(&frozen.exe_path);
         if !seen.insert(key.clone()) {
             continue;
         }
-        let Some(copy_diag) = diag.copies.iter().find(|c| {
-            c.install
-                .exe_path
-                .to_string_lossy()
-                .replace('/', r"\")
-                .trim_end_matches('\\')
-                .to_ascii_lowercase()
-                == key
-        }) else {
-            return Err(format!("待清理副本已不存在或路径不匹配：{}", raw.display()));
+        let Some(copy_diag) = diag
+            .copies
+            .iter()
+            .find(|c| canonical_lex_norm(&c.install.exe_path) == key)
+        else {
+            return Err(format!(
+                "待清理副本已不存在或路径不匹配：{}",
+                frozen.exe_path.display()
+            ));
         };
         if copy_diag.role == CopyRole::OfficialCanonical {
             return Err(format!(
@@ -464,13 +582,32 @@ fn clean_duplicate_copies_with(
                 copy_diag.install.exe_path.display()
             ));
         }
+        if copy_diag.role != CopyRole::RemovableDuplicate {
+            return Err(format!(
+                "安全保护：副本状态已变为需人工核对，拒绝自动清理 {}",
+                copy_diag.install.exe_path.display()
+            ));
+        }
+        let expected_local = LocalInstall {
+            exe_path: frozen.exe_path.clone(),
+            install_dir: frozen.install_dir.clone(),
+            version: frozen.version.clone(),
+            kind: frozen.kind.clone(),
+            scope: frozen.scope,
+        };
+        if !install_identity_matches(&copy_diag.install, &expected_local) {
+            return Err(format!(
+                "安全中止：副本 {} 的版本、路径或安装方式在确认后已变化，请重新检查并确认。",
+                frozen.exe_path.display()
+            ));
+        }
         let method = copy_diag
             .cleanup
             .clone()
-            .unwrap_or_else(|| detect::cleanup_method_for(&copy_diag.install));
-        if !method.is_automated() {
+            .unwrap_or_else(|| detect::cleanup_method_for(&target, &copy_diag.install));
+        if method != frozen.method || !method.is_automated() {
             return Err(format!(
-                "该副本不支持自动删除，请手动卸载或打开目录移除：{}",
+                "安全中止：副本 {} 的清理方式已变化或不支持自动清理，请重新检查。",
                 copy_diag.install.exe_path.display()
             ));
         }
@@ -479,7 +616,7 @@ fn clean_duplicate_copies_with(
     if selected.is_empty() {
         return Err("未选择需要清理的副本。".into());
     }
-    if selected.len() >= copies.len() {
+    if selected.len() >= distinct_copy_keys.len() {
         return Err("安全保护：至少必须保留 1 份有效副本，拒绝清理全部副本。".into());
     }
     for (copy, _) in &selected {
@@ -506,11 +643,46 @@ fn clean_duplicate_copies_with(
     }
     let mut removed = Vec::with_capacity(selected.len());
     for (copy, method) in &selected {
-        clean_fn(copy, method, cancel)?;
+        if let Err(err) = clean_fn(&target, copy, method, cancel) {
+            if removed.is_empty() {
+                return Err(err);
+            }
+            let _ = detect_fn(&target);
+            return Err(format!(
+                "已清理 {} 份副本，但继续清理 {} 时失败：{err}（请检查刷新后的剩余副本状态）",
+                removed.len(),
+                copy.exe_path.display()
+            ));
+        }
         removed.push(copy.exe_path.clone());
     }
     let after = detect_fn(&target)?;
     Ok(CleanOutcome { removed, after })
+}
+
+/// Checks whether any detected local installation of `target_id` currently has running processes.
+/// Returns `true` conservatively if probing processes fails while a local install exists.
+pub fn target_has_running_conflicts(cfg: &AppConfig, target_id: &str) -> bool {
+    let Some(target) = UpdateCatalog::new(cfg)
+        .targets
+        .into_iter()
+        .find(|t| t.id() == target_id)
+    else {
+        return false;
+    };
+    let copies = match detect::probe_inner(cfg, &target, false) {
+        Ok(Detection::Single(l)) => vec![l],
+        Ok(Detection::Conflict(list)) => list,
+        Ok(Detection::Missing) => return false,
+        Err(_) => return false,
+    };
+    let win = Windows(cfg);
+    copies
+        .iter()
+        .any(|copy| match win.conflicts(copy) {
+            Ok(list) => !list.is_empty(),
+            Err(_) => true,
+        })
 }
 
 /// Safely removes/uninstalls verified duplicate non-official copies of `target_id`.
@@ -518,7 +690,7 @@ fn clean_duplicate_copies_with(
 pub fn clean_duplicate_copies(
     cfg: &AppConfig,
     target_id: &str,
-    remove_exes: &[PathBuf],
+    plan: &CleanPlan,
     cancel: &AtomicBool,
 ) -> Result<CleanOutcome> {
     if winapi::is_in_sandbox() || winapi::is_admin() || cfg.load_error.is_some() {
@@ -529,7 +701,7 @@ pub fn clean_duplicate_copies(
     clean_duplicate_copies_with(
         cfg,
         target_id,
-        remove_exes,
+        plan,
         cancel,
         |t| t.detect(cfg),
         diagnose_conflict,
@@ -603,6 +775,15 @@ trait UpdateOps {
     ) -> Result<Artifact>;
     fn conflicts(&self, l: &LocalInstall) -> Result<Vec<Conflict>>;
     fn close(&self, c: &Conflict, force: bool) -> Result<bool>;
+    fn close_batch(&self, conflicts: &[Conflict], force: bool) -> Result<Vec<Conflict>> {
+        let mut remaining = Vec::new();
+        for c in conflicts {
+            if !self.close(c, force)? {
+                remaining.push(c.clone());
+            }
+        }
+        Ok(remaining)
+    }
     fn deploy(
         &self,
         t: &Target,
@@ -630,10 +811,7 @@ fn matches_install(l: &LocalInstall, path: &Path) -> bool {
 
 fn node_matches(l: &LocalInstall, script: &Path) -> bool {
     matches!(l.kind, InstallKind::NpmGlobal { .. })
-        && script
-            .to_string_lossy()
-            .replace('/', r"\")
-            .eq_ignore_ascii_case(&l.exe_path.to_string_lossy())
+        && canonical_lex_norm(script) == canonical_lex_norm(&l.exe_path)
 }
 
 impl UpdateOps for Windows<'_> {
@@ -705,6 +883,14 @@ impl UpdateOps for Windows<'_> {
     }
     fn close(&self, c: &Conflict, force: bool) -> Result<bool> {
         winapi::close_update_process(&c.process, force)
+    }
+    fn close_batch(&self, conflicts: &[Conflict], force: bool) -> Result<Vec<Conflict>> {
+        let ids: Vec<ProcessIdentity> = conflicts.iter().map(|c| c.process.clone()).collect();
+        let remaining_indices = winapi::close_update_processes_batch(&ids, force)?;
+        Ok(remaining_indices
+            .into_iter()
+            .filter_map(|i| conflicts.get(i).cloned())
+            .collect())
     }
     fn deploy(
         &self,
@@ -779,8 +965,10 @@ fn stage(
             Status::ChannelManaged
         });
     }
-    if e.action == Action::Deploy && r.version.is_none() {
-        return Ok(Status::Blocked(Verification::Unverifiable));
+    if e.action == Action::Deploy {
+        if r.version.is_none() || !l.is_some_and(|l| engine::permitted(&e.target, l, r)) {
+            return Ok(Status::Blocked(Verification::Unverifiable));
+        }
     }
     let a = ops.prepare(&e.target, l, r, cancel, &mut |p| progress(e.target.id(), p))?;
     let verification = a.verification;
@@ -800,9 +988,6 @@ fn stage(
     }
     if verification != Verification::Verified {
         return Ok(Status::Blocked(verification));
-    }
-    if !l.is_some_and(|l| engine::permitted(&e.target, l, r)) {
-        return Ok(Status::Blocked(Verification::Unverifiable));
     }
     Ok(Status::Ready)
 }
@@ -950,12 +1135,7 @@ impl Batch {
             e.status = Status::Occupied;
             return Err("占用进程或归属已改变".into());
         }
-        let mut remaining = vec![];
-        for c in current {
-            if !ops.close(&c, force)? {
-                remaining.push(c)
-            }
-        }
+        let remaining = ops.close_batch(&current, force)?;
         e.conflicts = remaining;
         e.status = if e.conflicts.is_empty() {
             Status::Ready

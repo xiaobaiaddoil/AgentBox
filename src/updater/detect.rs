@@ -94,7 +94,7 @@ fn version(dir: &Path, exe: &Path) -> Option<String> {
 fn cli_version(output: &[u8]) -> Option<String> {
     String::from_utf8_lossy(output)
         .split_whitespace()
-        .find(|v| Version::parse(v).is_ok())
+        .find(|v| v.contains('.') && Version::parse(v).is_ok())
         .map(str::to_owned)
 }
 fn agy_version(exe: &Path) -> Option<String> {
@@ -161,14 +161,18 @@ fn npm(prefix: &Path, package: &str, data: &Value) -> Option<LocalInstall> {
     })
 }
 
+fn normalize_probe_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy().replace('/', r"\");
+    let trimmed = raw.trim();
+    if trimmed.len() == 3 && trimmed.as_bytes()[1] == b':' && trimmed.as_bytes()[2] == b'\\' {
+        return PathBuf::from(trimmed);
+    }
+    PathBuf::from(trimmed.trim_end_matches('\\'))
+}
+
 fn unique(mut found: Vec<LocalInstall>) -> Detection {
     let mut seen = HashSet::new();
-    found.retain(|x| {
-        seen.insert((
-            x.exe_path.to_string_lossy().to_ascii_lowercase(),
-            x.version.clone(),
-        ))
-    });
+    found.retain(|x| seen.insert(norm_path(&x.exe_path)));
     match found.len() {
         0 => Detection::Missing,
         1 => Detection::Single(found.remove(0)),
@@ -227,6 +231,7 @@ pub(super) fn probe_inner(cfg: &AppConfig, t: &Target, run_cli: bool) -> Result<
     let paths = env::var_os("PATH").unwrap_or_default();
     let dirs: Vec<_> = env::split_paths(&paths)
         .filter(|p| p.is_absolute())
+        .map(|p| normalize_probe_path(&p))
         .collect();
     let app = match id {
         "ag_agent" => Some("Antigravity"),
@@ -288,8 +293,9 @@ pub(super) fn probe_inner(cfg: &AppConfig, t: &Target, run_cli: bool) -> Result<
                 .filter_map(|p| p.parent().map(Path::to_path_buf)),
         );
         let mut seen = HashSet::new();
-        for prefix in prefixes {
-            if engine::safe_path(&prefix).is_err() || !seen.insert(prefix.clone()) {
+        for raw_prefix in prefixes {
+            let prefix = normalize_probe_path(&raw_prefix);
+            if engine::safe_path(&prefix).is_err() || !seen.insert(norm_path(&prefix)) {
                 continue;
             }
             let file = prefix
@@ -308,9 +314,10 @@ pub(super) fn probe_inner(cfg: &AppConfig, t: &Target, run_cli: bool) -> Result<
         }
     }
     let mut seen = HashSet::new();
-    for exe in candidates {
+    for raw_exe in candidates {
+        let exe = normalize_probe_path(&raw_exe);
         if engine::safe_path(&exe).is_err()
-            || !seen.insert(exe.to_string_lossy().to_ascii_lowercase())
+            || !seen.insert(norm_path(&exe))
             || !exe.is_file()
             || !exe
                 .extension()
@@ -331,19 +338,21 @@ pub(super) fn probe_inner(cfg: &AppConfig, t: &Target, run_cli: bool) -> Result<
         }
         let registered = winapi::winget_identity(dir);
         if let Some(pkg) = custom.and_then(|s| s.package_id.as_ref())
-            && registered.as_ref() != Some(pkg)
+            && !registered
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(pkg))
         {
             return Err("WinGet 安装目录与包注册不匹配".into());
         }
-        let kind = if let Some(pkg) = registered {
+        let kind = if let Some(pkg) = registered.filter(|p| source::winget_package_allowed(t, p)) {
             InstallKind::Winget { package_id: pkg }
         } else if custom
             .is_some_and(|s| matches!(s.installer, Some(Installer::Inno | Installer::Nsis)))
             || app.is_some()
-                && (scope(dir) == InstallScope::Machine
-                    || dir.starts_with(&programs)
-                    || dir.join("unins000.exe").is_file()
-                    || dir.join("Uninstall Antigravity.exe").is_file())
+            || id == "gpt_desktop"
+            || dir.join("unins000.exe").is_file()
+            || dir.join("Uninstall Antigravity.exe").is_file()
+            || dir.join(r"resources\app\product.json").is_file()
         {
             InstallKind::Native
         } else {
@@ -475,7 +484,7 @@ fn is_strictly_newer(a: &LocalInstall, b: &LocalInstall) -> bool {
     )
 }
 
-pub(super) fn cleanup_method_for(copy: &LocalInstall) -> CleanupMethod {
+pub(super) fn cleanup_method_for(target: &Target, copy: &LocalInstall) -> CleanupMethod {
     match &copy.kind {
         InstallKind::Portable
             if copy.scope == InstallScope::User
@@ -489,14 +498,24 @@ pub(super) fn cleanup_method_for(copy: &LocalInstall) -> CleanupMethod {
             CleanupMethod::DeletePortableFile
         }
         InstallKind::NpmGlobal { prefix, package }
-            if engine::safe_path(prefix).is_ok() && npm_name(package) =>
+            if copy.scope == InstallScope::User
+                && engine::safe_path(prefix).is_ok()
+                && npm_name(package)
+                && target.package() == Some(package.as_str()) =>
         {
             CleanupMethod::NpmUninstall {
                 prefix: prefix.clone(),
                 package: package.clone(),
             }
         }
-        InstallKind::Winget { package_id } if atom(package_id) && package_id.contains('.') => {
+        InstallKind::Winget { package_id }
+            if copy.scope == InstallScope::User
+                && atom(package_id)
+                && package_id.contains('.')
+                && source::winget_package_allowed(target, package_id)
+                && !copy.version.is_empty()
+                && Version::parse(&copy.version).is_ok() =>
+        {
             CleanupMethod::WingetUninstall {
                 package_id: package_id.clone(),
             }
@@ -814,9 +833,20 @@ pub(super) fn diagnose_conflict_with(
                     reason: reason.into(),
                 }
             } else {
-                let method = cleanup_method_for(copy);
+                let method = cleanup_method_for(target, copy);
                 if let Some(ci) = canonical {
-                    if is_strictly_newer(copy, &copies[ci]) {
+                    let version_probed = Version::parse(&copy.version).is_ok()
+                        && Version::parse(&copies[ci].version).is_ok();
+                    if !version_probed {
+                        CopyDiagnosis {
+                            install: copy.clone(),
+                            role: CopyRole::ManualReview,
+                            active_in_path,
+                            cleanup: Some(method),
+                            reason: "版本号尚未核验（未知版本无法确认新旧顺序），请先点击「检查」获取各副本版本后再清理。"
+                                .into(),
+                        }
+                    } else if is_strictly_newer(copy, &copies[ci]) {
                         CopyDiagnosis {
                             install: copy.clone(),
                             role: CopyRole::ManualReview,
@@ -980,7 +1010,8 @@ mod tests {
             cli_version(b"agy version v1.2.3 (build 123)").unwrap(),
             "v1.2.3"
         );
-        assert_eq!(cli_version(b"agy 1..0 2.10.0\r\n").unwrap(), "2.10.0");
+        assert_eq!(cli_version(b"agy 2026 1..0 2.10.0\r\n").unwrap(), "2.10.0");
+        assert_eq!(cli_version(b"agy 2026"), None);
         assert_eq!(cli_version(b"agy unknown"), None);
     }
     #[test]
@@ -1147,6 +1178,88 @@ mod tests {
         assert_eq!(
             diag.copies[1].cleanup,
             Some(CleanupMethod::ManualNativeUninstall)
+        );
+    }
+
+    #[test]
+    fn unprobed_version_and_machine_npm_or_winget_require_manual_review_and_unique_dedups_path() {
+        let cfg = AppConfig {
+            user_home: r"C:\Users\cc".into(),
+            ..Default::default()
+        };
+        let target = Target {
+            id: "agy_cli".into(),
+            custom: None,
+            trusted: true,
+        };
+        let official = LocalInstall {
+            exe_path: PathBuf::from(r"C:\Users\cc\AppData\Local\agy\bin\agy.exe"),
+            install_dir: PathBuf::from(r"C:\Users\cc\AppData\Local\agy\bin"),
+            version: "1.5.31".into(),
+            kind: InstallKind::Portable,
+            scope: InstallScope::User,
+        };
+        let unprobed = LocalInstall {
+            exe_path: PathBuf::from(r"C:\Users\cc\.gemini\bin\agy.exe"),
+            install_dir: PathBuf::from(r"C:\Users\cc\.gemini\bin"),
+            version: String::new(),
+            kind: InstallKind::Portable,
+            scope: InstallScope::User,
+        };
+        // Unprobed/empty version copy must NEVER be marked RemovableDuplicate.
+        let diag = diagnose_conflict_with(
+            &cfg,
+            &target,
+            &[official.clone(), unprobed.clone()],
+            &[r"c:\users\cc\appdata\local\agy\bin".into()],
+            |_| false,
+        );
+        assert!(!diag.can_auto_clean());
+        assert_eq!(diag.copies[1].role, CopyRole::ManualReview);
+
+        // unique() deduplicates identical exe_path even with different case/version.
+        let dup_same_exe = LocalInstall {
+            exe_path: PathBuf::from(r"c:/Users/cc/AppData/Local/agy/bin/AGY.EXE"),
+            version: String::new(),
+            ..official.clone()
+        };
+        assert!(matches!(
+            unique(vec![official, dup_same_exe]),
+            Detection::Single(kept) if kept.version == "1.5.31"
+        ));
+
+        // Machine-scope npm and winget copies must downgrade to ManualNativeUninstall.
+        let codex_target = Target {
+            id: "codex_cli".into(),
+            custom: None,
+            trusted: true,
+        };
+        let machine_npm = LocalInstall {
+            exe_path: PathBuf::from(r"C:\Program Files\nodejs\node_modules\@openai\codex\bin\codex.js"),
+            install_dir: PathBuf::from(r"C:\Program Files\nodejs\node_modules\@openai\codex"),
+            version: "0.170.0".into(),
+            kind: InstallKind::NpmGlobal {
+                prefix: PathBuf::from(r"C:\Program Files\nodejs"),
+                package: "@openai/codex".into(),
+            },
+            scope: InstallScope::Machine,
+        };
+        assert_eq!(
+            cleanup_method_for(&codex_target, &machine_npm),
+            CleanupMethod::ManualNativeUninstall
+        );
+        let machine_wg = LocalInstall {
+            exe_path: PathBuf::from(r"C:\Program Files\Codex\codex.exe"),
+            install_dir: PathBuf::from(r"C:\Program Files\Codex"),
+            version: "0.170.0".into(),
+            kind: InstallKind::Winget {
+                package_id: "OpenAI.Codex".into(),
+            },
+            scope: InstallScope::Machine,
+        };
+        assert_eq!(
+            cleanup_method_for(&codex_target, &machine_wg),
+            CleanupMethod::ManualNativeUninstall
         );
     }
 }

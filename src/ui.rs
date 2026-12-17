@@ -15,7 +15,7 @@ use crate::config::{
 };
 use crate::sandboxie::{self, SandboxInfo, SandboxSnapshot};
 use crate::updater::{
-    self, Action, Batch, CleanOutcome, CleanupMethod, Confirmation, ConflictDiagnosis,
+    self, Action, Batch, CleanOutcome, CleanPlan, CleanupMethod, Confirmation, ConflictDiagnosis,
     CopyDiagnosis, CopyRole, CustomSpec, Detection, Installer, Progress, Release, Status, Target,
     UpdateCatalog, Verification,
 };
@@ -122,6 +122,7 @@ enum ModalState {
         target_id: String,
         target_name: String,
         official_guide: String,
+        plan: CleanPlan,
         keep_paths: Vec<PathBuf>,
         remove_items: Vec<(PathBuf, String)>,
     },
@@ -831,7 +832,11 @@ impl BoxManagerApp {
                 WorkerEvent::SnapshotReady { epoch, payload } => {
                     self.refresh_in_flight = false;
                     let sync_path_fields = payload.sync_path_fields;
-                    if epoch == self.config_epoch {
+                    if self.is_busy {
+                        let merged_sync =
+                            self.pending_refresh.take().unwrap_or(false) || sync_path_fields;
+                        self.pending_refresh = Some(merged_sync);
+                    } else if epoch == self.config_epoch {
                         self.pending_config_reload = false;
                         self.apply_snapshot(*payload);
                         if let Some(e) = &self.ini_read_error {
@@ -1020,6 +1025,7 @@ impl BoxManagerApp {
                                 .unwrap_or_default().to_string();
                         }
                         self.cfg = *new_cfg;
+                        self.updates.disabled = UpdateCatalog::new(&self.cfg).disabled;
                         self.bump_config_epoch();
                         bumped_epoch = true;
                         if sync_path_fields {
@@ -1044,7 +1050,11 @@ impl BoxManagerApp {
                                 self.bump_config_epoch();
                             }
                         }
-                        self.spawn_refresh(ctx, sync_path_fields);
+                        let merged_sync =
+                            self.pending_refresh.take().unwrap_or(false) || sync_path_fields;
+                        self.spawn_refresh(ctx, merged_sync);
+                    } else if let Some(pending_sync) = self.pending_refresh.take() {
+                        self.spawn_refresh(ctx, pending_sync);
                     }
                 }
             }
@@ -1411,6 +1421,12 @@ impl BoxManagerApp {
         if self.is_config_locked() || self.reject_if_in_sandbox("启动沙盒程序") {
             return;
         }
+        if self.last_reload_error.is_some() {
+            self.status_text =
+                "上次 Sandboxie 重载失败，请先点击右上角「重新同步并重载」成功后再启动沙盒。"
+                    .to_string();
+            return;
+        }
         if !winapi::is_sbie_service_running() {
             self.modal = ModalState::ConfirmStartSbieSvc;
             return;
@@ -1555,7 +1571,13 @@ impl BoxManagerApp {
     }
 
     fn trigger_wake_target(&mut self, ctx: &egui::Context, target_id: String) {
-        if self.is_busy || self.reject_if_in_sandbox("唤起沙盒窗口") {
+        if self.is_config_locked() || self.reject_if_in_sandbox("唤起沙盒窗口") {
+            return;
+        }
+        if self.last_reload_error.is_some() {
+            self.status_text =
+                "上次 Sandboxie 重载失败，请先点击右上角「重新同步并重载」成功后再唤起沙盒。"
+                    .to_string();
             return;
         }
         let Some(box_name) = self.selected_box.clone() else {
@@ -1605,7 +1627,7 @@ impl BoxManagerApp {
     }
 
     fn trigger_stop_box(&mut self, ctx: &egui::Context, box_name: String) {
-        if self.is_busy
+        if self.is_config_locked()
             || self.login_occupies(&box_name)
             || self.reject_if_in_sandbox("关闭沙盒进程")
         {
@@ -1644,7 +1666,7 @@ impl BoxManagerApp {
     }
 
     fn trigger_test_chrome_breakout(&mut self, ctx: &egui::Context, box_name: String) {
-        if self.is_busy
+        if self.is_config_locked()
             || self.login_occupies(&box_name)
             || self.reject_if_in_sandbox("测试沙盒打开链接")
         {
@@ -1749,10 +1771,16 @@ impl BoxManagerApp {
     }
 
     fn trigger_reset_box_auth(&mut self, ctx: &egui::Context, box_name: String) {
-        if self.is_busy
+        if self.is_config_locked()
             || self.login_occupies(&box_name)
             || self.reject_if_in_sandbox("重置沙盒登录态")
         {
+            return;
+        }
+        if self.last_reload_error.is_some() {
+            self.status_text =
+                "上次 Sandboxie 重载失败，请先点击右上角「重新同步并重载」成功后再重置登录态。"
+                    .to_string();
             return;
         }
         if !winapi::is_sbie_service_running() {
@@ -1794,7 +1822,13 @@ impl BoxManagerApp {
     }
 
     fn trigger_reset_box_gpt_auth(&mut self, ctx: &egui::Context, box_name: String) {
-        if self.is_busy || self.reject_if_in_sandbox("重置 GPT / Codex 登录态") {
+        if self.is_config_locked() || self.reject_if_in_sandbox("重置 GPT / Codex 登录态") {
+            return;
+        }
+        if self.last_reload_error.is_some() {
+            self.status_text =
+                "上次 Sandboxie 重载失败，请先点击右上角「重新同步并重载」成功后再重置登录态。"
+                    .to_string();
             return;
         }
         if !winapi::is_sbie_service_running() {
@@ -1806,6 +1840,12 @@ impl BoxManagerApp {
 
     fn trigger_start_vault_codex_login(&mut self, ctx: &egui::Context) {
         if self.is_config_locked() || self.reject_if_in_sandbox("登录新增 Codex 账号") {
+            return;
+        }
+        if self.last_reload_error.is_some() {
+            self.status_text =
+                "上次 Sandboxie 重载失败，请先点击右上角「重新同步并重载」成功后再发起登录。"
+                    .to_string();
             return;
         }
         if !winapi::is_sbie_service_running() {
@@ -2429,6 +2469,24 @@ impl BoxManagerApp {
                 if let Some(e) = &self.last_reload_error {
                     warning_banner(ui, WARNING, &format!("上次重载失败：{e}"));
                 }
+                if self.updates.phase == UpdatePhase::DeploymentUnknown {
+                    let target_name = self.updates.current_name();
+                    ui.horizontal_wrapped(|ui| {
+                        warning_banner(
+                            ui,
+                            WARNING,
+                            &format!(
+                                "{target_name} 部署结果未知，配置写入与启动已锁定。请前往「更新」页重新核验本地状态以解除写入锁。"
+                            ),
+                        );
+                        if self.active_tab != ActiveTab::Updates
+                            && ui_btn_compact(ui, "前往「更新」页核验", BtnVariant::Warning, true)
+                                .clicked()
+                        {
+                            self.active_tab = ActiveTab::Updates;
+                        }
+                    });
+                }
                 if let Some(err) = &self.cfg.load_error {
                     warning_banner(ui, ERROR, err);
                     if ui_btn_enabled(
@@ -2810,6 +2868,8 @@ impl BoxManagerApp {
                         };
                         let disabled = if info.probe_error.is_some() {
                             Some("沙盒状态未知，请刷新后重试")
+                        } else if self.last_reload_error.is_some() {
+                            Some("上次 Sandboxie 重载失败，请先点击右上角「重新同步并重载」")
                         } else if running && !wake {
                             Some("窗口已在运行")
                         } else if !wake && !self.target_detected(target.id) {
@@ -2867,6 +2927,7 @@ impl BoxManagerApp {
         ui.spacing_mut().item_spacing.y = 4.0;
         let name = &info.name;
         let enabled = !self.is_config_locked() && !self.in_sandbox;
+        let reset_enabled = enabled && self.last_reload_error.is_none();
         if ui_btn_enabled(ui, "测试打开链接", BtnVariant::Ghost, enabled).clicked() {
             self.trigger_test_chrome_breakout(ctx, name.clone());
         }
@@ -2896,14 +2957,14 @@ impl BoxManagerApp {
         }
         ui.separator();
         if self.cfg.is_agent_enabled("codex")
-            && ui_btn_enabled(ui, "重置 GPT 登录态…", BtnVariant::Ghost, enabled).clicked()
+            && ui_btn_enabled(ui, "重置 GPT 登录态…", BtnVariant::Ghost, reset_enabled).clicked()
         {
             self.modal = ModalState::ConfirmResetBoxGptAuth {
                 target: name.clone(),
             };
         }
         if (self.cfg.is_agent_enabled("antigravity") || self.cfg.is_agent_enabled("gemini_cli"))
-            && ui_btn_enabled(ui, "重置 AG 登录态…", BtnVariant::Ghost, enabled).clicked()
+            && ui_btn_enabled(ui, "重置 AG 登录态…", BtnVariant::Ghost, reset_enabled).clicked()
         {
             self.modal = ModalState::ConfirmResetBoxAuth {
                 target: name.clone(),
@@ -3082,6 +3143,9 @@ impl BoxManagerApp {
             return Some("当前无法修改账号");
         }
         if mode == AddAccountMode::Login {
+            if self.last_reload_error.is_some() {
+                return Some("上次 Sandboxie 重载失败，请先点击右上角「重新同步并重载」");
+            }
             if self.pending_vault_codex_login.is_some()
                 || matches!(self.login_state, LoginState::Invalid(_))
             {
@@ -3246,7 +3310,9 @@ impl BoxManagerApp {
             );
             ui.add_space(8.0);
 
-            ui.add_enabled_ui(!self.is_config_locked(), |ui| {
+            ui.add_enabled_ui(
+                !self.is_config_locked() && !self.in_sandbox && self.cfg.load_error.is_none(),
+                |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("源 Profile:");
                     let mut source_prof = self.cfg.chrome_ext_source_profile.clone();
@@ -3388,7 +3454,9 @@ impl BoxManagerApp {
                         .id_salt("auth_center_chrome_ext_list")
                         .max_height(210.0)
                         .show(ui, |ui| {
-                            ui.add_enabled_ui(!self.is_config_locked(), |ui| {
+                            ui.add_enabled_ui(
+                !self.is_config_locked() && !self.in_sandbox && self.cfg.load_error.is_none(),
+                |ui| {
                                 for ext in &exts_clone {
                                     let mut checked = self
                                         .cfg
@@ -3490,7 +3558,9 @@ impl BoxManagerApp {
                         .any(|id| id.eq_ignore_ascii_case(&ext.id))
                 })
                 .count();
-            ui.add_enabled_ui(!self.is_config_locked(), |ui| {
+            ui.add_enabled_ui(
+                !self.is_config_locked() && !self.in_sandbox && self.cfg.load_error.is_none(),
+                |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new("同步目标:")
@@ -4198,6 +4268,7 @@ impl BoxManagerApp {
                 target_id,
                 target_name,
                 official_guide,
+                plan,
                 keep_paths,
                 remove_items,
             } => self.clean_duplicate_copies_modal(
@@ -4205,6 +4276,7 @@ impl BoxManagerApp {
                 target_id,
                 target_name,
                 official_guide,
+                plan,
                 keep_paths,
                 remove_items,
             ),
@@ -4358,6 +4430,13 @@ impl BoxManagerApp {
                     });
             }
             ModalState::ConfirmResetCorruptConfig => {
+                if self.cfg.load_error.is_none()
+                    || self.in_sandbox
+                    || self.pending_vault_codex_login.is_some()
+                {
+                    self.modal = ModalState::None;
+                    return;
+                }
                 egui::Window::new("确认重置损坏的 config.json")
                     .collapsible(false)
                     .resizable(false)
@@ -4377,13 +4456,19 @@ impl BoxManagerApp {
                                 ui,
                                 "确认重置",
                                 BtnVariant::Danger,
-                                !self.in_sandbox && !self.is_config_locked(),
+                                !self.in_sandbox
+                                    && !self.is_config_locked()
+                                    && self.pending_vault_codex_login.is_none()
+                                    && self.cfg.load_error.is_some(),
                             )
                             .clicked()
                             {
                                 if self.reject_if_in_sandbox("重置损坏配置文件")
                                     || self.is_config_locked()
+                                    || self.pending_vault_codex_login.is_some()
+                                    || self.cfg.load_error.is_none()
                                 {
+                                    self.modal = ModalState::None;
                                     return;
                                 }
                                 match AppConfig::reset_corrupt_config_safely(
@@ -4423,6 +4508,10 @@ impl BoxManagerApp {
                     });
             }
             ModalState::ConfirmFixChromeRegistry => {
+                if self.in_sandbox || self.is_config_locked() {
+                    self.modal = ModalState::None;
+                    return;
+                }
                 egui::Window::new("确认修改当前用户 HKCU 注册表")
                     .collapsible(false)
                     .resizable(false)
@@ -4435,10 +4524,11 @@ impl BoxManagerApp {
                         ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if ui_btn(
+                            if ui_btn_enabled(
                                 ui,
                                 "确认写入",
                                 BtnVariant::Primary,
+                                !self.in_sandbox && !self.is_config_locked(),
                             )
                             .clicked()
                             {
@@ -4464,6 +4554,14 @@ impl BoxManagerApp {
                     });
             }
             ModalState::ConfirmResetBoxAuth { target } => {
+                if self.in_sandbox
+                    || self.is_config_locked()
+                    || self.last_reload_error.is_some()
+                    || self.login_occupies(&target)
+                {
+                    self.modal = ModalState::None;
+                    return;
+                }
                 egui::Window::new("确认重置沙盒 Antigravity / Gemini 登录态")
                     .collapsible(false)
                     .resizable(false)
@@ -4475,10 +4573,13 @@ impl BoxManagerApp {
                         ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if ui_btn(
+                            if ui_btn_enabled(
                                 ui,
                                 "确认重置",
                                 BtnVariant::Warning,
+                                !self.in_sandbox
+                                    && !self.is_config_locked()
+                                    && self.last_reload_error.is_none(),
                             )
                             .clicked()
                             {
@@ -4494,6 +4595,14 @@ impl BoxManagerApp {
                     });
             }
             ModalState::ConfirmResetBoxGptAuth { target } => {
+                if self.in_sandbox
+                    || self.is_config_locked()
+                    || self.last_reload_error.is_some()
+                    || self.login_occupies(&target)
+                {
+                    self.modal = ModalState::None;
+                    return;
+                }
                 egui::Window::new("确认重置沙盒 GPT / Codex 登录态")
                     .collapsible(false)
                     .resizable(false)
@@ -4505,10 +4614,13 @@ impl BoxManagerApp {
                         ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if ui_btn(
+                            if ui_btn_enabled(
                                 ui,
                                 "确认重置",
                                 BtnVariant::Warning,
+                                !self.in_sandbox
+                                    && !self.is_config_locked()
+                                    && self.last_reload_error.is_none(),
                             )
                             .clicked()
                             {
@@ -4524,6 +4636,10 @@ impl BoxManagerApp {
                     });
             }
             ModalState::ConfirmDeleteCodexProfile { profile_id } => {
+                if self.in_sandbox || self.is_config_locked() {
+                    self.modal = ModalState::None;
+                    return;
+                }
                 egui::Window::new("确认删除 Codex 认证档案")
                     .collapsible(false)
                     .resizable(false)
@@ -4535,10 +4651,11 @@ impl BoxManagerApp {
                         ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if ui_btn(
+                            if ui_btn_enabled(
                                 ui,
                                 "确认删除",
                                 BtnVariant::Danger,
+                                !self.in_sandbox && !self.is_config_locked(),
                             )
                             .clicked()
                             {
@@ -4554,6 +4671,10 @@ impl BoxManagerApp {
                     });
             }
             ModalState::ConfirmToggleAntigravityProtocol { currently_blocked } => {
+                if self.in_sandbox || self.is_config_locked() {
+                    self.modal = ModalState::None;
+                    return;
+                }
                 let title = if currently_blocked {
                     "确认恢复宿主机 antigravity:// 协议"
                 } else {
@@ -4573,7 +4694,14 @@ impl BoxManagerApp {
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             let confirm_label = if currently_blocked { "确认恢复" } else { "确认屏蔽" };
-                            if ui_btn(ui, confirm_label, BtnVariant::Primary).clicked() {
+                            if ui_btn_enabled(
+                                ui,
+                                confirm_label,
+                                BtnVariant::Primary,
+                                !self.in_sandbox && !self.is_config_locked(),
+                            )
+                            .clicked()
+                            {
                                 let res = if currently_blocked {
                                     let fallback = self.cfg.resolve_target_exe("ag_agent");
                                     winapi::restore_host_antigravity_protocol(fallback.as_deref())
@@ -4979,12 +5107,23 @@ enum UpdateFilter {
     Missing,
 }
 
+#[derive(Clone, Debug, Default)]
+struct UnknownDeploymentContext {
+    target_id: String,
+    expected_version: Option<String>,
+    started_at: String,
+    last_verify_note: Option<String>,
+    verified_non_single: bool,
+    has_running_conflict: bool,
+}
+
 #[derive(Default)]
 struct Updates {
     phase: UpdatePhase,
     epoch: u64,
     cancel: Arc<AtomicBool>,
     current: String,
+    unknown_ctx: Option<UnknownDeploymentContext>,
     progress: Option<Progress>,
     pending: Vec<Batch>,
     conflicts: Vec<updater::Conflict>,
@@ -5020,7 +5159,13 @@ impl UpdateRow {
     }
 
     fn available(&self) -> bool {
-        self.installed() && !self.target.needs_trust() && self.status == Status::Available
+        self.installed()
+            && !self.target.needs_trust()
+            && self.status == Status::Available
+            && !self
+                .release
+                .as_ref()
+                .is_some_and(|r| matches!(r.method, updater::Method::Archive))
     }
 
     fn matches(&self, filter: UpdateFilter) -> bool {
@@ -5057,15 +5202,26 @@ impl UpdateRow {
     }
 
     fn merge_entry(&mut self, entry: &updater::Entry, cfg: &AppConfig) {
-        if !matches!(
+        let local_changed = if !matches!(
             entry.status(),
             Status::Cancelled | Status::Failed(_) | Status::Pending
         ) || entry.after().is_some()
         {
-            self.local = Ok(entry.after().unwrap_or(entry.local()).clone());
+            let next_local = Ok(entry.after().unwrap_or(entry.local()).clone());
+            let changed = self.local != next_local;
+            self.local = next_local;
             self.refresh_diagnosis(cfg);
-        }
+            changed
+        } else {
+            false
+        };
+        let mut release_changed = false;
         if let Some(release) = entry.release() {
+            let prev_ver = self.release.as_ref().and_then(|r| r.version.as_deref());
+            let prev_url = self.release.as_ref().map(|r| r.url.as_str());
+            if prev_ver != release.version.as_deref() || prev_url != Some(release.url.as_str()) {
+                release_changed = true;
+            }
             self.release = Some(release.clone());
         }
         if let Some(a) = entry.artifact() {
@@ -5077,11 +5233,33 @@ impl UpdateRow {
                 digest: a.digest.clone(),
                 identity: a.identity,
             });
+        } else if local_changed
+            || release_changed
+            || matches!(
+                entry.status(),
+                Status::Updated | Status::Missing | Status::InstallConflict | Status::NeedsTrust
+            )
+        {
+            self.artifact = None;
         }
         self.status = match entry.status() {
             Status::Ready | Status::AwaitingConfirmation | Status::AwaitingForce => {
                 if self.has_cache() {
                     Status::Downloaded
+                } else {
+                    Status::Cancelled
+                }
+            }
+            Status::Cancelled => {
+                if matches!(self.local, Ok(Detection::Conflict(_))) {
+                    Status::InstallConflict
+                } else if self.status == Status::Available
+                    || self
+                        .release
+                        .as_ref()
+                        .is_some_and(|r| newer_version(&self.local, r))
+                {
+                    Status::Available
                 } else {
                     Status::Cancelled
                 }
@@ -5137,6 +5315,7 @@ impl Updates {
                     }
                     if row.local != local {
                         row.local = local;
+                        row.artifact = None;
                         row.status = row.local_status();
                         row.refresh_diagnosis(cfg);
                     } else if matches!(row.local, Ok(Detection::Conflict(_)))
@@ -5187,7 +5366,11 @@ enum UpdateEvent {
     Progress(String, Option<Progress>),
     Completed(Vec<Batch>),
     ConfirmationFailed(Vec<Batch>, String),
-    Verified(LocalCatalog, HashMap<String, Option<PathBuf>>),
+    Verified {
+        catalog: LocalCatalog,
+        resolved: HashMap<String, Option<PathBuf>>,
+        target_has_running: bool,
+    },
     Cleaned {
         target_id: String,
         outcome: CleanOutcome,
@@ -5370,15 +5553,22 @@ impl BoxManagerApp {
                     self.updates.progress = progress;
                 }
                 UpdateEvent::Failed(error) => {
-                    let was_cleaning = self.updates.phase == UpdatePhase::Cleaning;
-                    self.updates.phase = if self.updates.phase == UpdatePhase::Verifying {
-                        UpdatePhase::DeploymentUnknown
+                    let prev_phase = self.updates.phase;
+                    if matches!(prev_phase, UpdatePhase::Deploying | UpdatePhase::Verifying) {
+                        self.enter_deployment_unknown(
+                            self.updates.current.clone(),
+                            Some(error.clone()),
+                        );
                     } else {
-                        UpdatePhase::Idle
-                    };
+                        self.updates.phase = UpdatePhase::Idle;
+                    }
+                    self.updates.progress = None;
                     self.updates.result = error.clone();
                     self.status_text = error;
-                    if was_cleaning {
+                    if prev_phase == UpdatePhase::Cleaning {
+                        self.bump_config_epoch();
+                        self.spawn_refresh(ctx, false);
+                    } else if prev_phase == UpdatePhase::Deploying {
                         self.spawn_refresh(ctx, false);
                     }
                 }
@@ -5390,8 +5580,11 @@ impl BoxManagerApp {
                 } => {
                     self.updates.phase = UpdatePhase::Idle;
                     self.updates.progress = None;
-                    self.resolved_target_exes = resolved;
-                    self.updates.merge_catalog(catalog, &self.cfg);
+                    if self.config_epoch == self.updates.epoch {
+                        self.resolved_target_exes = resolved;
+                        self.updates.merge_catalog(catalog, &self.cfg);
+                    }
+                    self.bump_config_epoch();
                     let display = self
                         .updates
                         .rows
@@ -5422,30 +5615,71 @@ impl BoxManagerApp {
                     };
                     self.updates.result.clone_from(&msg);
                     self.status_text = msg;
+                    self.spawn_refresh(ctx, false);
                 }
-                UpdateEvent::Verified(catalog, resolved) => {
-                    let verified = self.config_epoch == self.updates.epoch
-                        && catalog.iter().any(|(target, local)| {
-                            target.id() == self.updates.current
-                                && matches!(local, Ok(Detection::Single(_)))
-                        });
-                    if verified {
+                UpdateEvent::Verified {
+                    catalog,
+                    resolved,
+                    target_has_running,
+                } => {
+                    let target_id = self
+                        .updates
+                        .unknown_ctx
+                        .as_ref()
+                        .map(|c| c.target_id.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| self.updates.current.clone());
+                    let epoch_ok = self.config_epoch == self.updates.epoch;
+                    let probed = catalog
+                        .iter()
+                        .find(|(target, _)| target.id() == target_id)
+                        .map(|(_, local)| local.clone());
+                    if epoch_ok {
                         self.resolved_target_exes = resolved;
                         self.updates.merge_catalog(catalog, &self.cfg);
+                    }
+                    let is_single = matches!(probed, Some(Ok(Detection::Single(_))));
+                    if epoch_ok && is_single && !target_has_running {
                         for row in &mut self.updates.rows {
                             if row.status == Status::DeploymentUnknown {
                                 row.status = row.local_status();
                             }
                         }
                         self.updates.phase = UpdatePhase::Idle;
+                        self.updates.unknown_ctx = None;
                         self.status_text = format!(
                             "已重新核验 {} 的本地安装，请检查版本。",
                             self.updates.current_name()
                         );
+                        self.spawn_refresh(ctx, false);
                     } else {
-                        self.updates.phase = UpdatePhase::DeploymentUnknown;
-                        self.status_text =
-                            "无法唯一确认本地安装，请检查安装器状态后再次核验。".into();
+                        let detail = if !epoch_ok {
+                            "核验期间配置已变化，请再次点击「重新核验本地状态」。".to_string()
+                        } else if target_has_running {
+                            "检测到目标程序仍在运行，请等待安装器或目标程序完全结束后再次核验。"
+                                .to_string()
+                        } else {
+                            match probed {
+                                Some(Ok(Detection::Missing)) => {
+                                    "当前未检测到该程序的本地安装（可能尚未完成或已被卸载）。若确认安装器已结束，可手动解除写入锁后重新安装或检查。"
+                                        .to_string()
+                                }
+                                Some(Ok(Detection::Conflict(ref copies))) => format!(
+                                    "当前检测到 {} 份并存副本（多副本冲突）。若确认安装器已结束，可手动解除写入锁后处理冲突。",
+                                    copies.len()
+                                ),
+                                Some(Err(ref e)) => format!(
+                                    "本地安装探测返回错误：{e}。若确认安装器已结束，可手动解除写入锁后排查。"
+                                ),
+                                _ => "无法唯一确认本地安装，请检查安装器状态后再次核验。".to_string(),
+                            }
+                        };
+                        self.enter_deployment_unknown(target_id, Some(detail.clone()));
+                        if let Some(ctx_info) = &mut self.updates.unknown_ctx {
+                            ctx_info.verified_non_single = epoch_ok && !is_single;
+                            ctx_info.has_running_conflict = target_has_running;
+                        }
+                        self.status_text = detail;
                     }
                     self.updates.result.clone_from(&self.status_text);
                 }
@@ -5564,9 +5798,7 @@ impl BoxManagerApp {
                 }
             }
             if let Some(id) = unknown {
-                self.updates.current = id;
-                self.updates.scroll_to_top = true;
-                self.updates.phase = UpdatePhase::DeploymentUnknown;
+                self.enter_deployment_unknown(id, None);
                 self.status_text
                     .push_str(" · 部署结果未知，请到「更新」页核验。");
             }
@@ -5574,25 +5806,92 @@ impl BoxManagerApp {
         }
     }
 
+    fn enter_deployment_unknown(&mut self, target_id: String, verify_note: Option<String>) {
+        self.updates.current = target_id.clone();
+        self.updates.scroll_to_top = true;
+        self.updates.phase = UpdatePhase::DeploymentUnknown;
+        let expected_version = self
+            .updates
+            .rows
+            .iter()
+            .find(|r| r.target.id() == target_id)
+            .and_then(|r| r.release.as_ref())
+            .and_then(|rel| rel.version.clone());
+        let ctx_info = self
+            .updates
+            .unknown_ctx
+            .get_or_insert_with(|| UnknownDeploymentContext {
+                target_id: target_id.clone(),
+                expected_version: expected_version.clone(),
+                started_at: winapi::local_timestamp_compact(),
+                last_verify_note: None,
+                verified_non_single: false,
+                has_running_conflict: false,
+            });
+        ctx_info.target_id = target_id;
+        if ctx_info.expected_version.is_none() {
+            ctx_info.expected_version = expected_version;
+        }
+        if verify_note.is_some() {
+            ctx_info.last_verify_note = verify_note;
+        }
+    }
+
     fn verify_deployment(&mut self, ctx: &egui::Context) {
         let cfg = self.cfg.clone();
+        let target_id = self
+            .updates
+            .unknown_ctx
+            .as_ref()
+            .map(|c| c.target_id.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.updates.current.clone());
         self.updates.epoch = self.config_epoch;
         self.update_job_id += 1;
         self.spawn_update_worker(ctx, UpdatePhase::Verifying, move |_| {
-            Ok(UpdateEvent::Verified(
-                updater::probe_catalog(&cfg),
-                collect_resolved_target_exes(&cfg),
-            ))
+            let catalog = updater::probe_catalog(&cfg);
+            let resolved = collect_resolved_target_exes(&cfg);
+            let target_has_running = updater::target_has_running_conflicts(&cfg, &target_id);
+            Ok(UpdateEvent::Verified {
+                catalog,
+                resolved,
+                target_has_running,
+            })
         });
+    }
+
+    fn confirm_manual_unlock_deployment_unknown(&mut self, ctx: &egui::Context) {
+        let can_unlock = self.updates.phase == UpdatePhase::DeploymentUnknown
+            && self
+                .updates
+                .unknown_ctx
+                .as_ref()
+                .is_some_and(|c| c.verified_non_single && !c.has_running_conflict);
+        if !can_unlock {
+            return;
+        }
+        let name = self.updates.current_name();
+        for row in &mut self.updates.rows {
+            if row.status == Status::DeploymentUnknown {
+                row.status = row.local_status();
+            }
+        }
+        self.updates.phase = UpdatePhase::Idle;
+        self.updates.unknown_ctx = None;
+        self.bump_config_epoch();
+        self.status_text = format!("已人工确认 {name} 安装器已结束并解除写入锁，正在刷新状态。");
+        self.updates.result.clone_from(&self.status_text);
+        self.spawn_refresh(ctx, false);
     }
 
     fn start_clean_duplicates(
         &mut self,
         ctx: &egui::Context,
         target_id: String,
-        remove_paths: Vec<PathBuf>,
+        plan: CleanPlan,
     ) {
-        if remove_paths.is_empty()
+        if plan.remove.is_empty()
+            || plan.keep.is_empty()
             || self.updates.phase != UpdatePhase::Idle
             || self.deployment_blocker().is_some()
         {
@@ -5607,7 +5906,7 @@ impl BoxManagerApp {
         let cfg = self.cfg.clone();
         let cancel = self.updates.cancel.clone();
         self.spawn_update_worker(ctx, UpdatePhase::Cleaning, move |_| {
-            let outcome = updater::clean_duplicate_copies(&cfg, &target_id, &remove_paths, &cancel)?;
+            let outcome = updater::clean_duplicate_copies(&cfg, &target_id, &plan, &cancel)?;
             let mut catalog = updater::probe_catalog(&cfg);
             if let Some((_, local)) = catalog.iter_mut().find(|(t, _)| t.id() == target_id) {
                 *local = Ok(outcome.after.clone());
@@ -5821,40 +6120,63 @@ impl UpdateEditor {
 }
 
 impl BoxManagerApp {
+    fn refresh_updates_catalog_from_cfg(&mut self) {
+        let catalog = UpdateCatalog::new(&self.cfg)
+            .targets
+            .into_iter()
+            .map(|target| {
+                let local = self
+                    .updates
+                    .rows
+                    .iter()
+                    .find(|r| same_target(&r.target, &target))
+                    .map_or(Ok(Detection::Missing), |row| row.local.clone());
+                (target, local)
+            })
+            .collect();
+        self.updates.merge_catalog(catalog, &self.cfg);
+    }
+
     fn save_update_item(
         &mut self,
         ctx: &egui::Context,
         index: Option<usize>,
         item: Option<CustomUpdaterItem>,
     ) -> bool {
+        if let Some(i) = index
+            && i >= self.cfg.custom_updater_items.len()
+        {
+            self.status_text = "自定义程序列表已变化，请重试。".into();
+            return false;
+        }
+        let revoked_id = index.and_then(|i| {
+            self.cfg
+                .custom_updater_items
+                .get(i)
+                .and_then(|old| old.parsed.as_ref().ok())
+                .map(|s| s.id.clone())
+        });
         if self.mutate_and_save_cfg(
             ctx,
             |cfg| match (index, item) {
-                (Some(i), Some(item)) => cfg.custom_updater_items[i] = item,
+                (Some(i), Some(item)) if i < cfg.custom_updater_items.len() => {
+                    cfg.custom_updater_items[i] = item;
+                }
                 (None, Some(item)) => cfg.custom_updater_items.push(item),
-                (Some(i), None) => {
+                (Some(i), None) if i < cfg.custom_updater_items.len() => {
                     cfg.custom_updater_items.remove(i);
                 }
-                _ => unreachable!(),
+                _ => {}
             },
             "已保存自定义程序配置。".into(),
             Some(false),
         ) {
+            if let Some(old_id) = revoked_id {
+                self.cfg
+                    .revoke_custom_updater_trust_with_guard(self.in_sandbox, &old_id);
+            }
             // Invalidate changed rows immediately, before the asynchronous probe returns.
-            let catalog = UpdateCatalog::new(&self.cfg)
-                .targets
-                .into_iter()
-                .map(|target| {
-                    let local = self
-                        .updates
-                        .rows
-                        .iter()
-                        .find(|r| same_target(&r.target, &target))
-                        .map_or(Ok(Detection::Missing), |row| row.local.clone());
-                    (target, local)
-                })
-                .collect();
-            self.updates.merge_catalog(catalog, &self.cfg);
+            self.refresh_updates_catalog_from_cfg();
             true
         } else {
             false
@@ -5938,8 +6260,19 @@ impl UpdateRow {
                     &l.version
                 };
                 match remote {
-                    Some(v) if v != version => format!("{version} → {v}"),
-                    _ => version.into(),
+                    Some(v) => {
+                        let same = !l.version.is_empty()
+                            && matches!(
+                                (updater::Version::parse(&l.version), updater::Version::parse(v)),
+                                (Ok(a), Ok(b)) if a == b
+                            );
+                        if same || v == version {
+                            version.into()
+                        } else {
+                            format!("{version} → {v}")
+                        }
+                    }
+                    None => version.into(),
                 }
             }
             Ok(Detection::Conflict(_)) => "多副本冲突".into(),
@@ -6016,12 +6349,21 @@ impl UpdateRow {
         match &self.local {
             Ok(Detection::Single(l)) => install(ui, l),
             Ok(Detection::Conflict(copies)) => {
+                let versions_missing = copies.iter().any(|c| c.version.is_empty());
+                let can_clean_row = deploy && !self.target.needs_trust() && !versions_missing;
                 if let Some(diag) = &self.diagnosis {
                     warning_banner(
                         ui,
                         WARNING,
                         &format!("冲突原因：{}\n官方路径：{}", diag.cause, diag.official_path_guide),
                     );
+                    if versions_missing {
+                        warning_banner(
+                            ui,
+                            NEUTRAL,
+                            "部分副本版本号尚未核验，请先点击下方「检查」获取完整版本号后再执行清理。",
+                        );
+                    }
                     if diag.can_auto_clean() {
                         let removable: Vec<PathBuf> = diag
                             .removable_copies()
@@ -6033,7 +6375,7 @@ impl UpdateRow {
                                 ui,
                                 "一键清理非官方旧副本",
                                 BtnVariant::Warning,
-                                deploy,
+                                can_clean_row,
                             )
                             .clicked()
                             {
@@ -6093,7 +6435,7 @@ impl UpdateRow {
                                                         copy.install.exe_path.clone(),
                                                     ));
                                                 }
-                                                if copy.role != CopyRole::OfficialCanonical
+                                                if copy.role == CopyRole::RemovableDuplicate
                                                     && copy
                                                         .cleanup
                                                         .as_ref()
@@ -6102,7 +6444,7 @@ impl UpdateRow {
                                                         ui,
                                                         "清理此副本…",
                                                         BtnVariant::DangerSubtle,
-                                                        deploy,
+                                                        can_clean_row,
                                                     )
                                                     .clicked()
                                                 {
@@ -6215,7 +6557,14 @@ impl UpdateRow {
                 let installed = self.installed();
                 let can_update = installed
                     && match self.status {
-                        Status::Available | Status::ChannelManaged => true,
+                        Status::Available => !self
+                            .release
+                            .as_ref()
+                            .is_some_and(|r| matches!(r.method, updater::Method::Archive)),
+                        Status::ChannelManaged => self.release.as_ref().is_some_and(|r| {
+                            !matches!(r.method, updater::Method::Archive)
+                                && newer_version(&self.local, r)
+                        }),
                         Status::Downloaded => {
                             self.target.id() == "gpt_desktop"
                                 || self
@@ -6327,7 +6676,29 @@ impl BoxManagerApp {
     fn update_command(&mut self, ctx: &egui::Context, id: String, command: RowCommand) {
         match command {
             RowCommand::Details => {
-                self.updates.expanded = (self.updates.expanded.as_ref() != Some(&id)).then_some(id);
+                let opening = self.updates.expanded.as_ref() != Some(&id);
+                self.updates.expanded = opening.then_some(id.clone());
+                if opening {
+                    let missing_version = self
+                        .updates
+                        .rows
+                        .iter()
+                        .find(|r| r.target.id() == id)
+                        .is_some_and(|r| {
+                            !r.target.needs_trust()
+                                && matches!(
+                                    &r.local,
+                                    Ok(Detection::Conflict(copies))
+                                        if copies.iter().any(|c| c.version.is_empty())
+                                )
+                        });
+                    if missing_version
+                        && self.updates.phase == UpdatePhase::Idle
+                        && self.update_blocker().is_none()
+                    {
+                        self.start_update(ctx, Action::Check, vec![id]);
+                    }
+                }
             }
             RowCommand::ResolveConflict => {
                 self.updates.expanded = Some(id.clone());
@@ -6337,11 +6708,12 @@ impl BoxManagerApp {
                     .iter()
                     .find(|r| r.target.id() == id)
                     .is_some_and(|r| {
-                        matches!(
-                            &r.local,
-                            Ok(Detection::Conflict(copies))
-                                if copies.iter().any(|c| c.version.is_empty())
-                        )
+                        !r.target.needs_trust()
+                            && matches!(
+                                &r.local,
+                                Ok(Detection::Conflict(copies))
+                                    if copies.iter().any(|c| c.version.is_empty())
+                            )
                     });
                 if missing_version
                     && self.updates.phase == UpdatePhase::Idle
@@ -6357,50 +6729,40 @@ impl BoxManagerApp {
                 let Some(row) = self.updates.rows.iter().find(|r| r.target.id() == id) else {
                     return;
                 };
+                if row.target.needs_trust() {
+                    self.status_text = "自定义条目尚未确认信任，拒绝清理副本。".into();
+                    return;
+                }
                 let Ok(Detection::Conflict(copies)) = &row.local else {
                     return;
                 };
+                if copies.iter().any(|c| c.version.is_empty()) {
+                    self.status_text = "请先点击「检查」获取全部副本版本号后再清理。".into();
+                    return;
+                }
                 let diag = row
                     .diagnosis
                     .clone()
                     .unwrap_or_else(|| updater::diagnose_conflict(&self.cfg, &row.target, copies));
-                let target_set: std::collections::HashSet<String> = paths
-                    .iter()
-                    .map(|p| {
-                        p.to_string_lossy()
-                            .replace('/', r"\")
-                            .trim_end_matches('\\')
-                            .to_ascii_lowercase()
-                    })
-                    .collect();
-                let mut keep_paths = Vec::new();
-                let mut remove_items = Vec::new();
-                for c in &diag.copies {
-                    let key = c
-                        .install
-                        .exe_path
-                        .to_string_lossy()
-                        .replace('/', r"\")
-                        .trim_end_matches('\\')
-                        .to_ascii_lowercase();
-                    if target_set.contains(&key) {
-                        if c.role != CopyRole::OfficialCanonical
-                            && let Some(method) = c.cleanup.as_ref().filter(|m| m.is_automated())
-                        {
-                            remove_items.push((c.install.exe_path.clone(), method.describe()));
-                        }
-                    } else {
-                        keep_paths.push(c.install.exe_path.clone());
+                let plan = match CleanPlan::from_diagnosis(&diag, &paths) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.status_text = e;
+                        return;
                     }
-                }
-                if remove_items.is_empty() || keep_paths.is_empty() {
-                    self.status_text = "安全保护：至少必须保留 1 份有效副本且仅可清理非官方冗余副本。".into();
-                    return;
-                }
+                };
+                let keep_paths: Vec<PathBuf> =
+                    plan.keep.iter().map(|k| k.exe_path.clone()).collect();
+                let remove_items: Vec<(PathBuf, String)> = plan
+                    .remove
+                    .iter()
+                    .map(|r| (r.exe_path.clone(), r.method.describe()))
+                    .collect();
                 self.modal = ModalState::ConfirmCleanDuplicateCopies {
                     target_id: id,
                     target_name: row.target.display_name(),
                     official_guide: diag.official_path_guide,
+                    plan,
                     keep_paths,
                     remove_items,
                 };
@@ -6437,10 +6799,22 @@ impl BoxManagerApp {
                         self.save_update_item(ctx, Some(i), None);
                     }
                     RowCommand::Trust => {
-                        let mut item = item.clone();
-                        match item.confirm_trust() {
+                        if self.reject_if_in_sandbox("确认自定义更新来源信任")
+                            || self.is_config_locked()
+                        {
+                            return;
+                        }
+                        match self
+                            .cfg
+                            .confirm_custom_updater_trust_with_guard(self.in_sandbox, i)
+                        {
                             Ok(()) => {
-                                self.save_update_item(ctx, Some(i), Some(item));
+                                self.bump_config_epoch();
+                                self.refresh_updates_catalog_from_cfg();
+                                self.status_text = format!(
+                                    "已在本机受保护信任库中确认 [{id}] 的来源信任。"
+                                );
+                                self.spawn_refresh(ctx, false);
                             }
                             Err(e) => self.status_text = e,
                         }
@@ -6504,16 +6878,38 @@ impl BoxManagerApp {
         card_frame(ui, |ui| {
             let name = self.updates.current_name();
             if phase == UpdatePhase::DeploymentUnknown {
-                warning_banner(
-                    ui,
-                    WARNING,
-                    &format!(
-                        "{name} · 部署结果未知。请等待安装器结束，再核验本地状态以解除写入锁。"
-                    ),
+                let mut msg = format!(
+                    "{name} · 部署结果未知。请等待安装器结束，再核验本地状态以解除写入锁。"
                 );
-                if ui_btn(ui, "重新核验本地状态", BtnVariant::Warning).clicked() {
-                    self.verify_deployment(ctx);
+                let mut can_manual_unlock = false;
+                if let Some(info) = &self.updates.unknown_ctx {
+                    if let Some(ver) = &info.expected_version {
+                        msg.push_str(&format!("\n目标版本：{ver}"));
+                    }
+                    if !info.started_at.is_empty() {
+                        msg.push_str(&format!(" · 发起时间：{}", info.started_at));
+                    }
+                    if let Some(note) = &info.last_verify_note {
+                        msg.push_str(&format!("\n最近核验：{note}"));
+                    }
+                    can_manual_unlock = info.verified_non_single && !info.has_running_conflict;
                 }
+                warning_banner(ui, WARNING, &msg);
+                ui.horizontal_wrapped(|ui| {
+                    if ui_btn(ui, "重新核验本地状态", BtnVariant::Warning).clicked() {
+                        self.verify_deployment(ctx);
+                    }
+                    if can_manual_unlock
+                        && ui_btn(
+                            ui,
+                            "确认安装器已结束并解除写入锁",
+                            BtnVariant::Secondary,
+                        )
+                        .clicked()
+                    {
+                        self.confirm_manual_unlock_deployment_unknown(ctx);
+                    }
+                });
                 return;
             }
             ui.horizontal(|ui| {
@@ -6671,8 +7067,7 @@ impl BoxManagerApp {
         });
         if let Some((id, cmd)) = command {
             self.update_command(ctx, id, cmd);
-        }
-        if let Some(i) = remove {
+        } else if let Some(i) = remove {
             self.save_update_item(ctx, Some(i), None);
         }
     }
@@ -6757,12 +7152,14 @@ impl BoxManagerApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn clean_duplicate_copies_modal(
         &mut self,
         ctx: &egui::Context,
         target_id: String,
         target_name: String,
         official_guide: String,
+        plan: CleanPlan,
         keep_paths: Vec<PathBuf>,
         remove_items: Vec<(PathBuf, String)>,
     ) {
@@ -6797,7 +7194,7 @@ impl BoxManagerApp {
                 warning_banner(
                     ui,
                     WARNING,
-                    "执行前将再次核验至少保留 1 份有效副本且待清理程序未在运行；不会触碰保留副本与共享目录。",
+                    "执行前将再次核验已冻结的副本身份与版本号、至少保留 1 份有效副本且待清理程序未在运行；不会触碰保留副本与共享目录。",
                 );
                 ui.horizontal(|ui| {
                     cancel = ui_btn(ui, "取消", BtnVariant::Secondary).clicked();
@@ -6809,8 +7206,7 @@ impl BoxManagerApp {
         if confirmed || cancel || blocker.is_some() {
             self.modal = ModalState::None;
             if confirmed && !cancel && blocker.is_none() {
-                let paths = remove_items.into_iter().map(|(p, _)| p).collect();
-                self.start_clean_duplicates(ctx, target_id, paths);
+                self.start_clean_duplicates(ctx, target_id, plan);
             } else if let Some(reason) = blocker {
                 self.status_text = reason.into();
             }
@@ -7597,7 +7993,14 @@ mod ui_tests {
                 .unwrap()
                 .1 = Ok(installed_local());
             app.update_tx
-                .send((0, UpdateEvent::Verified(detected, HashMap::new())))
+                .send((
+                    0,
+                    UpdateEvent::Verified {
+                        catalog: detected,
+                        resolved: HashMap::new(),
+                        target_has_running: false,
+                    },
+                ))
                 .unwrap();
             app.drain_update_events(&egui::Context::default());
             assert!(!app.is_config_locked());
@@ -7864,8 +8267,10 @@ mod ui_tests {
         let mut app = updates_app();
         let ctx = egui::Context::default();
         let dir = std::env::temp_dir().join(format!("agentbox_update_ui_{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         app.cfg_path = dir.join("config.json");
+        app.cfg.user_home = dir.to_string_lossy().into_owned();
         // Queue refresh without probing the host in this offline test.
         app.refresh_in_flight = true;
         let broken = serde_json::json!({"id":"broken","unsupported":true});
@@ -7876,22 +8281,23 @@ mod ui_tests {
         let item = draft.validate(&app.cfg).unwrap();
         assert!(app.save_update_item(&ctx, None, Some(item)));
         app.update_command(&ctx, "tool".into(), RowCommand::Trust);
-        let saved = AppConfig::load(&app.cfg_path, None);
+        let saved = AppConfig::load(&app.cfg_path, Some(&app.cfg.user_home));
         assert!(!UpdateCatalog::new(&saved).targets.last().unwrap().needs_trust());
+        // Host trust store file must exist outside config.json, and config.json should not carry trust bypass.
+        assert!(saved.updater_trust_path().is_file());
         let mut edit = UpdateEditor::new(Some((1, &saved.custom_updater_items[1])));
         edit.spec.package = Some("changed".into());
         let changed = edit.validate(&saved).unwrap();
         assert!(app.save_update_item(&ctx, Some(1), Some(changed)));
-        let saved = AppConfig::load(&app.cfg_path, None);
+        let saved = AppConfig::load(&app.cfg_path, Some(&app.cfg.user_home));
         assert_eq!(saved.custom_updater_items[0].raw(), &broken);
         assert!(UpdateCatalog::new(&saved).targets.last().unwrap().needs_trust());
         assert_eq!(app.config_epoch, 3);
         assert!(app.save_update_item(&ctx, Some(0), None));
         assert!(app.updates.disabled.is_empty());
         app.update_command(&ctx, "tool".into(), RowCommand::Delete);
-        assert!(AppConfig::load(&app.cfg_path, None).custom_updater_items.is_empty());
-        std::fs::remove_file(&app.cfg_path).unwrap();
-        std::fs::remove_dir(dir).unwrap();
+        assert!(AppConfig::load(&app.cfg_path, Some(&app.cfg.user_home)).custom_updater_items.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn click(app: &mut BoxManagerApp, size: egui::Vec2, label: &str) -> Vec<Painted> {
@@ -8069,5 +8475,138 @@ mod ui_tests {
             assert!(matches!(agy_row.local, Ok(Detection::Single(_))));
             assert!(agy_row.diagnosis.is_none());
         }
+    }
+
+    #[test]
+    fn reload_error_blocks_launch_wake_resets_and_login_and_unknown_can_recover() {
+        let mut app = updates_app();
+        let ctx = egui::Context::default();
+
+        // 1. B-03: last_reload_error blocks launch, wake, auth resets, and Codex login
+        app.last_reload_error = Some("Start.exe /reload failed".into());
+        assert!(app.add_account_blocker(AddAccountMode::Login).is_some());
+        app.trigger_launch_target(&ctx, "ag_agent".into());
+        app.trigger_wake_target(&ctx, "ag_agent".into());
+        app.trigger_reset_box_auth(&ctx, "Work".into());
+        app.trigger_reset_box_gpt_auth(&ctx, "Work".into());
+        app.trigger_start_vault_codex_login(&ctx);
+        assert!(!app.is_busy);
+        assert!(app.status_text.contains("重新同步并重载"));
+        app.last_reload_error = None;
+
+        // 2. UI B-1: UpdateEvent::Failed during Deploying enters DeploymentUnknown (never Idle),
+        //    Verified with running process keeps lock without manual unlock,
+        //    Verified with non-Single + no running process enables explicit manual unlock!
+        app.updates.current = "cursor".into();
+        app.updates.phase = UpdatePhase::Deploying;
+        app.update_tx
+            .send((app.update_job_id, UpdateEvent::Failed("worker panic".into())))
+            .unwrap();
+        app.drain_update_events(&ctx);
+        assert_eq!(app.updates.phase, UpdatePhase::DeploymentUnknown);
+        assert!(app.is_config_locked());
+
+        app.updates.phase = UpdatePhase::Verifying;
+        app.updates.epoch = app.config_epoch;
+        app.update_tx
+            .send((
+                app.update_job_id,
+                UpdateEvent::Verified {
+                    catalog: catalog(&app.cfg),
+                    resolved: HashMap::new(),
+                    target_has_running: true,
+                },
+            ))
+            .unwrap();
+        app.drain_update_events(&ctx);
+        assert_eq!(app.updates.phase, UpdatePhase::DeploymentUnknown);
+        assert!(
+            !app.updates
+                .unknown_ctx
+                .as_ref()
+                .is_some_and(|c| c.verified_non_single && !c.has_running_conflict)
+        );
+
+        app.updates.phase = UpdatePhase::Verifying;
+        app.updates.epoch = app.config_epoch;
+        app.update_tx
+            .send((
+                app.update_job_id,
+                UpdateEvent::Verified {
+                    catalog: catalog(&app.cfg),
+                    resolved: HashMap::new(),
+                    target_has_running: false,
+                },
+            ))
+            .unwrap();
+        app.drain_update_events(&ctx);
+        assert_eq!(app.updates.phase, UpdatePhase::DeploymentUnknown);
+        assert!(
+            app.updates
+                .unknown_ctx
+                .as_ref()
+                .is_some_and(|c| c.verified_non_single && !c.has_running_conflict)
+        );
+        app.refresh_in_flight = true;
+        app.confirm_manual_unlock_deployment_unknown(&ctx);
+        assert_eq!(app.updates.phase, UpdatePhase::Idle);
+        assert!(!app.is_config_locked());
+
+        // 3. UI B-3: SnapshotReady while is_busy defers instead of overwriting self.cfg
+        app.is_busy = true;
+        app.cfg.user_home = r"C:\Users\original".into();
+        let mut stale_cfg = app.cfg.clone();
+        stale_cfg.user_home = r"C:\Users\overwritten".into();
+        app.tx
+            .send(WorkerEvent::SnapshotReady {
+                epoch: app.config_epoch,
+                payload: Box::new(SnapshotPayload {
+                    catalog: Vec::new(),
+                    cfg: stale_cfg,
+                    snapshot: SandboxSnapshot {
+                        ini_read_error: None,
+                        host_accounts: HashMap::new(),
+                        managed: Vec::new(),
+                        unmanaged_names: Vec::new(),
+                    },
+                    login_ready_boxes: Vec::new(),
+                    chrome_profiles: Vec::new(),
+                    chrome_extensions: Vec::new(),
+                    chrome_external_ext_ids: Vec::new(),
+                    codex_auth_profiles: Vec::new(),
+                    resolved_target_exes: HashMap::new(),
+                    antigravity_protocol_blocked: false,
+                    sync_path_fields: true,
+                }),
+            })
+            .unwrap();
+        app.drain_worker_events(&ctx);
+        assert_eq!(app.cfg.user_home, r"C:\Users\original");
+        assert_eq!(app.pending_refresh, Some(true));
+        app.is_busy = false;
+
+        // 4. Out-of-bounds save_update_item returns false safely without panicking
+        assert!(!app.save_update_item(&ctx, Some(99), None));
+
+        // 5. Method::Archive excluded from available(), and version_line normalizes v-prefix
+        let row = &mut app.updates.rows[0];
+        row.local = Ok(Detection::Single(updater::LocalInstall {
+            exe_path: PathBuf::from(r"D:\Apps\codex.exe"),
+            install_dir: PathBuf::from(r"D:\Apps"),
+            version: "1.2.0".into(),
+            kind: updater::InstallKind::Portable,
+            scope: updater::InstallScope::User,
+        }));
+        row.status = Status::Available;
+        row.release = Some(Release {
+            version: Some("v1.2.0".into()),
+            url: "https://github.com/openai/codex/releases/download/v1.2.0/a.zip".into(),
+            digest: None,
+            publisher: None,
+            method: updater::Method::Archive,
+            notes: String::new(),
+        });
+        assert!(!row.available());
+        assert_eq!(row.version_line(), "1.2.0");
     }
 }

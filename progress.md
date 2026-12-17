@@ -1257,3 +1257,39 @@
 - `AgentBox.exe` 使用修复分支构建的程序，未纳入 Git。
 - `AgentBox.old.20261217-133528.exe` 是原程序的本地备份，未纳入 Git。
 - 源码回滚点为 `9ede05d`，可用 `git revert -m 1 <本次合并提交号>`。程序回滚时退出 AgentBox，在项目根目录执行 `cp -p AgentBox.old.20261217-133528.exe AgentBox.exe`。
+
+
+## 2026-12-17 - Task: 与 Codex 协作完成全仓 5 维度 Code Review 并修复全部阻断与重要缺陷
+
+### What was done
+- 在独立分支 `fix/comprehensive-code-review`（基于 `main` 的 `e12d386`）与本地 Codex（`gpt-6.3-astra` / `high`）及 3 个专项审查视角完成全仓深度代码审查、方案对齐与全量修复，覆盖沙盒隔离边界、更新引擎与 WinAPI 安全、UI 状态机与并发一致三大模块：
+  - **沙盒隔离与启动预检（`src/sandboxie.rs`、`src/agents.rs`、`src/main.rs`）**：
+    - 统一 `check_preset_auth_isolation_error` 直接由 `BUILTIN_PRESETS` 派生隔离/必需路径，在 `launch_target_in_box` 与 `wake_target_in_box` 双路径对目标所属预设、Antigravity 与 Codex 均执行 Fail-Closed 预检；绑定 Codex 档案写入失败改为强制阻断启动；
+    - 补全 `Sandboxie.ini` 重复段扫描、全非系统段 `FileRootPath` 跨沙盒 `ClosedFilePath` 保护（无法确认安全根目录时 Fail-Closed）、`ReadFilePath=<config.json>` 与 `ClosedFilePath=%LocalAppData%\AgentBox\updater_trust.json*`；
+    - 强化 `expand_sandboxie_path_for_check` / `overlaps_isolated_path` / `normalize_openkey_path_for_check`：处理带完整路径的进程前缀、`\??\` 前缀、`|` 精确目录规则、`\Device\Harddisk*` 与未展开 `%VAR%`、`\Registry\User\` / `HKEY_USERS\` 与系统全部 URL ProgId，拒绝 `user_home` 中的 `|` 并统一尾部 `\` 规整；
+    - 修复 `--isolate-ag-unified` 不降级已设定的 `Full` 模式、`prepare-box-in-box` / `apply-chrome-profile-in-box` 解码失败 Fail-Closed、提权入口 `is_in_sandbox()` 前置拦截、`antigravity_launch_isolation` 不再把孤立 `SbiePst.dat` 误判为旧盒、Gemini-CLI-only 重置支持、`restore_codex_login_runner_box` 在 `Start.exe` 缺失或进程 `Unknown` 时 Fail-Closed、Codex 凭据校验拒绝空/占位 JSON，以及子进程管道 4 MiB 捕获上限与退出后 2s 排空超时防句柄继承挂死。
+  - **更新器信任边界、传输与清理引擎（`src/config.rs`、`src/winapi.rs`、`src/updater.rs`、`src/updater/{transport,source,detect,engine,tests}.rs`）**：
+    - 将自定义更新源信任指纹从 `config.json` 迁出至宿主机独立文件 `%LocalAppData%\AgentBox\updater_trust.json`（含重解析点校验与原子替换，沙盒内 `ClosedFilePath` 阻断；`config.json` 中植入 `trustedFingerprint` 不再授予信任）；
+    - 加固 WinHTTP 与下载：自定义直链 SSRF 固定公网 IP 改走 `WINHTTP_ACCESS_TYPE_NO_PROXY`、修复 IPv4/IPv6 非公网段判定（`192.0.0.0/24`、`192.88.99.0/24`、`192.168.0.0/16`、`3fff::/20`）、URL 仅对路径段拦截 `.`/`..`/`%2e`/`%2f`/`%5c` 保留签名查询串、精确限定 Anthropic Claude Code GCS 桶前缀、设置 1 GiB 体积上限与 10 分钟总超时、无摘要构件禁止复用磁盘缓存；
+    - 修复便携更新 TOCTOU：改用独占句柄（`share_mode(0)`）+ `SetFileInformationByHandle(FileRenameInfo)` 原子覆盖；修正 `stage()` 先检查 `permitted()` 再下载、`winget` `0x8A150014` 与 `winget`/`msstore` 占位版本解析、`CREATE_NO_WINDOW`、大小写无关发布者与 GitHub 仓库前缀校验、`\\?\` 硬链接路径支持；
+    - 全面加固 Win32 注册表/进程与多副本清理：统一扫描 HKCU / HKLM 64/32 位并支持 `REG_EXPAND_SZ` 与 UTF-16 完整性检查、修复 `GetFileVersionInfoSizeW` 有效 `lpdwHandle`、`extract_node_entry_script_from_argv` 正确跳过 Node 参数、`close_update_processes_batch` 统一关闭共享 5s 等待且不把 `ERROR_ACCESS_DENIED` 误判为已退出；`CleanPlan` 冻结副本快照强制用户作用域 + WinGet 包/版本绑定 + 缺失版本拒清 + 删后存在性复核。
+  - **UI 状态机与并发一致性（`src/ui.rs`）**：
+    - `last_reload_error` 阻断工作台启动/唤起、Codex 登录与重置；`is_busy` 期间延后合并 `SnapshotReady` 并在结束后自动触发补刷；统一 `is_config_locked()` 覆盖所有写/盒操作及确认弹窗二次校验；
+    - 完善 `DeploymentUnknown` 状态与顶部提示条（部署失败转入未知态、「重新验证」始终合并目录，且在非冲突且无目标进程运行时提供显式解除写入锁）；修复 `UpdateEvent::Cleaned` 缺 epoch 校验与自愈、详情面板自动探测缺失版本、`Archive`/`ChannelManaged`/`Cancelled` 状态与数字版本对比、单帧 `command`/`remove` 互斥以及 `Chrome 扩展同步` 沙盒/加载失败守卫。
+- 将本次 Release 产物部署至根目录 `E:\Projects\AgentBox\AgentBox.exe`（原程序重命名为 `AgentBox.old.20261217-145549.exe`），同步更新 `docs/ARCHITECTURE_AND_GUIDE.md`。保留用户未提交的 `AGENTS.md` 修改未触动；未提交、未合并 `main`、未推送远端。
+
+### Testing
+- `cargo test --offline --quiet`：**186 passed; 0 failed; 0 ignored**（1.31s，较 `e12d386` 新增 5 组跨沙盒隔离、独占句柄替换、信任隔离、URL/SSRF、Node argv 解析与 UI 恢复回归测试）。
+- `cargo clippy --offline --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**退出码 0（0 errors, 0 warnings）**。
+- `cargo build --release --offline --target-dir target/release_stage`：**成功**（42.72s）。
+- 根目录部署校验：`E:\Projects\AgentBox\AgentBox.exe`（`5,901,312` bytes）与 `target\release_stage\release\AgentBox.exe` SHA-256 逐字节一致，均为 `6A910D47EC78C9D530E05C1F59F43A7330D8283BC17A878B1164F91BC2031375`。
+- 宿主机实机未验证项（当前代理运行于沙盒 `maquisnoeleen` 内）：宿主机真实 Sandboxie-Plus 1.19.1 同步重载、真实 WinHTTP/WinGet/npm 联网更新与 UAC 提权流程、以及桌面 GUI 实机交互需在宿主机直接启动根目录 `AgentBox.exe` 复测。
+
+### Notes
+- 本轮与 Codex 对齐后刻意保留未动项：`831b4ce` 的 `WriteFilePath=|<user_home>\.gemini\antigravity` 精确父目录规则保持原样（未经宿主机 Sandboxie 1.19.1 A/B 实测不改为 `NormalFilePath=|` 或扩至其他目录），且未引入未经实测的 `CredWriteW` 主动墓碑写入。
+- 破坏性兼容提示：自定义更新源信任已迁至宿主机独立文件 `%LocalAppData%\AgentBox\updater_trust.json`，升级后原有自定义更新项需在宿主机重新点击一次「确认信任」。
+- 改动文件清单：
+  - `src/agents.rs`、`src/config.rs`、`src/main.rs`、`src/sandboxie.rs`、`src/ui.rs`、`src/winapi.rs`、`src/updater.rs`、`src/updater/detect.rs`、`src/updater/engine.rs`、`src/updater/source.rs`、`src/updater/tests.rs`、`src/updater/transport.rs`
+  - `docs/ARCHITECTURE_AND_GUIDE.md`、`progress.md`
+  - 运行产物（未纳入 Git）：`AgentBox.exe`（旧备份 `AgentBox.old.20261217-145549.exe`）
+- 回滚方式：当前改动位于本地未提交分支 `fix/comprehensive-code-review`（基线 `main` `e12d386`）；如需回退程序，退出 `AgentBox.exe` 后将 `AgentBox.old.20261217-145549.exe` 恢复为 `AgentBox.exe`；源码可随时切回 `main`（注意保留用户本地未提交的 `AGENTS.md`）。

@@ -37,14 +37,23 @@ pub fn parse(url: &str) -> Result<(String, String)> {
         return Err("拒绝凭据、IP、内部域名或非标准端口".into());
     }
     let path = &s[end..];
-    Ok((
-        host,
-        if path.starts_with('/') {
-            path.into()
-        } else {
-            format!("/{path}")
-        },
-    ))
+    let normalized_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let path_only = normalized_path.split('?').next().unwrap_or("");
+    let path_lower = path_only.to_ascii_lowercase();
+    if path_only
+        .split('/')
+        .any(|seg| seg == "." || seg == "..")
+        || path_lower.contains("%2e")
+        || path_lower.contains("%2f")
+        || path_lower.contains("%5c")
+    {
+        return Err("URL 路径含非法目录穿越或编码分隔符".into());
+    }
+    Ok((host, normalized_path))
 }
 
 fn public(ip: IpAddr) -> bool {
@@ -57,7 +66,9 @@ fn public(ip: IpAddr) -> bool {
                     | (100, 64..=127, _)
                     | (169, 254, _)
                     | (172, 16..=31, _)
-                    | (192, 0 | 168, _)
+                    | (192, 0, 0)
+                    | (192, 88, 99)
+                    | (192, 168, _)
                     | (198, 18 | 19, _)
                     | (224.., _, _)
             ) && !v.is_documentation()
@@ -67,9 +78,13 @@ fn public(ip: IpAddr) -> bool {
             (0x2000..0x4000).contains(&a)
                 && a != 0x2002
                 && !(a == 0x2001 && (b <= 0x1ff || b == 0xdb8))
+                && !(a == 0x3fff && b <= 0x0fff)
         }
     }
 }
+
+const CLAUDE_CODE_GCS_BUCKET_PREFIX: &str =
+    "/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/";
 
 pub fn allowed(url: &str, hosts: &[&str]) -> Result<(String, String)> {
     let (host, path) = parse(url)?;
@@ -77,7 +92,8 @@ pub fn allowed(url: &str, hosts: &[&str]) -> Result<(String, String)> {
         return Err("域名不在允许列表".into());
     }
     if host == "storage.googleapis.com"
-        && !(path.starts_with("/antigravity-public/") || path.starts_with("/claude-code-dist-"))
+        && !(path.starts_with("/antigravity-public/")
+            || path.starts_with(CLAUDE_CODE_GCS_BUCKET_PREFIX))
     {
         return Err("非官方存储桶".into());
     }
@@ -143,6 +159,8 @@ pub fn check(cancel: &AtomicBool) -> Result<()> {
     }
     Ok(())
 }
+const MAX_DOWNLOAD_DURATION: std::time::Duration = std::time::Duration::from_secs(600);
+
 pub fn stream(
     mut read: impl FnMut(&mut [u8]) -> Result<usize>,
     total: Option<u64>,
@@ -158,6 +176,9 @@ pub fn stream(
     let mut downloaded = 0;
     loop {
         check(cancel)?;
+        if start.elapsed() > MAX_DOWNLOAD_DURATION {
+            return Err("下载总耗时超时".into());
+        }
         let n = read(&mut buf)?;
         check(cancel)?;
         if n == 0 {
@@ -214,9 +235,14 @@ pub fn get(
     let mut url = url.to_string();
     check(cancel)?;
     unsafe {
+        let access_type = if pin_public_dns {
+            WINHTTP_ACCESS_TYPE_NO_PROXY
+        } else {
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+        };
         let session = Handle::new(WinHttpOpen(
             windows_sys::core::w!("AgentBox/2"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            access_type,
             null(),
             null(),
             0,
@@ -359,15 +385,49 @@ mod tests {
             "10.1.1.1",
             "100.64.1.1",
             "172.31.1.1",
+            "192.0.0.1",
+            "192.88.99.1",
             "192.168.1.1",
             "::1",
             "fe80::1",
             "fc00::1",
+            "3fff::1",
             "::ffff:127.0.0.1",
         ] {
             assert!(!public(ip.parse().unwrap()), "{ip}");
         }
         assert!(public("8.8.8.8".parse().unwrap()));
+        assert!(public("192.0.1.1".parse().unwrap()));
+
+        // Path traversal & encoded separators blocked in URL path, but signed query strings preserved
+        for bad_path in [
+            "https://storage.googleapis.com/antigravity-public/../evil/a.exe",
+            "https://storage.googleapis.com/antigravity-public/./a.exe",
+            "https://storage.googleapis.com/antigravity-public/%2e%2e/evil/a.exe",
+            "https://storage.googleapis.com/antigravity-public/foo%2fbar.exe",
+            "https://storage.googleapis.com/antigravity-public/foo%5cbar.exe",
+        ] {
+            assert!(parse(bad_path).is_err(), "{bad_path}");
+        }
+        assert!(
+            parse("https://storage.googleapis.com/antigravity-public/a.exe?sig=abc%2fdef%2e123")
+                .is_ok()
+        );
+        // GCS bucket allowlist must pin exact Anthropic bucket prefix
+        assert!(
+            allowed(
+                "https://storage.googleapis.com/claude-code-dist-evil/claude.exe",
+                &["storage.googleapis.com"]
+            )
+            .is_err()
+        );
+        assert!(
+            allowed(
+                "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/1.0.0/win32-x64/claude.exe",
+                &["storage.googleapis.com"]
+            )
+            .is_ok()
+        );
     }
     #[test]
     fn allowlist_applies_to_every_hop() {
