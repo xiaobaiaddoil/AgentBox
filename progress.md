@@ -1293,3 +1293,20 @@
   - `docs/ARCHITECTURE_AND_GUIDE.md`、`progress.md`
   - 运行产物（未纳入 Git）：`AgentBox.exe`（旧备份 `AgentBox.old.20261217-145549.exe`）
 - 回滚方式：当前改动位于本地未提交分支 `fix/comprehensive-code-review`（基线 `main` `e12d386`）；如需回退程序，退出 `AgentBox.exe` 后将 `AgentBox.old.20261217-145549.exe` 恢复为 `AgentBox.exe`；源码可随时切回 `main`（注意保留用户本地未提交的 `AGENTS.md`）。
+
+
+## 2026-12-17 - Task: 将 `fix/comprehensive-code-review`（`95d473a`）合并至 `main`
+
+### What was done
+- 按用户确认将 `fix/comprehensive-code-review`（`95d473a`，全仓 5 维度 Code Review 沙盒隔离/更新器与 WinAPI 安全/UI 状态机加固）通过 `--no-ff` 无冲突合并至 `main`（合并提交 `9d651f9`）。
+- 未推送远端、未删除任何本地分支；保留用户未提交的 `AGENTS.md` 修改未触动（SHA-256 前后一致：`61AF4C93CC4B8A51DE9622D0D1D628AB39CC0C524FE212B4B1C9B2698AAE8C54`）。
+
+### Testing
+- `cargo test --offline --quiet`（在 `main` 上）：**186 passed; 0 failed; 0 ignored**（1.42s）。
+- `cargo clippy --offline --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**退出码 0（0 errors, 0 warnings）**。
+- 合并树与 `95d473a` 逐文件一致（`git diff 95d473a..9d651f9` 为空）；根目录 `AgentBox.exe`（`5,901,312` bytes）SHA-256 保持 `6A910D47EC78C9D530E05C1F59F43A7330D8283BC17A878B1164F91BC2031375`，与 Release 构建产物逐字节一致。
+
+### Notes
+- 改动文件清单：
+  - `progress.md`：追加 `9d651f9` 合入 `main` 记录。
+- 回滚方式：在 `main` 执行 `git revert -m 1 9d651f9` 可完整回退本次合并（原分支 `fix/comprehensive-code-review` 保留未删除）；程序回退可将 `AgentBox.old.20261217-145549.exe` 恢复为 `AgentBox.exe`。
