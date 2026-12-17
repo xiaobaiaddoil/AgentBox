@@ -569,6 +569,12 @@ const CREDENTIAL_PATHS: &[&str] = &[
     r"%AppData%\Microsoft\Vault",
 ];
 
+// Sandboxie opens the destination directory for rename. Keep that handle in the box
+// even with drive passthrough. '|' suppresses the implicit '*' so shared children stay open.
+fn antigravity_state_parent(user_home: &str) -> String {
+    format!(r"|{user_home}\.gemini\antigravity")
+}
+
 pub fn required_write_paths(cfg: &AppConfig) -> Vec<String> {
     let u = cfg.user_home.trim_end_matches('\\');
     let home_safe = !u.is_empty() && !u.chars().any(|c| c.is_control());
@@ -583,6 +589,9 @@ pub fn required_write_paths(cfg: &AppConfig) -> Vec<String> {
 
     for preset in enabled_presets(cfg) {
         if home_safe {
+            if cfg.full_host_access && preset.id == "antigravity" {
+                push_unique(antigravity_state_parent(u));
+            }
             for rel in preset.isolated_user_rel_paths {
                 push_unique(format!(r"{u}\{rel}"));
             }
@@ -1029,6 +1038,7 @@ fn stale_managed_rule_keys_with_ini(
     }
 
     let u = cfg.user_home.trim_end_matches('\\');
+    insert_if_inactive(format!("WriteFilePath={}", antigravity_state_parent(u)));
     let enabled_ids: HashSet<&str> = enabled_presets(cfg).into_iter().map(|p| p.id).collect();
     for preset in BUILTIN_PRESETS {
         // Retire only the old exact file paths replaced by atomic-write patterns.
@@ -2048,6 +2058,9 @@ fn check_auth_isolation_error(cfg: &AppConfig, box_name: &str, ag: bool) -> Opti
             r"WriteFilePath=%LocalAppData%\Packages\OpenAI.ChatGPT_*".to_string(),
         ]
     };
+    if ag && cfg.full_host_access {
+        required.push(format!("WriteFilePath={}", antigravity_state_parent(u)));
+    }
     required.extend(protected.iter().map(|p| format!("WriteFilePath={p}")));
     if let Some(missing) = required.iter().find(|r| !box_norm_rules.contains(&normalize_rule_key(r))) {
         return Some(format!(
@@ -9219,6 +9232,50 @@ mod tests {
         assert!(lines.contains(&format!(r"WriteFilePath={u}\.gemini\google_accounts.json*")));
         assert!(!lines.iter().any(|s| s.contains("antigravity-unified") || s.contains("OpenPipePath=")));
         fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn antigravity_atomic_rename_uses_only_the_exact_parent_under_full_host_access() {
+        let tmp = make_temp_test_dir("ag_rename");
+        let mut cfg = AppConfig {
+            user_home: r"C:\Users\demo".into(),
+            sandboxie_dir: tmp.display().to_string(),
+            sandbox_root_dir: tmp.join("boxes").display().to_string(),
+            managed_boxes: Some(vec!["box1".into()]),
+            enabled_agents: vec!["antigravity".into()],
+            full_host_access: true,
+            protect_install_dirs: false,
+            ..AppConfig::default()
+        };
+        let boxes = ["box1".into()];
+        let mut lines = vec!["[box1]".into(), "Enabled=y".into()];
+        let parent = r"WriteFilePath=|C:\Users\demo\.gemini\antigravity";
+        apply_sync_rules_in_memory(&mut lines, &cfg, &boxes);
+        assert!(lines.iter().any(|l| l == parent));
+        assert!(lines.iter().any(|l| l == r"OpenPipePath=C:\"));
+        assert!(!lines.iter().any(|l| l == r"WriteFilePath=C:\Users\demo\.gemini\antigravity"));
+        assert!(lines.iter().any(|l| l == r"OpenFilePath=C:\Users\demo\.gemini\antigravity\presence"));
+
+        // An older synchronized box has the file patterns but lacks the parent handle rule.
+        let synced = lines.clone();
+        lines.retain(|l| l != parent);
+        fs::write(cfg.ini_path(), lines.join("\r\n")).unwrap();
+        assert_eq!(get_sandbox_snapshot(&cfg).managed[0].missing_count, 1);
+        assert!(check_antigravity_auth_isolation_error(&cfg, "box1").unwrap().contains(parent));
+        apply_sync_rules_in_memory(&mut lines, &cfg, &boxes);
+        assert_eq!(lines.iter().filter(|l| *l == parent).count(), 1);
+        fs::write(cfg.ini_path(), lines.join("\r\n")).unwrap();
+        assert_eq!(check_antigravity_auth_isolation_error(&cfg, "box1"), None);
+
+        cfg.full_host_access = false;
+        apply_sync_rules_in_memory(&mut lines, &cfg, &boxes);
+        assert!(!lines.iter().any(|l| l == parent));
+        cfg.full_host_access = true;
+        cfg.enabled_agents = vec!["codex".into()];
+        let mut lines = synced;
+        apply_sync_rules_in_memory(&mut lines, &cfg, &boxes);
+        assert!(!lines.iter().any(|l| l == parent));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
