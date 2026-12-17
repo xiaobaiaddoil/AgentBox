@@ -56,7 +56,7 @@ pub fn path_has_reparse_point_between(base: &Path, target: &Path) -> Result<bool
     Ok(false)
 }
 
-fn path_has_any_reparse_point_from_root(path: &Path) -> bool {
+pub(crate) fn path_has_any_reparse_point_from_root(path: &Path) -> bool {
     if !path.is_absolute() {
         return true;
     }
@@ -82,6 +82,8 @@ fn path_has_any_reparse_point_from_root(path: &Path) -> bool {
     false
 }
 
+const MAX_COMMAND_PIPE_CAPTURE_BYTES: u64 = 4 * 1024 * 1024;
+
 pub(crate) fn run_command_output_with_timeout(
     cmd: &mut Command,
     timeout_ms: u64,
@@ -94,20 +96,22 @@ pub(crate) fn run_command_output_with_timeout(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
 
     let out_thread = thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
+        if let Some(p) = stdout_pipe {
+            let _ = p.take(MAX_COMMAND_PIPE_CAPTURE_BYTES).read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
     let err_thread = thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
+        if let Some(p) = stderr_pipe {
+            let _ = p.take(MAX_COMMAND_PIPE_CAPTURE_BYTES).read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
@@ -136,8 +140,16 @@ pub(crate) fn run_command_output_with_timeout(
         }
     };
 
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
+    let wait_out = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(2));
+    let stdout = out_rx.recv_timeout(wait_out).unwrap_or_default();
+    let wait_err = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(2));
+    let stderr = err_rx.recv_timeout(wait_err).unwrap_or_default();
+    drop(out_thread);
+    drop(err_thread);
     Ok(Output {
         status,
         stdout,
@@ -460,7 +472,7 @@ pub fn is_safe_user_dir_for_ini_rule(path: &str, cfg: &AppConfig, is_open_rule: 
     if trimmed.is_empty()
         || trimmed
             .chars()
-            .any(|c| c.is_control() || matches!(c, '*' | '?' | '%' | '[' | ']' | ','))
+            .any(|c| c.is_control() || matches!(c, '*' | '?' | '%' | '[' | ']' | ',' | '|'))
         || Path::new(trimmed)
             .components()
             .any(|c| matches!(c, Component::ParentDir))
@@ -533,7 +545,7 @@ pub fn required_full_host_policy_rules(cfg: &AppConfig) -> &'static [&'static st
 }
 
 pub fn required_open_paths(cfg: &AppConfig) -> Vec<String> {
-    let u = cfg.user_home.trim_end_matches('\\');
+    let u = cfg.user_home.trim().trim_end_matches('\\');
     let home_safe = !u.is_empty() && !u.chars().any(|c| c.is_control());
     let mut list = Vec::new();
     let mut seen = HashSet::new();
@@ -576,7 +588,7 @@ fn antigravity_state_parent(user_home: &str) -> String {
 }
 
 pub fn required_write_paths(cfg: &AppConfig) -> Vec<String> {
-    let u = cfg.user_home.trim_end_matches('\\');
+    let u = cfg.user_home.trim().trim_end_matches('\\');
     let home_safe = !u.is_empty() && !u.chars().any(|c| c.is_control());
     let mut list = Vec::new();
     let mut seen = HashSet::new();
@@ -687,7 +699,7 @@ fn is_safe_install_dir(dir: &Path, user_home: &str) -> bool {
 pub fn required_read_paths(cfg: &AppConfig) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let u = cfg.user_home.trim_end_matches('\\');
+    let u = cfg.user_home.trim().trim_end_matches('\\');
     let home_safe = !u.is_empty() && !u.chars().any(|c| c.is_control());
 
     if home_safe {
@@ -701,12 +713,19 @@ pub fn required_read_paths(cfg: &AppConfig) -> Vec<String> {
         }
     }
 
-    if cfg.full_host_access
-        && let Some(ini_read) = managed_sandboxie_ini_read_path(cfg)
-        && is_safe_ini_line(&ini_read)
-        && seen.insert(ini_read.to_ascii_lowercase())
-    {
-        out.push(ini_read);
+    if cfg.full_host_access {
+        if let Some(ini_read) = managed_sandboxie_ini_read_path(cfg)
+            && is_safe_ini_line(&ini_read)
+            && seen.insert(ini_read.to_ascii_lowercase())
+        {
+            out.push(ini_read);
+        }
+        if let Some(cfg_read) = managed_agentbox_config_read_path(cfg)
+            && is_safe_ini_line(&cfg_read)
+            && seen.insert(cfg_read.to_ascii_lowercase())
+        {
+            out.push(cfg_read);
+        }
     }
 
     if !cfg.protect_install_dirs {
@@ -753,6 +772,7 @@ fn normalize_closed_dll_rule(dir: &str) -> Option<String> {
 
 pub const CODEX_AUTH_BIND_HOST: &str = "@host";
 pub const CODEX_AUTH_VAULT_CLOSED_RULE: &str = r"%LocalAppData%\AgentBox\codex_auth_profiles\*";
+pub const UPDATER_TRUST_CLOSED_RULE: &str = r"%LocalAppData%\AgentBox\updater_trust.json*";
 const CODEX_AUTH_BINDING_MARKER_FILE: &str = r".codex\.agentbox_codex_profile";
 
 pub fn is_valid_codex_profile_id(id: &str) -> bool {
@@ -781,6 +801,33 @@ fn managed_sandboxie_ini_read_path(cfg: &AppConfig) -> Option<String> {
     } else {
         None
     }
+}
+
+fn managed_agentbox_config_read_path(cfg: &AppConfig) -> Option<String> {
+    let path = cfg.config_file_path.as_ref()?;
+    if !path.is_absolute() {
+        return None;
+    }
+    let s = strip_nt_object_prefix(&path.to_string_lossy().replace('/', "\\"))
+        .trim()
+        .trim_end_matches('\\')
+        .to_string();
+    if s.is_empty()
+        || !Path::new(&s).is_absolute()
+        || !is_safe_user_dir_for_ini_rule(&s, cfg, false)
+        || !is_safe_ini_line(&s)
+    {
+        return None;
+    }
+    Some(s)
+}
+
+fn strip_nt_object_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix(r"\??\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\"))
+        .unwrap_or(trimmed)
 }
 
 fn is_safe_closed_sandbox_root(dir: &str, cfg: &AppConfig) -> bool {
@@ -832,21 +879,11 @@ fn is_safe_closed_sandbox_root(dir: &str, cfg: &AppConfig) -> bool {
     true
 }
 
-fn extract_global_sandbox_root_dir(cfg: &AppConfig, lines: &[String]) -> Option<String> {
-    let (start, end) = find_section_bounds(lines, "GlobalSettings")?;
-    let mut raw_root: Option<String> = None;
-    for line in &lines[start + 1..end] {
-        let t = line.trim();
-        if let Some((k, v)) = t.split_once('=')
-            && k.trim().eq_ignore_ascii_case("FileRootPath")
-            && !v.trim().is_empty()
-        {
-            raw_root = Some(v.trim().to_string());
-            break;
-        }
+fn expand_file_root_vars(cfg: &AppConfig, raw: &str, sandbox_var: Option<&str>) -> String {
+    let mut expanded = strip_nt_object_prefix(raw).to_string();
+    if let Some(sb) = sandbox_var {
+        expanded = replace_case_insensitive(&expanded, "%SANDBOX%", sb);
     }
-    let template = raw_root?;
-    let mut expanded = template;
     let user_from_home = Path::new(cfg.user_home.trim().trim_end_matches('\\'))
         .file_name()
         .and_then(|n| n.to_str())
@@ -859,6 +896,24 @@ fn extract_global_sandbox_root_dir(cfg: &AppConfig, lines: &[String]) -> Option<
     if let Ok(sys_drive) = std::env::var("SystemDrive") {
         expanded = replace_case_insensitive(&expanded, "%SystemDrive%", &sys_drive);
     }
+    expanded
+}
+
+fn extract_global_sandbox_root_dir(cfg: &AppConfig, lines: &[String]) -> Option<String> {
+    let mut raw_root: Option<String> = None;
+    for (start, end) in find_all_section_bounds(lines, "GlobalSettings") {
+        for line in &lines[start + 1..end] {
+            let t = line.trim();
+            if let Some((k, v)) = t.split_once('=')
+                && k.trim().eq_ignore_ascii_case("FileRootPath")
+                && !v.trim().is_empty()
+            {
+                raw_root = Some(v.trim().to_string());
+            }
+        }
+    }
+    let template = raw_root?;
+    let expanded = expand_file_root_vars(cfg, &template, None);
     let lower = expanded.to_ascii_lowercase();
     let base = if let Some(idx) = lower.find("%sandbox%") {
         &expanded[..idx]
@@ -873,27 +928,73 @@ fn extract_global_sandbox_root_dir(cfg: &AppConfig, lines: &[String]) -> Option<
     }
 }
 
-fn collect_sandbox_root_closed_rules(cfg: &AppConfig, ini_lines: Option<&[String]>) -> Vec<String> {
+fn collect_sandbox_root_closed_rules_with_status(
+    cfg: &AppConfig,
+    ini_lines: Option<&[String]>,
+) -> (Vec<String>, Vec<String>) {
     let mut out = Vec::new();
+    let mut unsafe_roots = Vec::new();
     let mut seen = HashSet::new();
+    let mut seen_unsafe = HashSet::new();
     let mut push_root = |raw: &str| {
         if is_safe_closed_sandbox_root(raw, cfg)
             && let Some(rule) = normalize_closed_dll_rule(raw)
             && is_safe_ini_line(&rule)
-            && seen.insert(rule.to_ascii_lowercase())
         {
-            out.push(rule);
+            if seen.insert(rule.to_ascii_lowercase()) {
+                out.push(rule);
+            }
+        } else if !raw.trim().is_empty() && seen_unsafe.insert(raw.trim().to_ascii_lowercase()) {
+            unsafe_roots.push(raw.trim().to_string());
         }
     };
-    if let Some(lines) = ini_lines
-        && let Some(global_root) = extract_global_sandbox_root_dir(cfg, lines)
-    {
-        push_root(&global_root);
+    if let Some(lines) = ini_lines {
+        if let Some(global_root) = extract_global_sandbox_root_dir(cfg, lines) {
+            push_root(&global_root);
+        }
+        // Scan all non-system sections for per-box FileRootPath overrides so sibling sandboxes
+        // stored outside the global root are also isolated under full_host_access.
+        for sec in collect_all_non_system_sections(lines) {
+            for (start, end) in find_all_section_bounds(lines, &sec) {
+                for line in &lines[start + 1..end] {
+                    let t = line.trim();
+                    if let Some((k, v)) = t.split_once('=')
+                        && k.trim().eq_ignore_ascii_case("FileRootPath")
+                        && !v.trim().is_empty()
+                    {
+                        let raw_val = v.trim();
+                        let expanded_no_sb = expand_file_root_vars(cfg, raw_val, None);
+                        let lower = expanded_no_sb.to_ascii_lowercase();
+                        if let Some(idx) = lower.find("%sandbox%") {
+                            let parent_root = normalize_windows_dir_path(&expanded_no_sb[..idx]);
+                            if !parent_root.is_empty()
+                                && !parent_root.contains('%')
+                                && is_safe_closed_sandbox_root(&parent_root, cfg)
+                            {
+                                push_root(&parent_root);
+                                continue;
+                            }
+                        }
+                        let concrete =
+                            normalize_windows_dir_path(&expand_file_root_vars(cfg, raw_val, Some(&sec)));
+                        if !concrete.is_empty() && !concrete.contains('%') {
+                            push_root(&concrete);
+                        } else {
+                            push_root(raw_val);
+                        }
+                    }
+                }
+            }
+        }
     }
     if !cfg.sandbox_root_dir.trim().is_empty() {
         push_root(&cfg.sandbox_root_dir);
     }
-    out
+    (out, unsafe_roots)
+}
+
+fn collect_sandbox_root_closed_rules(cfg: &AppConfig, ini_lines: Option<&[String]>) -> Vec<String> {
+    collect_sandbox_root_closed_rules_with_status(cfg, ini_lines).0
 }
 
 #[cfg(test)]
@@ -912,11 +1013,14 @@ fn required_closed_paths_with_ini(cfg: &AppConfig, ini_lines: Option<&[String]>)
             out.push(rule);
         }
     }
-    // Always protect AgentBox's managed Codex auth profile vault from cross-sandbox reads
-    if seen.insert(CODEX_AUTH_VAULT_CLOSED_RULE.to_ascii_lowercase()) {
-        out.push(CODEX_AUTH_VAULT_CLOSED_RULE.to_string());
+    // Always protect AgentBox's managed Codex auth profile vault & host updater trust store
+    // from cross-sandbox reads or writes
+    for rule in [CODEX_AUTH_VAULT_CLOSED_RULE, UPDATER_TRUST_CLOSED_RULE] {
+        if seen.insert(rule.to_ascii_lowercase()) {
+            out.push(rule.to_string());
+        }
     }
-    // When full host access opens all drives, protect sandbox container root from cross-box reads
+    // When full host access opens all drives, protect sandbox container roots from cross-box reads
     if cfg.full_host_access {
         for rule in collect_sandbox_root_closed_rules(cfg, ini_lines) {
             if seen.insert(rule.to_ascii_lowercase()) {
@@ -1008,6 +1112,9 @@ fn stale_managed_rule_keys_with_ini(
     if let Some(ini_read) = managed_sandboxie_ini_read_path(cfg) {
         insert_if_inactive(format!("ReadFilePath={ini_read}"));
     }
+    if let Some(cfg_read) = managed_agentbox_config_read_path(cfg) {
+        insert_if_inactive(format!("ReadFilePath={cfg_read}"));
+    }
 
     for dir in &cfg.managed_install_dir_history {
         if crate::updater::safe_path(Path::new(dir)).is_ok() && is_safe_ini_line(dir) {
@@ -1037,31 +1144,37 @@ fn stale_managed_rule_keys_with_ini(
         }
     }
 
-    let u = cfg.user_home.trim_end_matches('\\');
-    insert_if_inactive(format!("WriteFilePath={}", antigravity_state_parent(u)));
+    let u = cfg.user_home.trim().trim_end_matches('\\');
+    if !u.is_empty() {
+        insert_if_inactive(format!("WriteFilePath={}", antigravity_state_parent(u)));
+    }
     let enabled_ids: HashSet<&str> = enabled_presets(cfg).into_iter().map(|p| p.id).collect();
     for preset in BUILTIN_PRESETS {
         // Retire only the old exact file paths replaced by atomic-write patterns.
-        for rel in preset.isolated_user_rel_paths {
-            if let Some(old) = rel.strip_suffix('*')
-                && !old.contains('*')
-                && !old.ends_with('.')
-            {
-                insert_if_inactive(format!(r"WriteFilePath={u}\{old}"));
+        if !u.is_empty() {
+            for rel in preset.isolated_user_rel_paths {
+                if let Some(old) = rel.strip_suffix('*')
+                    && !old.contains('*')
+                    && !old.ends_with('.')
+                {
+                    insert_if_inactive(format!(r"WriteFilePath={u}\{old}"));
+                }
             }
         }
         if enabled_ids.contains(preset.id) {
             continue;
         }
-        for rel in preset.shared_user_rel_paths {
-            insert_if_inactive(format!(r"OpenFilePath={u}\{rel}"));
-        }
-        for rel in preset.readonly_user_rel_paths {
-            insert_if_inactive(format!(r"ReadFilePath={u}\{rel}"));
-            insert_if_inactive(format!(r"OpenFilePath={u}\{rel}"));
-        }
-        for rel in preset.isolated_user_rel_paths {
-            insert_if_inactive(format!(r"WriteFilePath={u}\{rel}"));
+        if !u.is_empty() {
+            for rel in preset.shared_user_rel_paths {
+                insert_if_inactive(format!(r"OpenFilePath={u}\{rel}"));
+            }
+            for rel in preset.readonly_user_rel_paths {
+                insert_if_inactive(format!(r"ReadFilePath={u}\{rel}"));
+                insert_if_inactive(format!(r"OpenFilePath={u}\{rel}"));
+            }
+            for rel in preset.isolated_user_rel_paths {
+                insert_if_inactive(format!(r"WriteFilePath={u}\{rel}"));
+            }
         }
         for raw in preset.isolated_raw_paths {
             insert_if_inactive(format!("WriteFilePath={raw}"));
@@ -1264,20 +1377,32 @@ pub fn backup_ini_timestamped(ini_path: &Path) -> Result<PathBuf, String> {
     Ok(bak_path)
 }
 
-fn find_section_bounds(lines: &[String], section: &str) -> Option<(usize, usize)> {
+fn find_all_section_bounds(lines: &[String], section: &str) -> Vec<(usize, usize)> {
     let target = format!("[{section}]");
-    let start = lines
-        .iter()
-        .position(|l| l.trim().eq_ignore_ascii_case(&target))?;
-    let mut end = lines.len();
-    for (i, line) in lines.iter().enumerate().skip(start + 1) {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') && t.len() >= 3 {
-            end = i;
-            break;
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].trim().eq_ignore_ascii_case(&target) {
+            let start = i;
+            let mut end = lines.len();
+            for (j, line) in lines.iter().enumerate().skip(start + 1) {
+                let t = line.trim();
+                if t.starts_with('[') && t.ends_with(']') && t.len() >= 3 {
+                    end = j;
+                    break;
+                }
+            }
+            out.push((start, end));
+            i = end;
+        } else {
+            i += 1;
         }
     }
-    Some((start, end))
+    out
+}
+
+fn find_section_bounds(lines: &[String], section: &str) -> Option<(usize, usize)> {
+    find_all_section_bounds(lines, section).into_iter().next()
 }
 
 fn collect_all_non_system_sections(lines: &[String]) -> Vec<String> {
@@ -1332,27 +1457,25 @@ fn resolve_box_data_dir_with_section(
     let mut raw_root: Option<String> = None;
     let mut from_global = false;
 
-    if let Some((start, end)) = find_section_bounds(lines, section_name) {
+    for (start, end) in find_all_section_bounds(lines, section_name) {
         for line in &lines[start + 1..end] {
             let t = line.trim();
             if let Some((k, v)) = t.split_once('=') {
                 if k.trim().eq_ignore_ascii_case("FileRootPath") && !v.trim().is_empty() {
                     raw_root = Some(v.trim().to_string());
-                    break;
                 }
             }
         }
     }
 
     if raw_root.is_none() {
-        if let Some((start, end)) = find_section_bounds(lines, "GlobalSettings") {
+        for (start, end) in find_all_section_bounds(lines, "GlobalSettings") {
             for line in &lines[start + 1..end] {
                 let t = line.trim();
                 if let Some((k, v)) = t.split_once('=') {
                     if k.trim().eq_ignore_ascii_case("FileRootPath") && !v.trim().is_empty() {
                         raw_root = Some(v.trim().to_string());
                         from_global = true;
-                        break;
                     }
                 }
             }
@@ -1360,19 +1483,7 @@ fn resolve_box_data_dir_with_section(
     }
 
     if let Some(template) = raw_root {
-        let mut expanded = replace_case_insensitive(&template, "%SANDBOX%", sandbox_var);
-        let user_from_home = Path::new(cfg.user_home.trim().trim_end_matches('\\'))
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
-        if let Some(user) = user_from_home.or_else(|| std::env::var("USERNAME").ok()) {
-            expanded = replace_case_insensitive(&expanded, "%USER%", &user);
-        }
-        if let Ok(sys_drive) = std::env::var("SystemDrive") {
-            expanded = replace_case_insensitive(&expanded, "%SystemDrive%", &sys_drive);
-        }
+        let expanded = expand_file_root_vars(cfg, &template, Some(sandbox_var));
         if !expanded.contains('%') {
             let base = PathBuf::from(normalize_windows_dir_path(&expanded));
             if from_global && !template.to_ascii_lowercase().contains("%sandbox%") {
@@ -1742,25 +1853,25 @@ fn is_truthy_open_credentials_line(line: &str) -> bool {
 }
 
 fn section_has_open_credentials(lines: &[String], section: &str) -> bool {
-    let Some((start, end)) = find_section_bounds(lines, section) else {
-        return false;
-    };
-    lines[start + 1..end]
-        .iter()
-        .any(|l| is_truthy_open_credentials_line(l))
+    find_all_section_bounds(lines, section)
+        .into_iter()
+        .any(|(start, end)| {
+            lines[start + 1..end]
+                .iter()
+                .any(|l| is_truthy_open_credentials_line(l))
+        })
 }
 
 fn section_referenced_templates(lines: &[String], section: &str) -> Vec<String> {
-    let Some((start, end)) = find_section_bounds(lines, section) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for l in &lines[start + 1..end] {
-        if let Some((k, v)) = l.trim().split_once('=') {
-            if k.trim().eq_ignore_ascii_case("Template") {
-                let tpl = v.trim();
-                if !tpl.is_empty() {
-                    out.push(tpl.to_string());
+    for (start, end) in find_all_section_bounds(lines, section) {
+        for l in &lines[start + 1..end] {
+            if let Some((k, v)) = l.trim().split_once('=') {
+                if k.trim().eq_ignore_ascii_case("Template") {
+                    let tpl = v.trim();
+                    if !tpl.is_empty() {
+                        out.push(tpl.to_string());
+                    }
                 }
             }
         }
@@ -1884,31 +1995,124 @@ fn collect_inherited_sections(lines: &[String], seed_sections: &[&str]) -> Vec<S
 
 fn expand_sandboxie_path_for_check(raw_val: &str, u_norm: &str) -> String {
     let trimmed = raw_val.trim();
-    // Handle optional Sandboxie process prefix such as `codex.exe,C:\...`
+    // Handle optional Sandboxie process prefix such as `codex.exe,C:\...` or `C:\Tools\app.exe,C:\...`
     let path_part = match trimmed.split_once(',') {
-        Some((lhs, rhs)) if !lhs.contains('\\') && !lhs.contains('/') && !lhs.contains(':') => {
-            rhs.trim()
+        Some((lhs, rhs)) => {
+            let lhs_clean = lhs.trim().trim_matches('"');
+            let rhs_clean = rhs.trim();
+            let lhs_is_proc = (!lhs_clean.contains('\\')
+                && !lhs_clean.contains('/')
+                && !lhs_clean.contains(':'))
+                || lhs_clean.to_ascii_lowercase().ends_with(".exe")
+                || lhs_clean.starts_with('<')
+                || lhs_clean.starts_with('!');
+            let rhs_bytes = rhs_clean.as_bytes();
+            let rhs_looks_like_path = rhs_clean.starts_with('\\')
+                || rhs_clean.starts_with('%')
+                || rhs_clean.starts_with('|')
+                || rhs_clean.starts_with('"')
+                || (rhs_bytes.len() >= 2
+                    && rhs_bytes[0].is_ascii_alphabetic()
+                    && rhs_bytes[1] == b':')
+                || rhs_clean.to_ascii_lowercase().starts_with("hk");
+            if lhs_is_proc || rhs_looks_like_path {
+                rhs_clean
+            } else {
+                trimmed
+            }
         }
-        _ => trimmed,
+        None => trimmed,
     };
-    let mut s = path_part
-        .trim_matches('"')
-        .replace('/', "\\")
-        .trim_start_matches(r"\\?\")
-        .to_ascii_lowercase();
+    let normalized = path_part.trim_matches('"').replace('/', "\\");
+    let mut s = strip_nt_object_prefix(&normalized).to_ascii_lowercase();
     let appdata = format!(r"{u_norm}\appdata\roaming");
     let local_appdata = format!(r"{u_norm}\appdata\local");
+    let temp_dir = format!(r"{u_norm}\appdata\local\temp");
+    let desktop_dir = format!(r"{u_norm}\desktop");
+    let personal_dir = format!(r"{u_norm}\documents");
+    let favorites_dir = format!(r"{u_norm}\favorites");
     let windows = std::env::var("SystemRoot")
         .unwrap_or_else(|_| r"C:\Windows".into())
         .trim()
         .replace('/', "\\")
         .trim_end_matches('\\')
         .to_ascii_lowercase();
+    let sys_drive = std::env::var("SystemDrive")
+        .ok()
+        .map(|d| d.trim().trim_end_matches('\\').to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| windows.get(..2).unwrap_or("c:").to_string());
+    let prog_files = std::env::var("ProgramFiles")
+        .unwrap_or_else(|_| format!(r"{sys_drive}\program files"))
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let prog_files_x86 = std::env::var("ProgramFiles(x86)")
+        .unwrap_or_else(|_| format!(r"{sys_drive}\program files (x86)"))
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let prog_data = std::env::var("ProgramData")
+        .unwrap_or_else(|_| format!(r"{sys_drive}\programdata"))
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let public_dir = std::env::var("PUBLIC")
+        .unwrap_or_else(|_| format!(r"{sys_drive}\users\public"))
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
     s = s.replace("%systemroot%", &windows).replace("%windir%", &windows);
+    s = s.replace("%systemdrive%", &sys_drive);
     s = s.replace("%userprofile%", u_norm);
     s = s.replace("%appdata%", &appdata);
     s = s.replace("%localappdata%", &local_appdata);
+    s = s.replace("%temp%", &temp_dir).replace("%tmp%", &temp_dir);
+    s = s.replace("%desktop%", &desktop_dir);
+    s = s.replace("%personal%", &personal_dir);
+    s = s.replace("%favorites%", &favorites_dir);
+    s = s.replace("%programfiles(x86)%", &prog_files_x86);
+    s = s.replace("%programfiles%", &prog_files);
+    s = s.replace("%programdata%", &prog_data);
+    s = s.replace("%public%", &public_dir);
     s
+}
+
+fn has_unexpanded_env_var(s: &str) -> bool {
+    if let Some(first) = s.find('%') {
+        s[first + 1..].contains('%')
+    } else {
+        false
+    }
+}
+
+fn normalize_openkey_path_for_check(raw_val: &str, u_norm: &str) -> Option<String> {
+    let mut path = expand_sandboxie_path_for_check(raw_val, u_norm);
+    if let Some(rest) = path
+        .strip_prefix(r"\registry\user\")
+        .or_else(|| path.strip_prefix(r"hkey_users\"))
+        .or_else(|| path.strip_prefix(r"hku\"))
+    {
+        let (sid, sub) = rest.split_once('\\')?;
+        if sid.is_empty() || sid == "*" || sub.is_empty() {
+            return None;
+        }
+        if sid.ends_with("_classes") {
+            path = format!(r"hkcu\software\classes\{sub}");
+        } else {
+            path = format!(r"hkcu\{sub}");
+        }
+    } else {
+        path = path
+            .replace("hkey_current_user", "hkcu")
+            .replace("hkey_classes_root", r"hkcu\software\classes")
+            .replace("hkcr", r"hkcu\software\classes");
+    }
+    Some(path)
 }
 
 fn open_file_path_conflicts_with_gpt_auth(open_val_norm: &str, u_norm: &str) -> bool {
@@ -1940,6 +2144,7 @@ fn open_file_path_conflicts_with_gpt_auth(open_val_norm: &str, u_norm: &str) -> 
         format!(r"{u_norm}\appdata\roaming\codex"),
         format!(r"{u_norm}\appdata\roaming\chatgpt"),
         format!(r"{u_norm}\appdata\roaming\openai"),
+        format!(r"{u_norm}\appdata\local\openai\codex"),
     ];
     let pkg_prefixes = [
         format!(r"{u_norm}\appdata\local\packages\openai.codex_"),
@@ -1989,26 +2194,58 @@ fn open_file_path_conflicts_with_gpt_auth(open_val_norm: &str, u_norm: &str) -> 
 }
 
 fn overlaps_isolated_path(rule: &str, target: &str) -> bool {
-    let rule = rule.trim_start_matches('|').trim_end_matches('\\');
+    let rule_norm = rule.trim().to_ascii_lowercase();
+    let target_norm = target.trim().to_ascii_lowercase();
+    let rule_exact = rule_norm.starts_with('|');
+    let target_exact = target_norm.starts_with('|');
+    let rule = rule_norm.trim_start_matches('|').trim_end_matches('\\');
+    let target = target_norm.trim_start_matches('|').trim_end_matches('\\');
     let prefix = rule.split(['*', '?']).next().unwrap_or_default();
     let base = target.trim_end_matches('*');
-    prefix.is_empty()
-        || (prefix != rule && base.starts_with(prefix))
-        || (target.ends_with('*') && prefix.starts_with(base))
-        || is_same_or_ancestor_norm(prefix, base)
-        || is_same_or_ancestor_norm(base, prefix)
+    if prefix.is_empty() {
+        return true;
+    }
+    if prefix == base {
+        return true;
+    }
+    if prefix != rule && base.starts_with(prefix) {
+        return true;
+    }
+    if target.ends_with('*') && !target_exact && prefix.starts_with(base) {
+        return true;
+    }
+    if !rule_exact && is_same_or_ancestor_norm(prefix, base) {
+        return true;
+    }
+    if !target_exact && is_same_or_ancestor_norm(base, prefix) {
+        return true;
+    }
+    false
 }
 
 pub fn check_gpt_auth_isolation_error(cfg: &AppConfig, box_name: &str) -> Option<String> {
-    check_auth_isolation_error(cfg, box_name, false)
+    check_preset_auth_isolation_error(cfg, box_name, "codex")
 }
 
 pub fn check_antigravity_auth_isolation_error(cfg: &AppConfig, box_name: &str) -> Option<String> {
-    check_auth_isolation_error(cfg, box_name, true)
+    check_preset_auth_isolation_error(cfg, box_name, "antigravity")
 }
 
-fn check_auth_isolation_error(cfg: &AppConfig, box_name: &str, ag: bool) -> Option<String> {
-    let label = if ag { "Antigravity" } else { "GPT/Codex" };
+pub fn check_preset_auth_isolation_error(
+    cfg: &AppConfig,
+    box_name: &str,
+    preset_id: &str,
+) -> Option<String> {
+    let Some(preset) = agents::get_preset(preset_id) else {
+        return Some(format!("安全保护：未知预设 {preset_id}，已中止操作。"));
+    };
+    let label = match preset.id {
+        "antigravity" => "Antigravity",
+        "codex" => "GPT/Codex",
+        _ => preset.name,
+    };
+    let is_ag = preset.id == "antigravity";
+    let is_codex = preset.id == "codex";
     let sync = "请先确认已启用对应预设，并点击右上角「同步配置」后重试。";
     let u = cfg.user_home.trim().trim_end_matches('\\');
     if u.is_empty() {
@@ -2025,111 +2262,144 @@ fn check_auth_isolation_error(cfg: &AppConfig, box_name: &str, ag: bool) -> Opti
     if let Some(err) = open_credentials_error(&lines, box_name) {
         return Some(if err.contains("同步配置") { err } else { format!("{err} {sync}") });
     }
-    let Some((b_start, b_end)) = find_section_bounds(&lines, box_name) else {
+    let box_bounds = find_all_section_bounds(&lines, box_name);
+    if box_bounds.is_empty() {
         return Some(format!("Sandboxie.ini 中找不到沙盒 [{box_name}] 的配置段。{sync}"));
-    };
+    }
 
-    let box_norm_rules: HashSet<String> = lines[b_start + 1..b_end]
-        .iter()
-        .map(|l| normalize_rule_key(l))
-        .collect();
+    let mut box_norm_rules: HashSet<String> = HashSet::new();
+    for (b_start, b_end) in &box_bounds {
+        for l in &lines[*b_start + 1..*b_end] {
+            box_norm_rules.insert(normalize_rule_key(l));
+        }
+    }
 
     let mut protected: Vec<String> = CREDENTIAL_PATHS.iter().map(|s| s.to_string()).collect();
-    if ag {
-        let preset = agents::get_preset("antigravity").expect("built-in Antigravity");
-        protected.extend(preset.isolated_user_rel_paths.iter().map(|p| format!(r"{u}\{p}")));
-        protected.extend(preset.isolated_raw_paths.iter().map(|s| s.to_string()));
+    protected.extend(preset.isolated_user_rel_paths.iter().map(|p| format!(r"{u}\{p}")));
+    protected.extend(preset.isolated_raw_paths.iter().map(|s| s.to_string()));
+    if is_ag && cfg.full_host_access {
+        protected.push(antigravity_state_parent(u));
     }
-    let mut required = if ag {
-        Vec::new()
-    } else {
-        vec![
-            format!(r"WriteFilePath={u}\.codex\auth.json"),
-            format!(r"WriteFilePath={u}\.codex\models_cache.json*"),
-            format!(r"WriteFilePath={u}\.codex\sessions"),
-            format!(r"WriteFilePath={u}\.codex\memories"),
-            format!(r"WriteFilePath={u}\.codex\history.jsonl"),
-            format!(r"WriteFilePath={u}\.codex\*.sqlite*"),
-            format!(r"WriteFilePath={u}\.codex\app-server-daemon"),
-            r"WriteFilePath=%AppData%\Codex".to_string(),
-            r"WriteFilePath=%AppData%\ChatGPT".to_string(),
-            r"WriteFilePath=%AppData%\OpenAI".to_string(),
-            r"WriteFilePath=%LocalAppData%\Packages\OpenAI.Codex_*".to_string(),
-            r"WriteFilePath=%LocalAppData%\Packages\OpenAI.ChatGPT_*".to_string(),
-        ]
-    };
-    if ag && cfg.full_host_access {
-        required.push(format!("WriteFilePath={}", antigravity_state_parent(u)));
+
+    let mut required: Vec<String> = protected
+        .iter()
+        .map(|p| format!("WriteFilePath={p}"))
+        .collect();
+    required.push(format!("ClosedFilePath={CODEX_AUTH_VAULT_CLOSED_RULE}"));
+    required.push(format!("ClosedFilePath={UPDATER_TRUST_CLOSED_RULE}"));
+
+    if cfg.full_host_access {
+        let (closed_roots, unsafe_roots) =
+            collect_sandbox_root_closed_rules_with_status(cfg, Some(&lines));
+        if !unsafe_roots.is_empty() {
+            return Some(format!(
+                "安全保护：完全放开宿主目录模式下，沙盒目录 ({}) 无法安全封闭（可能与用户目录/系统目录/项目目录重合），已阻止启动以防跨沙盒凭据泄露。",
+                unsafe_roots.join("、")
+            ));
+        }
+        for rule in closed_roots {
+            required.push(format!("ClosedFilePath={rule}"));
+        }
+        if let Some(ini_read) = managed_sandboxie_ini_read_path(cfg) {
+            required.push(format!("ReadFilePath={ini_read}"));
+        }
+        if let Some(cfg_read) = managed_agentbox_config_read_path(cfg) {
+            required.push(format!("ReadFilePath={cfg_read}"));
+        }
     }
-    required.extend(protected.iter().map(|p| format!("WriteFilePath={p}")));
+
     if let Some(missing) = required.iter().find(|r| !box_norm_rules.contains(&normalize_rule_key(r))) {
         return Some(format!(
             "安全保护：沙盒 [{box_name}] 尚未同步完整的 {label} 隔离规则（缺少 {missing}）。{sync}"
         ));
     }
-    let protected: Vec<_> = protected.iter()
+    let protected: Vec<_> = protected
+        .iter()
         .map(|p| expand_sandboxie_path_for_check(p, &u_norm))
         .collect();
 
+    let mut key_targets: Vec<String> = vec![
+        r"hkcu\software\agentbox".to_string(),
+        r"hkcu\software\classes\antigravity".to_string(),
+        r"hkcu\software\classes\http".to_string(),
+        r"hkcu\software\classes\https".to_string(),
+        r"hkcu\software\classes\chromehtml".to_string(),
+    ];
+    for pid in winapi::detect_url_progids() {
+        let lower = format!(r"hkcu\software\classes\{}", pid.trim().to_ascii_lowercase());
+        if !key_targets.contains(&lower) {
+            key_targets.push(lower);
+        }
+    }
+
     for sec in collect_inherited_sections(&lines, &["GlobalSettings", box_name]) {
-        let Some((s_start, s_end)) = find_section_bounds(&lines, &sec) else {
-            continue;
-        };
-        for l in &lines[s_start + 1..s_end] {
-            let trimmed_line = l.trim();
-            if let Some((key, rest)) = trimmed_line.split_once('=') {
-                let key_trimmed = key.trim();
-                let key = key_trimmed.to_ascii_lowercase();
-                let value = rest.trim();
-                if (key == "template" && value.eq_ignore_ascii_case("OpenProtectedStorage"))
-                    || (matches!(key.as_str(), "nosecurityisolation" | "openprotectedstorage")
-                        && is_truthy_ini_val(value))
-                    || (key == "openipcpath" && overlaps_isolated_path(
-                        &expand_sandboxie_path_for_check(value, &u_norm), r"\rpc control\protected_storage",
-                    ))
-                {
-                    return Some(format!("安全保护：[{sec}] 的 {trimmed_line} 与凭据隔离冲突，请移除后重载。{sync}"));
-                }
-                if key == "openkeypath" {
-                    let path = expand_sandboxie_path_for_check(value, &u_norm)
-                        .replace("hkey_current_user", "hkcu")
-                        .replace("hkey_classes_root", r"hkcu\software\classes")
-                        .replace("hkcr", r"hkcu\software\classes");
-                    if [
-                        r"hkcu\software\agentbox",
-                        r"hkcu\software\classes\antigravity",
-                        r"hkcu\software\classes\http",
-                        r"hkcu\software\classes\https",
-                        r"hkcu\software\classes\chromehtml",
-                    ].iter().any(|target| overlaps_isolated_path(&path, target)) {
-                        return Some(format!("安全保护：[{sec}] 的 {trimmed_line} 与浏览器绑定或协议隔离冲突，请移除后重载。{sync}"));
-                    }
-                }
-                if matches!(key.as_str(), "openfilepath" | "openpipepath" | "normalfilepath" | "readfilepath") {
-                    let path = expand_sandboxie_path_for_check(rest, &u_norm);
-                    let drive_root = is_unscoped_bare_drive_root(
-                        &normalize_windows_dir_path(path.trim_end_matches('*')),
-                    );
-                    // When full_host_access is enabled and all required WriteFilePath rules
-                    // (including %SystemRoot%\SbiePst.dat*, Credentials/Vault, and all preset
-                    // auth/session rules) are verified present directly on `[box_name]` above,
-                    // AgentBox's own unscoped bare drive-root `OpenPipePath=X:\` on `[box_name]`
-                    // sits strictly below every `WriteFilePath` in both classical (`Write > Open`)
-                    // and specificity evaluation.
-                    if cfg.full_host_access
-                        && sec.eq_ignore_ascii_case(box_name)
-                        && key == "openpipepath"
-                        && is_unscoped_bare_drive_root(rest)
-                    {
-                        continue;
-                    }
-                    if drive_root
-                        || protected.iter().any(|target| overlaps_isolated_path(&path, target))
-                        || (!ag && open_file_path_conflicts_with_gpt_auth(&path, &u_norm))
+        for (s_start, s_end) in find_all_section_bounds(&lines, &sec) {
+            for l in &lines[s_start + 1..s_end] {
+                let trimmed_line = l.trim();
+                if let Some((key, rest)) = trimmed_line.split_once('=') {
+                    let key_trimmed = key.trim();
+                    let key = key_trimmed.to_ascii_lowercase();
+                    let value = rest.trim();
+                    if (key == "template" && value.eq_ignore_ascii_case("OpenProtectedStorage"))
+                        || (matches!(key.as_str(), "nosecurityisolation" | "openprotectedstorage")
+                            && is_truthy_ini_val(value))
+                        || (key == "openipcpath"
+                            && overlaps_isolated_path(
+                                &expand_sandboxie_path_for_check(value, &u_norm),
+                                r"\rpc control\protected_storage",
+                            ))
                     {
                         return Some(format!(
-                            "安全保护：[{sec}] 中的 {key_trimmed} 规则（{trimmed_line}）与 {label} 隔离冲突，已中止操作。请移除冲突规则。{sync}"
+                            "安全保护：[{sec}] 的 {trimmed_line} 与凭据隔离冲突，请移除后重载。{sync}"
                         ));
+                    }
+                    if key == "openkeypath" {
+                        let conflicts_key = match normalize_openkey_path_for_check(value, &u_norm) {
+                            None => true,
+                            Some(path) => {
+                                has_unexpanded_env_var(&path)
+                                    || key_targets
+                                        .iter()
+                                        .any(|target| overlaps_isolated_path(&path, target))
+                            }
+                        };
+                        if conflicts_key {
+                            return Some(format!(
+                                "安全保护：[{sec}] 的 {trimmed_line} 与浏览器绑定或协议隔离冲突，请移除后重载。{sync}"
+                            ));
+                        }
+                    }
+                    if matches!(
+                        key.as_str(),
+                        "openfilepath" | "openpipepath" | "normalfilepath" | "readfilepath"
+                    ) {
+                        let path = expand_sandboxie_path_for_check(rest, &u_norm);
+                        let drive_root = is_unscoped_bare_drive_root(
+                            &normalize_windows_dir_path(path.trim_end_matches('*')),
+                        );
+                        // When full_host_access is enabled and all required WriteFilePath/ClosedFilePath
+                        // rules are verified present directly on `[box_name]` above, AgentBox's own
+                        // unscoped bare drive-root `OpenPipePath=X:\` on `[box_name]` sits strictly below
+                        // every `WriteFilePath` in both classical (`Write > Open`) and specificity evaluation.
+                        if cfg.full_host_access
+                            && sec.eq_ignore_ascii_case(box_name)
+                            && key == "openpipepath"
+                            && is_unscoped_bare_drive_root(rest)
+                        {
+                            continue;
+                        }
+                        if drive_root
+                            || path.starts_with(r"\device\harddisk")
+                            || has_unexpanded_env_var(&path)
+                            || protected
+                                .iter()
+                                .any(|target| overlaps_isolated_path(&path, target))
+                            || (is_codex && open_file_path_conflicts_with_gpt_auth(&path, &u_norm))
+                        {
+                            return Some(format!(
+                                "安全保护：[{sec}] 中的 {key_trimmed} 规则（{trimmed_line}）与 {label} 隔离冲突，已中止操作。请移除冲突规则。{sync}"
+                            ));
+                        }
                     }
                 }
             }
@@ -3998,12 +4268,14 @@ fn antigravity_launch_isolation(
     if path_has_reparse_point_between(root, &store)? {
         return Err("安全拦截：沙盒凭据存储路径含重解析点。".into());
     }
-    let legacy = store.try_exists().map_err(|e| format!("无法确认沙盒凭据存储：{e}"))?
-        || present(WINCRED_TOMBSTONE_MARKER_FILE)?
+    // Require an Antigravity/Gemini-specific artifact before treating the box as a legacy
+    // Antigravity login (bare SbiePst.dat can be created by unrelated apps like Codex/Claude).
+    let legacy = present(WINCRED_TOMBSTONE_MARKER_FILE)?
         || present(AG_USER_SCOPE)?
         || present(r"AppData\Roaming\Antigravity\app_storage.json")?
         || present(r".gemini\google_accounts.json")?
-        || present(r".gemini\oauth_creds.json")?;
+        || present(r".gemini\oauth_creds.json")?
+        || present(r".gemini\antigravity\antigravity_state.pbtxt")?;
     Ok(Some(if legacy {
         AntigravityIsolation::UnifiedOnly
     } else {
@@ -4105,8 +4377,19 @@ pub fn reset_box_antigravity_auth_isolation(
     if !is_valid_box_name(box_name) {
         return Err(format!("非法沙盒名称: {box_name}"));
     }
-    if let Some(err) = check_antigravity_auth_isolation_error(cfg, box_name) {
-        return Err(err);
+    if cfg.is_agent_enabled("antigravity") {
+        if let Some(err) = check_antigravity_auth_isolation_error(cfg, box_name) {
+            return Err(err);
+        }
+    } else if cfg.is_agent_enabled("gemini_cli") {
+        if let Some(err) = check_preset_auth_isolation_error(cfg, box_name, "gemini_cli") {
+            return Err(err);
+        }
+    } else {
+        return Err(
+            "安全保护：请先启用 Antigravity 或 Gemini CLI 预设并点击右上角「同步配置」后重试。"
+                .to_string(),
+        );
     }
     let start_exe = cfg.start_exe();
     if !start_exe.is_file() {
@@ -4128,11 +4411,22 @@ pub fn reset_box_antigravity_auth_isolation(
 
     let lines = read_ini_lines_auto(&cfg.ini_path())?;
     let box_data_dir = resolve_box_data_dir(cfg, &lines, box_name);
-    if !is_safe_box_data_dir_to_delete(&box_data_dir, box_name, cfg) {
-        return Err(format!("安全拦截：无法核验沙盒 [{box_name}] 的数据目录，已中止重置。"));
-    }
     let box_user = box_data_dir.join(r"user\current");
-    let mut notes = clean_sandbox_antigravity_auth_files(&box_user)?;
+    let mut notes = if box_data_dir.exists() {
+        if !is_safe_box_data_dir_to_delete(&box_data_dir, box_name, cfg) {
+            return Err(format!(
+                "安全拦截：无法核验沙盒 [{box_name}] 的数据目录，已中止重置。"
+            ));
+        }
+        clean_sandbox_antigravity_auth_files(&box_user)?
+    } else {
+        if path_has_any_reparse_point_from_root(&box_data_dir) {
+            return Err(format!(
+                "安全拦截：沙盒 [{box_name}] 的数据目录上级路径含重解析点，已中止重置。"
+            ));
+        }
+        Vec::new()
+    };
 
     let chrome = cfg.chrome_exe.trim();
     let apply_chrome = is_safe_exe_path_str(chrome) && Path::new(chrome).is_file();
@@ -4389,11 +4683,14 @@ fn validate_codex_auth_json_bytes(bytes: &[u8]) -> Result<String, String> {
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| "Codex 认证文件不是合法的 UTF-8 JSON 文本。".to_string())?;
-    if text.trim().is_empty() {
-        return Err("Codex 认证文件内容为空白。".to_string());
+    if text.trim().is_empty() || !agents::has_valid_codex_auth_credentials(text) {
+        return Err(
+            "文件不是有效的 Codex auth.json（需要合法的 JSON 对象，包含非空 tokens 或 OPENAI_API_KEY）。"
+                .to_string(),
+        );
     }
     agents::probe_codex_auth_json_display(text).ok_or_else(|| {
-        "文件不是有效的 Codex auth.json（需要合法的 JSON 对象，包含 tokens 或 OPENAI_API_KEY）。"
+        "文件不是有效的 Codex auth.json（需要合法的 JSON 对象，包含非空 tokens 或 OPENAI_API_KEY）。"
             .to_string()
     })
 }
@@ -5666,8 +5963,21 @@ pub fn launch_target_in_box(
     }
     let box_user = resolve_box_data_dir_best_effort(cfg, box_name).join(r"user\current");
     let clear_wincred = antigravity_launch_isolation(cfg, box_name, target_id, &box_user)?;
+    let owning_preset = agents::preset_id_for_target(target_id);
+    if let Some(pid) = owning_preset
+        && pid != "antigravity"
+        && let Some(err) = check_preset_auth_isolation_error(cfg, box_name, pid)
+    {
+        return Err(err);
+    }
     let is_gpt_target = matches!(target_id, "gpt_desktop" | "codex_cli");
-    if is_gpt_target && let Some(err) = check_gpt_auth_isolation_error(cfg, box_name) {
+    let bound_codex_profile = cfg
+        .get_box_codex_auth_profile(box_name)
+        .map(|s| s.to_string());
+    if !is_gpt_target
+        && (cfg.is_agent_enabled("codex") || bound_codex_profile.is_some())
+        && let Some(err) = check_gpt_auth_isolation_error(cfg, box_name)
+    {
         return Err(err);
     }
     let start_exe = cfg.start_exe();
@@ -5706,15 +6016,9 @@ pub fn launch_target_in_box(
         return Err("无法应用已绑定的 Chrome Profile，已阻止启动。请在「管理」核对 Chrome 路径。".into());
     }
     let mut preflight_warns: Vec<String> = Vec::new();
-    let bound_codex_profile = cfg
-        .get_box_codex_auth_profile(box_name)
-        .map(|s| s.to_string());
     if let Some(ref binding) = bound_codex_profile {
         if let Err(err) = apply_codex_auth_profile_to_box(cfg, box_name, Some(binding)) {
-            if is_gpt_target {
-                return Err(format!("应用沙盒绑定的 Codex 认证档案失败：{err}"));
-            }
-            preflight_warns.push(format!("Codex 认证档案同步失败: {err}"));
+            return Err(format!("应用沙盒绑定的 Codex 认证档案失败：{err}"));
         }
         let shared_peers = find_codex_profile_shared_peers(cfg, binding, Some(box_name), false);
         if !shared_peers.is_empty() {
@@ -5992,7 +6296,9 @@ pub fn is_vault_codex_login_auth_ready(session: &VaultCodexLoginSession) -> bool
     let Ok(raw) = fs::read_to_string(&session.auth_file_path) else {
         return false;
     };
-    !raw.trim().is_empty() && agents::probe_codex_auth_json_display(&raw).is_some()
+    !raw.trim().is_empty()
+        && agents::has_valid_codex_auth_credentials(&raw)
+        && agents::probe_codex_auth_json_display(&raw).is_some()
 }
 
 /// Restores the temporary runner sandbox's original `.codex\auth.json` and Chrome Profile binding
@@ -6001,6 +6307,21 @@ pub fn restore_codex_login_runner_box(
     cfg: &AppConfig,
     session: &VaultCodexLoginSession,
 ) -> Result<(), String> {
+    if !cfg.start_exe().is_file() {
+        return Err(format!(
+            "找不到 Start.exe ({})，无法确认登录沙盒 [{}] 已停止，已中止还原。",
+            cfg.start_exe().display(),
+            session.runner_box
+        ));
+    }
+    restore_codex_login_runner_box_with_ops(cfg, session, &RealStartExeOps)
+}
+
+pub(crate) fn restore_codex_login_runner_box_with_ops(
+    cfg: &AppConfig,
+    session: &VaultCodexLoginSession,
+    ops: &dyn BoxRuntimeOps,
+) -> Result<(), String> {
     if path_has_reparse_point_between(&session.box_user_dir, &session.auth_file_path)? {
         return Err(format!(
             "安全拦截：还原沙盒 [{}] 的 auth.json 路径包含重解析点。",
@@ -6008,25 +6329,32 @@ pub fn restore_codex_login_runner_box(
         ));
     }
     validate_login_session(cfg, session)?;
-    // Stop any still-running login terminal / codex login inside the runner sandbox before restoring
-    // so localhost:1455 is released immediately and a cancelled login cannot write auth.json back later.
-    if cfg.start_exe().is_file()
-        && matches!(probe_box_pids(cfg, &session.runner_box), BoxPidProbe::Running { .. })
-    {
-        match stop_box_and_wait(cfg, &session.runner_box, 4000) {
-            StopBoxOutcome::Stopped => {}
-            StopBoxOutcome::StillRunning => {
-                return Err(format!(
-                    "无法停止登录沙盒 [{}] 内的运行进程，请先手动关闭该沙盒窗口后点击「重试还原」。",
-                    session.runner_box
-                ));
+    // Fail closed unless the runner sandbox is confirmed stopped so a running login process
+    // cannot race or write auth.json back after cleanup.
+    match ops.probe_pids(cfg, &session.runner_box) {
+        BoxPidProbe::Stopped => {}
+        BoxPidProbe::Running { .. } => {
+            match stop_box_and_wait_with_ops(cfg, &session.runner_box, 4000, ops) {
+                StopBoxOutcome::Stopped => {}
+                StopBoxOutcome::StillRunning => {
+                    return Err(format!(
+                        "无法停止登录沙盒 [{}] 内的运行进程，请先手动关闭该沙盒窗口后点击「重试还原」。",
+                        session.runner_box
+                    ));
+                }
+                StopBoxOutcome::ProbeFailed(err) => {
+                    return Err(format!(
+                        "停止登录沙盒 [{}] 后无法确认状态（{err}），请重试还原。",
+                        session.runner_box
+                    ));
+                }
             }
-            StopBoxOutcome::ProbeFailed(err) => {
-                return Err(format!(
-                    "停止登录沙盒 [{}] 后无法确认状态（{err}），请重试还原。",
-                    session.runner_box
-                ));
-            }
+        }
+        BoxPidProbe::Unknown(err) => {
+            return Err(format!(
+                "无法确认登录沙盒 [{}] 运行状态（{err}），已中止还原以避免竞争覆盖。",
+                session.runner_box
+            ));
         }
     }
     let previous = session.prev_auth_backup_path.as_ref()
@@ -6087,6 +6415,18 @@ pub fn finalize_vault_codex_login(
     validate_login_session(cfg, session)?;
     let imported = import_codex_auth_profile_from_file(cfg, "", &session.auth_file_path)?;
     let restore_error = restore_codex_login_runner_box(cfg, session).err();
+    Ok(VaultCodexLoginFinalizeResult { imported, restore_error })
+}
+
+#[cfg(test)]
+pub(crate) fn finalize_vault_codex_login_with_ops(
+    cfg: &AppConfig,
+    session: &VaultCodexLoginSession,
+    ops: &dyn BoxRuntimeOps,
+) -> Result<VaultCodexLoginFinalizeResult, String> {
+    validate_login_session(cfg, session)?;
+    let imported = import_codex_auth_profile_from_file(cfg, "", &session.auth_file_path)?;
+    let restore_error = restore_codex_login_runner_box_with_ops(cfg, session, ops).err();
     Ok(VaultCodexLoginFinalizeResult { imported, restore_error })
 }
 
@@ -6304,13 +6644,64 @@ pub fn wake_target_in_box(
         ));
     }
 
+    if !matches!(spec.kind, TargetKind::ElectronGui { .. }) {
+        return Err(format!(
+            "沙箱 [{box_name}] 中的 {} 为终端进程，请直接切换对应控制台窗口。",
+            spec.label
+        ));
+    }
+
+    let box_user = resolve_box_data_dir_best_effort(cfg, box_name).join(r"user\current");
+    let clear_wincred = antigravity_launch_isolation(cfg, box_name, target_id, &box_user)?;
+    let owning_preset = agents::preset_id_for_target(target_id);
+    if let Some(pid) = owning_preset
+        && pid != "antigravity"
+        && let Some(err) = check_preset_auth_isolation_error(cfg, box_name, pid)
+    {
+        return Err(err);
+    }
+    let is_gpt_target = matches!(target_id, "gpt_desktop" | "codex_cli");
+    let bound_codex_profile = cfg
+        .get_box_codex_auth_profile(box_name)
+        .map(|s| s.to_string());
+    if !is_gpt_target
+        && (cfg.is_agent_enabled("codex") || bound_codex_profile.is_some())
+        && let Some(err) = check_gpt_auth_isolation_error(cfg, box_name)
+    {
+        return Err(err);
+    }
+
     let start_exe = cfg.start_exe();
     let Some(exe_path) = cfg.resolve_target_exe(target_id) else {
         return Err(format!("找不到 {} 可执行文件。", spec.label));
     };
-    if !start_exe.exists() {
+    if !start_exe.is_file() {
         return Err("找不到 Start.exe。".to_string());
     }
+
+    let chrome = cfg.chrome_exe.trim();
+    let apply_chrome = is_safe_exe_path_str(chrome) && Path::new(chrome).is_file();
+    if !apply_chrome && cfg.get_box_chrome_profile(box_name).is_some() {
+        return Err("无法应用已绑定的 Chrome Profile，已阻止唤起。请在「管理」核对 Chrome 路径。".into());
+    }
+    if let Some(ref binding) = bound_codex_profile {
+        if let Err(err) = apply_codex_auth_profile_to_box(cfg, box_name, Some(binding)) {
+            return Err(format!("应用沙盒绑定的 Codex 认证档案失败：{err}"));
+        }
+    }
+
+    let clear_openai_wincred = should_clear_openai_wincred_on_launch(
+        cfg,
+        box_name,
+        &box_user,
+        is_gpt_target,
+        bound_codex_profile.as_deref(),
+    );
+    let clear_openai_auth_files = should_clear_openai_auth_files_on_launch(
+        &box_user,
+        is_gpt_target,
+        bound_codex_profile.as_deref(),
+    );
 
     let use_cdp = matches!(
         spec.kind,
@@ -6318,12 +6709,42 @@ pub fn wake_target_in_box(
             supports_cdp_theme: true
         }
     ) && cfg.enable_cdp_theme_daemon;
-    let args = build_electron_gui_start_args(box_name, &exe_path, use_cdp);
 
-    let mut cmd = Command::new(&start_exe);
-    cmd.args(&args).creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn()
-        .map_err(|e| format!("唤起后台 {} 失败: {e}", spec.label))?;
+    if apply_chrome || clear_wincred.is_some() || clear_openai_wincred || clear_openai_auth_files {
+        let progids = if apply_chrome {
+            chrome_profile_target_progids(&winapi::detect_url_progids())
+        } else {
+            Vec::new()
+        };
+        let req = PrepareBoxRequest {
+            apply_chrome,
+            chrome_exe: chrome.to_string(),
+            chrome_profile: cfg.get_box_chrome_profile(box_name).map(|s| s.to_string()),
+            progids,
+            clear_wincred,
+            clear_openai_wincred,
+            clear_openai_auth_files,
+            launch_exe: Some(exe_path.to_string_lossy().into_owned()),
+            launch_args: build_electron_gui_target_args(use_cdp),
+            theme_vbs: None,
+        };
+        let _warn_bits = spawn_in_box_prepare(cfg, box_name, &req, 6000)?;
+        if let Some(scope) = clear_wincred {
+            let _ = record_antigravity_isolation(&box_user, scope);
+        }
+        if clear_openai_wincred {
+            write_openai_wincred_tombstone_marker(&box_user);
+        }
+        if clear_openai_auth_files {
+            write_openai_auth_files_tombstone_marker(&box_user);
+        }
+    } else {
+        let args = build_electron_gui_start_args(box_name, &exe_path, use_cdp);
+        let mut cmd = Command::new(&start_exe);
+        cmd.args(&args).creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("唤起后台 {} 失败: {e}", spec.label))?;
+    }
 
     Ok(format!(
         "已向沙箱 [{box_name}] 的后台 {} 发送唤起指令。",
@@ -6971,6 +7392,7 @@ mod tests {
             managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
+            config_file_path: None,
         };
 
         let mock_ops = MockRuntimeOps::stopped();
@@ -7100,6 +7522,7 @@ mod tests {
             managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
+            config_file_path: None,
         };
 
         let mock_ops = MockRuntimeOps::stopped();
@@ -7196,6 +7619,7 @@ mod tests {
             managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
+            config_file_path: None,
         };
 
         let snap = get_sandbox_snapshot(&cfg);
@@ -7358,6 +7782,7 @@ mod tests {
             managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
+            config_file_path: None,
         };
 
         let snap_before = get_sandbox_snapshot(&cfg);
@@ -7477,6 +7902,7 @@ mod tests {
             managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
+            config_file_path: None,
         };
 
         let snap = get_sandbox_snapshot(&cfg);
@@ -7535,6 +7961,7 @@ mod tests {
             managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
+            config_file_path: None,
         };
 
         let mock_ops = MockRuntimeOps::stopped();
@@ -7607,6 +8034,7 @@ mod tests {
             managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
+            config_file_path: None,
         };
 
         let snap_before = get_sandbox_snapshot(&cfg);
@@ -7804,6 +8232,7 @@ mod tests {
             managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
+            config_file_path: None,
         };
 
         let snap = get_sandbox_snapshot(&cfg);
@@ -8217,20 +8646,29 @@ mod tests {
         fs::create_dir_all(&host_home).unwrap();
         fs::create_dir_all(&sb_root).unwrap();
 
+        let test_drive = if host_home
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("e:")
+        {
+            r"Z:\"
+        } else {
+            r"E:\"
+        };
         let mut cfg = AppConfig {
             user_home: host_home.to_string_lossy().into_owned(),
             sandboxie_dir: tmp.to_string_lossy().into_owned(),
             sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
-            project_dirs: vec![r"E:\".to_string()],
+            project_dirs: vec![test_drive.to_string()],
             managed_boxes: Some(vec!["box1".to_string()]),
             ..AppConfig::default()
         };
-        assert_eq!(required_open_paths(&cfg)[0], r"E:\");
+        assert_eq!(required_open_paths(&cfg)[0], test_drive);
 
         fs::write(
             &ini,
             format!(
-                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nOpenFilePath=E:\\\r\n",
+                "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\nOpenFilePath={test_drive}\r\n",
                 sb_root.display()
             ),
         )
@@ -8241,7 +8679,7 @@ mod tests {
 
         sync_all_sandboxes(&mut cfg, &cfg_file, None, "#00cc66", false).unwrap();
         let lines = read_ini_lines_auto(&ini).unwrap();
-        assert!(lines.iter().any(|l| l == r"OpenFilePath=E:\"));
+        assert!(lines.iter().any(|l| l == &format!("OpenFilePath={test_drive}")));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -9369,8 +9807,14 @@ mod tests {
         let store = tmp.join(r"boxes\box1\drive").join(drive).join(dir).join("SbiePst.dat");
         fs::create_dir_all(store.parent().unwrap()).unwrap();
         fs::write(&store, b"existing").unwrap();
-        assert_eq!(plan("ag_agent"), Some(AntigravityIsolation::UnifiedOnly));
+        // Bare SbiePst.dat (e.g. created by Codex/Claude) must NOT downgrade AG isolation to UnifiedOnly!
+        assert_eq!(plan("ag_agent"), Some(AntigravityIsolation::Full));
         fs::remove_file(store).unwrap();
+        let state_pb = user.join(r".gemini\antigravity\antigravity_state.pbtxt");
+        fs::create_dir_all(state_pb.parent().unwrap()).unwrap();
+        fs::write(&state_pb, b"state").unwrap();
+        assert_eq!(plan("ag_agent"), Some(AntigravityIsolation::UnifiedOnly));
+        fs::remove_file(state_pb).unwrap();
         fs::create_dir_all(user.join(".gemini")).unwrap();
         fs::write(user.join(WINCRED_TOMBSTONE_MARKER_FILE), b"1").unwrap();
         assert_eq!(plan("ag_ide"), Some(AntigravityIsolation::UnifiedOnly));
@@ -9407,31 +9851,13 @@ mod tests {
         assert!(err.contains("尚未同步完整的 GPT/Codex"));
 
         // 2. Properly synced rules with legitimate shared OpenFilePath -> Allowed (None)
-        let valid_box = "\
-[GlobalSettings]\r\n\
-[gpt1]\r\n\
-Enabled=y\r\n\
-OpenFilePath=C:\\Users\\demo\\.codex\\AGENTS.md\r\n\
-OpenFilePath=C:\\Users\\demo\\.codex\\config.toml\r\n\
-OpenFilePath=C:\\Users\\demo\\.codex\\skills\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\auth.json\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\models_cache.json*\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\sessions\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\memories\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\history.jsonl\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\*.sqlite*\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\app-server-daemon\r\n\
-WriteFilePath=%AppData%\\Codex\r\n\
-WriteFilePath=%AppData%\\ChatGPT\r\n\
-WriteFilePath=%AppData%\\OpenAI\r\n\
-WriteFilePath=%LocalAppData%\\Packages\\OpenAI.Codex_*\r\n\
-WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n\
-WriteFilePath=%SystemRoot%\\SbiePst.dat*\r\n\
-WriteFilePath=%AppData%\\Microsoft\\Credentials\r\n\
-WriteFilePath=%LocalAppData%\\Microsoft\\Credentials\r\n\
-WriteFilePath=%AppData%\\Microsoft\\Vault\r\n\
-WriteFilePath=%LocalAppData%\\Microsoft\\Vault\r\n";
-        fs::write(&ini_path, valid_box).unwrap();
+        let mut cfg_synced = cfg.clone();
+        cfg_synced.enabled_agents = vec!["codex".into()];
+        cfg_synced.protect_install_dirs = false;
+        let mut synced_lines = vec!["[GlobalSettings]".into(), "[gpt1]".into(), "Enabled=y".into()];
+        apply_sync_rules_in_memory(&mut synced_lines, &cfg_synced, &["gpt1".into()]);
+        let valid_box = format!("{}\r\n", synced_lines.join("\r\n"));
+        fs::write(&ini_path, &valid_box).unwrap();
         assert_eq!(check_gpt_auth_isolation_error(&cfg, "gpt1"), None);
 
         // 2b. Legacy shared OpenFilePath on .codex\sessions or memories -> Blocked until re-synced
@@ -10396,12 +10822,24 @@ WriteFilePath=%LocalAppData%\\Microsoft\\Vault\r\n";
         assert!(is_vault_codex_login_auth_ready(&session));
 
         // Simulate a missing backup after a successful import.
+        let mock_stopped = MockRuntimeOps::stopped();
         fs::remove_file(login_backup_path(&cfg)).unwrap();
-        let result = finalize_vault_codex_login(&cfg, &session).unwrap();
+        let result = finalize_vault_codex_login_with_ops(&cfg, &session, &mock_stopped).unwrap();
         assert!(result.restore_error.is_some());
         assert!(load_pending_login(&cfg).unwrap().is_some());
         fs::write(login_backup_path(&cfg), &prev_bytes).unwrap();
-        restore_codex_login_runner_box(&cfg, &session).unwrap();
+        // Fail closed when Start.exe is missing or box status is unknown!
+        assert!(restore_codex_login_runner_box(&cfg, &session).is_err());
+        assert!(
+            restore_codex_login_runner_box_with_ops(
+                &cfg,
+                &session,
+                &MockRuntimeOps::unknown("probe failed")
+            )
+            .is_err()
+        );
+        assert!(load_pending_login(&cfg).unwrap().is_some());
+        restore_codex_login_runner_box_with_ops(&cfg, &session, &mock_stopped).unwrap();
         assert!(load_pending_login(&cfg).unwrap().is_none());
         assert!(!login_backup_path(&cfg).exists());
         assert_eq!(
@@ -10415,7 +10853,7 @@ WriteFilePath=%LocalAppData%\\Microsoft\\Vault\r\n";
         let session = VaultCodexLoginSession { prev_auth_backup_path: None, ..session };
         save_pending_login(&cfg, &session, None).unwrap();
         fs::write(&auth_path, new_bytes).unwrap();
-        let result = finalize_vault_codex_login(&cfg, &session).unwrap();
+        let result = finalize_vault_codex_login_with_ops(&cfg, &session, &mock_stopped).unwrap();
         assert!(result.restore_error.is_none());
         assert!(!auth_path.exists());
         assert!(load_pending_login(&cfg).unwrap().is_none());
@@ -10542,37 +10980,24 @@ WriteFilePath=%LocalAppData%\\Microsoft\\Vault\r\n";
 
         let u = host_home.to_string_lossy().into_owned();
         let ini_path = sbie_dir.join("Sandboxie.ini");
-        let base_ini = format!(
-            "[GlobalSettings]\r\nFileRootPath={}\\%SANDBOX%\r\n\r\n[box1]\r\nEnabled=y\r\n\
-             WriteFilePath={u}\\.codex\\auth.json\r\n\
-             WriteFilePath={u}\\.codex\\models_cache.json*\r\n\
-             WriteFilePath={u}\\.codex\\sessions\r\n\
-             WriteFilePath={u}\\.codex\\memories\r\n\
-             WriteFilePath={u}\\.codex\\history.jsonl\r\n\
-             WriteFilePath={u}\\.codex\\*.sqlite*\r\n\
-             WriteFilePath={u}\\.codex\\app-server-daemon\r\n\
-             WriteFilePath=%AppData%\\Codex\r\n\
-             WriteFilePath=%AppData%\\ChatGPT\r\n\
-             WriteFilePath=%AppData%\\OpenAI\r\n\
-             WriteFilePath=%LocalAppData%\\Packages\\OpenAI.Codex_*\r\n\
-             WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n\
-WriteFilePath=%SystemRoot%\\SbiePst.dat*\r\n\
-WriteFilePath=%AppData%\\Microsoft\\Credentials\r\n\
-WriteFilePath=%LocalAppData%\\Microsoft\\Credentials\r\n\
-WriteFilePath=%AppData%\\Microsoft\\Vault\r\n\
-WriteFilePath=%LocalAppData%\\Microsoft\\Vault\r\n",
-            sb_root.display()
-        );
-        fs::write(&ini_path, &base_ini).unwrap();
-
         let mut cfg = AppConfig {
             user_home: u.clone(),
             sandboxie_dir: sbie_dir.to_string_lossy().into_owned(),
             sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
             managed_boxes: Some(vec!["box1".into()]),
             enabled_agents: vec!["antigravity".into(), "codex".into()],
+            protect_install_dirs: false,
             ..AppConfig::default()
         };
+        let mut synced_lines = vec![
+            "[GlobalSettings]".to_string(),
+            format!("FileRootPath={}\\%SANDBOX%", sb_root.display()),
+            "[box1]".to_string(),
+            "Enabled=y".to_string(),
+        ];
+        apply_sync_rules_in_memory(&mut synced_lines, &cfg, &["box1".into()]);
+        let base_ini = format!("{}\r\n", synced_lines.join("\r\n"));
+        fs::write(&ini_path, &base_ini).unwrap();
 
         // 1) Split WinCred vs auth-files markers: launching Antigravity writes WinCred marker only,
         //    so subsequent first GPT launch STILL requests clear_openai_auth_files!
@@ -10816,30 +11241,19 @@ WriteFilePath=%LocalAppData%\\Microsoft\\Vault\r\n",
             sandboxie_dir: tmp.to_string_lossy().into_owned(),
             user_home: r"C:\Users\demo".to_string(),
             full_host_access: true,
+            enabled_agents: vec!["codex".into()],
+            protect_install_dirs: false,
             ..AppConfig::default()
         };
 
-        let valid_box = "\
-[GlobalSettings]\r\n\
-[gpt1]\r\n\
-Enabled=y\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\auth.json\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\models_cache.json*\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\sessions\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\memories\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\history.jsonl\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\*.sqlite*\r\n\
-WriteFilePath=C:\\Users\\demo\\.codex\\app-server-daemon\r\n\
-WriteFilePath=%AppData%\\Codex\r\n\
-WriteFilePath=%AppData%\\ChatGPT\r\n\
-WriteFilePath=%AppData%\\OpenAI\r\n\
-WriteFilePath=%LocalAppData%\\Packages\\OpenAI.Codex_*\r\n\
-WriteFilePath=%LocalAppData%\\Packages\\OpenAI.ChatGPT_*\r\n\
-WriteFilePath=%SystemRoot%\\SbiePst.dat*\r\n\
-WriteFilePath=%AppData%\\Microsoft\\Credentials\r\n\
-WriteFilePath=%LocalAppData%\\Microsoft\\Credentials\r\n\
-WriteFilePath=%AppData%\\Microsoft\\Vault\r\n\
-WriteFilePath=%LocalAppData%\\Microsoft\\Vault\r\n";
+        let mut synced_lines = vec![
+            "[GlobalSettings]".to_string(),
+            "[gpt1]".to_string(),
+            "Enabled=y".to_string(),
+        ];
+        apply_sync_rules_in_memory(&mut synced_lines, &cfg, &["gpt1".into()]);
+        synced_lines.retain(|l| !l.to_ascii_lowercase().starts_with("openpipepath="));
+        let valid_box = format!("{}\r\n", synced_lines.join("\r\n"));
 
         // Allowed: unscoped bare drive-root OpenPipePath + \Device\Mup\* directly on [gpt1]
         fs::write(
@@ -10918,5 +11332,138 @@ WriteFilePath=%LocalAppData%\\Microsoft\\Vault\r\n";
         let closed = required_closed_paths_with_ini(&cfg, Some(&ini_lines));
         assert!(closed.iter().any(|p| p.eq_ignore_ascii_case(r"F:\MyBoxes\alice\*")));
         assert!(closed.iter().any(|p| p.eq_ignore_ascii_case(r"D:\Program Files\Sandbox\*")));
+        assert!(closed.iter().any(|p| p.eq_ignore_ascii_case(UPDATER_TRUST_CLOSED_RULE)));
+    }
+
+    #[test]
+    fn test_comprehensive_review_sandbox_isolation_hardening() {
+        let tmp = make_temp_test_dir("review_sandbox_hardening");
+        let host_home = tmp.join("HostHome");
+        let sb_root = tmp.join("Sandboxes");
+        let custom_box_root = tmp.join("IsolatedPerBoxRoot");
+        let sbie_dir = tmp.join("Sbie");
+        let cfg_file = tmp.join("config.json");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::create_dir_all(&custom_box_root).unwrap();
+        fs::create_dir_all(&sbie_dir).unwrap();
+
+        let u = host_home.to_string_lossy().into_owned();
+        let ini_path = sbie_dir.join("Sandboxie.ini");
+        let mut cfg = AppConfig {
+            user_home: u.clone(),
+            sandboxie_dir: sbie_dir.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["box1".into(), "box2".into()]),
+            enabled_agents: vec![
+                "antigravity".into(),
+                "codex".into(),
+                "cursor".into(),
+                "gemini_cli".into(),
+            ],
+            full_host_access: true,
+            protect_install_dirs: false,
+            config_file_path: Some(cfg_file.clone()),
+            ..AppConfig::default()
+        };
+
+        // 1. Per-box FileRootPath with \??\ prefix generates ClosedFilePath + config.json ReadFilePath
+        let mut lines = vec![
+            "[GlobalSettings]".to_string(),
+            format!(r"FileRootPath=\??\{}\%SANDBOX%", sb_root.display()),
+            "[box1]".to_string(),
+            "Enabled=y".to_string(),
+            "[box2]".to_string(),
+            "Enabled=y".to_string(),
+            format!(r"FileRootPath=\??\{}\%SANDBOX%", custom_box_root.display()),
+        ];
+        apply_sync_rules_in_memory(&mut lines, &cfg, &["box1".into(), "box2".into()]);
+        fs::write(&ini_path, lines.join("\r\n")).unwrap();
+        assert_eq!(
+            resolve_box_data_dir(&cfg, &lines, "box2"),
+            custom_box_root.join("box2")
+        );
+        let (b1s, b1e) = find_section_bounds(&lines, "box1").unwrap();
+        let b1_slice = &lines[b1s + 1..b1e];
+        assert!(b1_slice.iter().any(|l| l.eq_ignore_ascii_case(&format!(
+            r"ClosedFilePath={}\*",
+            custom_box_root.display()
+        ))));
+        assert!(b1_slice
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(&format!("ClosedFilePath={UPDATER_TRUST_CLOSED_RULE}"))));
+        assert!(b1_slice
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(&format!("ReadFilePath={}", cfg_file.display()))));
+        assert_eq!(check_gpt_auth_isolation_error(&cfg, "box1"), None);
+        assert_eq!(check_preset_auth_isolation_error(&cfg, "box1", "cursor"), None);
+
+        // 2. B-01: Removing ANY codex preset isolated path (e.g. .codex\secrets or %LocalAppData%\OpenAI\Codex) blocks preflight
+        for missing_rule in [
+            format!(r"WriteFilePath={u}\.codex\secrets"),
+            format!(r"WriteFilePath={u}\.codex\process_manager"),
+            format!(r"WriteFilePath={u}\.codex\app-server-control"),
+            format!(r"WriteFilePath={u}\.codex\.codex-global-state.json*"),
+            r"WriteFilePath=%LocalAppData%\OpenAI\Codex".to_string(),
+            format!("ClosedFilePath={UPDATER_TRUST_CLOSED_RULE}"),
+        ] {
+            let trimmed: Vec<String> = lines
+                .iter()
+                .filter(|l| !l.eq_ignore_ascii_case(&missing_rule))
+                .cloned()
+                .collect();
+            fs::write(&ini_path, trimmed.join("\r\n")).unwrap();
+            assert!(
+                check_gpt_auth_isolation_error(&cfg, "box1").is_some(),
+                "must fail-closed when missing: {missing_rule}"
+            );
+        }
+
+        // 3. Sandbox B-2: Full-path process prefix, \Device\Harddisk*, unexpanded %VAR%, \Registry\User\..., duplicate section
+        let good_ini = lines.join("\r\n");
+        for bad_append in [
+            format!("[box1]\r\nOpenFilePath=C:\\Tools\\app.exe,{u}\\.codex\\auth.json"),
+            "[box1]\r\nOpenFilePath=\\Device\\HarddiskVolume3\\Users\\demo\\.codex\\auth.json".to_string(),
+            "[box1]\r\nOpenFilePath=%CUSTOM_UNKNOWN_VAR%\\.codex\\auth.json".to_string(),
+            "[box1]\r\nOpenKeyPath=\\Registry\\User\\S-1-5-21-1000\\Software\\AgentBox".to_string(),
+            "[GlobalSettings]\r\nOpenCredentials=y".to_string(),
+            format!("[box1]\r\nOpenFilePath={u}\\.codex\\secrets"),
+        ] {
+            fs::write(&ini_path, format!("{good_ini}\r\n{bad_append}\r\n")).unwrap();
+            assert!(
+                check_gpt_auth_isolation_error(&cfg, "box1").is_some(),
+                "must block bypass: {bad_append}"
+            );
+        }
+
+        // 4. Pipe '|' rejected in user project dir validator
+        assert!(!is_safe_user_dir_for_ini_rule(r"|E:\Projects", &cfg, true));
+
+        // 5. Codex auth JSON strictness rejects {} and {"status":"initializing"}
+        assert!(!agents::has_valid_codex_auth_credentials(r"{}"));
+        assert!(!agents::has_valid_codex_auth_credentials(
+            r#"{"status":"initializing"}"#
+        ));
+        assert!(agents::has_valid_codex_auth_credentials(
+            r#"{"OPENAI_API_KEY":"sk-live-123"}"#
+        ));
+        assert!(agents::has_valid_codex_auth_credentials(
+            r#"{"tokens":{"access_token":"tok"}}"#
+        ));
+        assert!(validate_codex_auth_json_bytes(br#"{"status":"initializing"}"#).is_err());
+
+        // 6. Gemini-CLI-only preset check succeeds without Antigravity preset rules
+        cfg.enabled_agents = vec!["gemini_cli".into()];
+        let mut gem_lines = vec![
+            "[GlobalSettings]".to_string(),
+            format!(r"FileRootPath={}\%SANDBOX%", sb_root.display()),
+            "[box1]".to_string(),
+            "Enabled=y".to_string(),
+        ];
+        apply_sync_rules_in_memory(&mut gem_lines, &cfg, &["box1".into()]);
+        fs::write(&ini_path, gem_lines.join("\r\n")).unwrap();
+        assert_eq!(check_preset_auth_isolation_error(&cfg, "box1", "gemini_cli"), None);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

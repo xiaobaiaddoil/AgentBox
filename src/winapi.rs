@@ -657,10 +657,35 @@ pub fn is_trusted_elevated_sandboxie_dir(dir: &Path) -> bool {
     is_system_drive_program_files_path(&cand_norm, &sys_drive) && start_exe.is_file()
 }
 
-fn read_reg_named_str_with_type(
+fn expand_reg_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty()
+                && !var_name.contains(['\\', '/', ' '])
+                && let Ok(val) = std::env::var(var_name)
+            {
+                out.push_str(&val);
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push('%');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn read_reg_named_str_with_type_sam(
     root: HKEY,
     subkey: &str,
     value_name: Option<&str>,
+    sam_extra: u32,
 ) -> Option<(String, u32)> {
     let wsub = to_wide(subkey);
     let wval_name = value_name.map(to_wide);
@@ -670,7 +695,7 @@ fn read_reg_named_str_with_type(
         .unwrap_or(ptr::null());
     unsafe {
         let mut hkey: HKEY = ptr::null_mut();
-        if RegOpenKeyExW(root, wsub.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+        if RegOpenKeyExW(root, wsub.as_ptr(), 0, KEY_READ | sam_extra, &mut hkey) != 0 {
             return None;
         }
         let mut data_type: u32 = 0;
@@ -683,7 +708,10 @@ fn read_reg_named_str_with_type(
             ptr::null_mut(),
             &mut byte_len,
         );
-        if rc != 0 || (data_type != REG_SZ && data_type != REG_EXPAND_SZ) {
+        if rc != 0
+            || (data_type != REG_SZ && data_type != REG_EXPAND_SZ)
+            || !byte_len.is_multiple_of(2)
+        {
             RegCloseKey(hkey);
             return None;
         }
@@ -691,9 +719,9 @@ fn read_reg_named_str_with_type(
             RegCloseKey(hkey);
             return Some((String::new(), data_type));
         }
-        let u16_len = (byte_len as usize).div_ceil(2);
+        let u16_len = (byte_len as usize) / 2;
         let mut buf: Vec<u16> = vec![0; u16_len];
-        let mut actual_len = (u16_len * 2) as u32;
+        let mut actual_len = byte_len;
         let rc2 = RegQueryValueExW(
             hkey,
             val_ptr,
@@ -703,24 +731,47 @@ fn read_reg_named_str_with_type(
             &mut actual_len,
         );
         RegCloseKey(hkey);
-        if rc2 != 0 || (data_type != REG_SZ && data_type != REG_EXPAND_SZ) {
+        if rc2 != 0
+            || (data_type != REG_SZ && data_type != REG_EXPAND_SZ)
+            || !actual_len.is_multiple_of(2)
+        {
             return None;
         }
         buf.truncate((actual_len as usize) / 2);
         while buf.last() == Some(&0) {
             buf.pop();
         }
-        let s = std::ffi::OsString::from_wide(&buf)
-            .to_string_lossy()
-            .into_owned();
+        let s = String::from_utf16(&buf).ok()?;
         Some((s, data_type))
     }
 }
 
-fn read_reg_named_str_raw(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
-    let (raw, _) = read_reg_named_str_with_type(root, subkey, value_name)?;
-    let s = raw.trim().to_string();
+fn read_reg_named_str_with_type(
+    root: HKEY,
+    subkey: &str,
+    value_name: Option<&str>,
+) -> Option<(String, u32)> {
+    read_reg_named_str_with_type_sam(root, subkey, value_name, 0)
+}
+
+fn read_reg_named_str_expanded_sam(
+    root: HKEY,
+    subkey: &str,
+    value_name: Option<&str>,
+    sam_extra: u32,
+) -> Option<String> {
+    let (raw, dtype) = read_reg_named_str_with_type_sam(root, subkey, value_name, sam_extra)?;
+    let expanded = if dtype == REG_EXPAND_SZ {
+        expand_reg_env_vars(&raw)
+    } else {
+        raw
+    };
+    let s = expanded.trim().to_string();
     if s.is_empty() { None } else { Some(s) }
+}
+
+fn read_reg_named_str_raw(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+    read_reg_named_str_expanded_sam(root, subkey, value_name, 0)
 }
 
 fn hkcu_key_exists(subkey: &str) -> bool {
@@ -1879,8 +1930,62 @@ pub fn process_snapshot() -> Result<ProcessSnapshot, String> {
     Ok(result)
 }
 
-/// Inspect only argv[1] of a previously identified Node process. Do not retain or
-/// expose the rest of the command line, which may contain user secrets.
+pub(crate) fn extract_node_entry_script_from_argv(args: &[std::ffi::OsString]) -> PathBuf {
+    let mut i = 1usize;
+    while i < args.len() {
+        let Some(tok) = args[i].to_str() else {
+            return PathBuf::from(&args[i]);
+        };
+        if tok == "--" {
+            return args.get(i + 1).map(PathBuf::from).unwrap_or_default();
+        }
+        if matches!(tok, "-e" | "--eval" | "-p" | "--print")
+            || tok.starts_with("--eval=")
+            || tok.starts_with("--print=")
+        {
+            return PathBuf::new();
+        }
+        if matches!(
+            tok,
+            "-r" | "--require"
+                | "--import"
+                | "--loader"
+                | "--experimental-loader"
+                | "-C"
+                | "--conditions"
+                | "--env-file"
+                | "--env-file-if-exists"
+                | "--input-type"
+                | "--redirect-warnings"
+                | "--diagnostic-dir"
+                | "--heapsnapshot-signal"
+                | "--title"
+                | "--icu-data-dir"
+                | "--openssl-config"
+                | "--max-http-header-size"
+                | "--cpu-prof-dir"
+                | "--cpu-prof-name"
+                | "--cpu-prof-interval"
+                | "--heap-prof-dir"
+                | "--heap-prof-name"
+                | "--heap-prof-interval"
+                | "--v8-pool-size"
+        ) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return PathBuf::from(&args[i]);
+    }
+    PathBuf::new()
+}
+
+/// Inspect the entry script argument of a previously identified Node process (skipping leading
+/// Node runtime flags). Returns `Some(PathBuf::new())` for eval/REPL invocations without a script,
+/// and `None` only when process inspection itself fails. Never retains or exposes full argv.
 pub fn node_entry_script(expected: &ProcessIdentity) -> Option<PathBuf> {
     use windows_sys::Win32::Foundation::{LocalFree, UNICODE_STRING};
     use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
@@ -1917,17 +2022,17 @@ pub fn node_entry_script(expected: &ProcessIdentity) -> Option<PathBuf> {
         if argv.is_null() {
             return None;
         }
-        let mut script = PathBuf::new();
-        if argc >= 2 {
-            let arg = *argv.add(1);
+        let mut parsed_args = Vec::with_capacity(argc.max(0) as usize);
+        for idx in 0..argc.max(0) as usize {
+            let arg = *argv.add(idx);
             let mut len = 0;
             while *arg.add(len) != 0 {
                 len += 1;
             }
-            script = std::ffi::OsString::from_wide(std::slice::from_raw_parts(arg, len)).into();
+            parsed_args.push(std::ffi::OsString::from_wide(std::slice::from_raw_parts(arg, len)));
         }
         LocalFree(argv.cast());
-        Some(script)
+        Some(extract_node_entry_script_from_argv(&parsed_args))
     }
 }
 
@@ -1943,32 +2048,111 @@ unsafe extern "system" fn close_target_window(hwnd: HWND, param: LPARAM) -> BOOL
     1
 }
 
-pub fn close_update_process(expected: &ProcessIdentity, force_confirmed: bool) -> Result<bool, String> {
-    use windows_sys::Win32::System::Threading::{PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess};
-    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE
+/// Closes a batch of verified conflicting processes: requests close (`WM_CLOSE` or `TerminateProcess`)
+/// across all live targets first, then waits once up to 5 seconds total so multi-process Electron
+/// apps exit cleanly together without sequential timeout stalls or cascading PID-gone errors.
+/// Returns indices of processes that are still running after the deadline.
+pub fn close_update_processes_batch(
+    expected: &[ProcessIdentity],
+    force_confirmed: bool,
+) -> Result<Vec<usize>, String> {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+    };
+    let access = PROCESS_QUERY_LIMITED_INFORMATION
+        | PROCESS_SYNCHRONIZE
         | if force_confirmed { PROCESS_TERMINATE } else { 0 };
-    unsafe {
-        let h = OpenProcess(access, 0, expected.pid);
-        if h.is_null() {
-            return Err(std::io::Error::last_os_error().to_string());
+    let mut handles: Vec<(usize, u32, HANDLE)> = Vec::new();
+    let cleanup = |hs: &mut Vec<(usize, u32, HANDLE)>| unsafe {
+        for (_, _, h) in hs.drain(..) {
+            CloseHandle(h);
         }
-        let result = if process_identity(h, expected.pid).as_ref() != Some(expected) {
-            Err("进程身份已改变".into())
-        } else {
+    };
+
+    unsafe {
+        for (idx, target) in expected.iter().enumerate() {
+            let h = OpenProcess(access, 0, target.pid);
+            if h.is_null() {
+                let err = GetLastError();
+                if err == ERROR_INVALID_PARAMETER {
+                    // Process ID no longer exists (already exited).
+                    continue;
+                }
+                cleanup(&mut handles);
+                return Err(std::io::Error::from_raw_os_error(err as i32).to_string());
+            }
+            if process_identity(h, target.pid).as_ref() != Some(target) {
+                CloseHandle(h);
+                cleanup(&mut handles);
+                return Err("进程身份已改变".into());
+            }
+            if WaitForSingleObject(h, 0) == 0 {
+                // Already exited before we even requested close.
+                CloseHandle(h);
+                continue;
+            }
+            handles.push((idx, target.pid, h));
+        }
+
+        let mut live: Vec<(usize, HANDLE)> = Vec::with_capacity(handles.len());
+        let mut iter = handles.into_iter();
+        while let Some((idx, pid, h)) = iter.next() {
             let requested = if force_confirmed {
                 TerminateProcess(h, 1)
             } else {
-                EnumWindows(Some(close_target_window), expected.pid as LPARAM)
+                EnumWindows(Some(close_target_window), pid as LPARAM)
             };
             if requested == 0 {
-                Err(std::io::Error::last_os_error().to_string())
-            } else {
-                Ok(WaitForSingleObject(h, 5000) == 0)
+                let err = GetLastError();
+                if WaitForSingleObject(h, 0) == 0 {
+                    // Process exited concurrently while requesting close.
+                    CloseHandle(h);
+                    continue;
+                }
+                CloseHandle(h);
+                for (_, lh) in live.drain(..) {
+                    CloseHandle(lh);
+                }
+                for (_, _, rh) in iter {
+                    CloseHandle(rh);
+                }
+                return Err(std::io::Error::from_raw_os_error(err as i32).to_string());
             }
-        };
-        CloseHandle(h);
-        result
+            live.push((idx, h));
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(5000);
+        while !live.is_empty() {
+            let mut next = Vec::with_capacity(live.len());
+            for (idx, h) in live {
+                if WaitForSingleObject(h, 0) == 0 {
+                    CloseHandle(h);
+                } else {
+                    next.push((idx, h));
+                }
+            }
+            live = next;
+            if live.is_empty() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let remaining: Vec<usize> = live
+            .into_iter()
+            .map(|(idx, h)| {
+                CloseHandle(h);
+                idx
+            })
+            .collect();
+        Ok(remaining)
     }
+}
+
+pub fn close_update_process(expected: &ProcessIdentity, force_confirmed: bool) -> Result<bool, String> {
+    let remaining = close_update_processes_batch(std::slice::from_ref(expected), force_confirmed)?;
+    Ok(remaining.is_empty())
 }
 
 pub fn pe_version(path: &Path) -> Option<String> {
@@ -1977,7 +2161,8 @@ pub fn pe_version(path: &Path) -> Option<String> {
     };
     let path = to_wide(path.to_str()?);
     unsafe {
-        let size = GetFileVersionInfoSizeW(path.as_ptr(), ptr::null_mut());
+        let mut dummy: u32 = 0;
+        let size = GetFileVersionInfoSizeW(path.as_ptr(), &mut dummy);
         if size == 0 || size > 4 * 1024 * 1024 {
             return None;
         }
@@ -1998,27 +2183,69 @@ pub fn pe_version(path: &Path) -> Option<String> {
 
 /// Match the registered installation directory, never a display-name substring.
 pub fn winget_identity(dir: &Path) -> Option<String> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS};
+    use windows_sys::Win32::System::Registry::KEY_WOW64_32KEY;
     let base = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
     let wide = to_wide(base);
-    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+    let target = dir.to_string_lossy();
+    let target = target.trim().trim_end_matches('\\');
+    for (root, sam_extra) in [
+        (HKEY_CURRENT_USER, 0u32),
+        (HKEY_LOCAL_MACHINE, 0u32),
+        (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY),
+    ] {
         unsafe {
             let mut key = ptr::null_mut();
-            if RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            if RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ | sam_extra, &mut key) != 0 {
                 continue;
             }
             let mut result = None;
             for i in 0.. {
-                let mut buf = [0u16; 256];
+                let mut buf = [0u16; 512];
                 let mut len = buf.len() as u32;
-                if RegEnumKeyExW(key, i, buf.as_mut_ptr(), &mut len, ptr::null_mut(),
-                    ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) != 0 {
+                let rc = RegEnumKeyExW(
+                    key,
+                    i,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                if rc == ERROR_NO_MORE_ITEMS {
                     break;
                 }
-                let sub = format!(r"{base}\{}", String::from_utf16_lossy(&buf[..len as usize]));
-                if let Some(id) = read_reg_named_str(root, &sub, Some("WinGetPackageIdentifier")) {
-                    if read_reg_named_str(root, &sub, Some("InstallLocation")).is_some_and(|s| {
-                        s.trim_end_matches('\\').eq_ignore_ascii_case(&dir.to_string_lossy())
-                    }) {
+                if rc == ERROR_MORE_DATA {
+                    continue;
+                }
+                if rc != 0 {
+                    break;
+                }
+                let Ok(sub_name) = String::from_utf16(&buf[..len as usize]) else {
+                    continue;
+                };
+                let sub = format!(r"{base}\{sub_name}");
+                if let Some(id) = read_reg_named_str_expanded_sam(
+                    root,
+                    &sub,
+                    Some("WinGetPackageIdentifier"),
+                    sam_extra,
+                ) {
+                    let id = id.trim_matches('"').to_string();
+                    if !id.is_empty()
+                        && read_reg_named_str_expanded_sam(
+                            root,
+                            &sub,
+                            Some("InstallLocation"),
+                            sam_extra,
+                        )
+                        .is_some_and(|s| {
+                            s.trim_matches('"')
+                                .trim_end_matches('\\')
+                                .eq_ignore_ascii_case(target)
+                        })
+                    {
                         result = Some(id);
                         break;
                     }
@@ -2084,21 +2311,28 @@ fn uninstall_entry_matches_dir(
 }
 
 /// Checks whether `dir` is registered as an official installation directory under Windows
-/// Uninstall registry keys (`InstallLocation` or `UninstallString` executable parent).
+/// Uninstall registry keys (`InstallLocation` or `UninstallString` executable parent),
+/// scanning HKCU, HKLM (64-bit), and HKLM WOW6432Node (32-bit).
 pub fn is_registered_uninstall_dir(dir: &Path) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS};
+    use windows_sys::Win32::System::Registry::KEY_WOW64_32KEY;
     let base = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
     let wide = to_wide(base);
-    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+    for (root, sam_extra) in [
+        (HKEY_CURRENT_USER, 0u32),
+        (HKEY_LOCAL_MACHINE, 0u32),
+        (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY),
+    ] {
         unsafe {
             let mut key = ptr::null_mut();
-            if RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            if RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ | sam_extra, &mut key) != 0 {
                 continue;
             }
             let mut matched = false;
             for i in 0.. {
-                let mut buf = [0u16; 256];
+                let mut buf = [0u16; 512];
                 let mut len = buf.len() as u32;
-                if RegEnumKeyExW(
+                let rc = RegEnumKeyExW(
                     key,
                     i,
                     buf.as_mut_ptr(),
@@ -2107,13 +2341,32 @@ pub fn is_registered_uninstall_dir(dir: &Path) -> bool {
                     ptr::null_mut(),
                     ptr::null_mut(),
                     ptr::null_mut(),
-                ) != 0
-                {
+                );
+                if rc == ERROR_NO_MORE_ITEMS {
                     break;
                 }
-                let sub = format!(r"{base}\{}", String::from_utf16_lossy(&buf[..len as usize]));
-                let loc = read_reg_named_str_raw(root, &sub, Some("InstallLocation"));
-                let unins = read_reg_named_str_raw(root, &sub, Some("UninstallString"));
+                if rc == ERROR_MORE_DATA {
+                    continue;
+                }
+                if rc != 0 {
+                    break;
+                }
+                let Ok(sub_name) = String::from_utf16(&buf[..len as usize]) else {
+                    continue;
+                };
+                let sub = format!(r"{base}\{sub_name}");
+                let loc = read_reg_named_str_expanded_sam(
+                    root,
+                    &sub,
+                    Some("InstallLocation"),
+                    sam_extra,
+                );
+                let unins = read_reg_named_str_expanded_sam(
+                    root,
+                    &sub,
+                    Some("UninstallString"),
+                    sam_extra,
+                );
                 if uninstall_entry_matches_dir(loc.as_deref(), unins.as_deref(), dir) {
                     matched = true;
                     break;
@@ -2233,5 +2486,47 @@ mod tests {
         assert_eq!(quote_win_arg("Profile 16"), "\"Profile 16\"");
         assert_eq!(quote_win_arg(r#"a"b\"#), r#""a\"b\\""#);
         assert!(run_elevated_self(&["bad\0arg".to_string()]).is_err());
+    }
+
+    #[test]
+    fn test_extract_node_entry_script_skips_flags_and_handles_eval() {
+        let os = |items: &[&str]| -> Vec<std::ffi::OsString> {
+            items.iter().map(std::ffi::OsString::from).collect()
+        };
+        assert_eq!(
+            extract_node_entry_script_from_argv(&os(&[
+                "node.exe",
+                "--max-old-space-size=4096",
+                "-r",
+                "preload.js",
+                "--import",
+                "loader.mjs",
+                r"E:\Env\nodejs\node_modules\@openai\codex\bin\codex.js",
+                "--help",
+            ])),
+            PathBuf::from(r"E:\Env\nodejs\node_modules\@openai\codex\bin\codex.js")
+        );
+        assert_eq!(
+            extract_node_entry_script_from_argv(&os(&[
+                "node.exe",
+                "--",
+                r"E:\Env\nodejs\node_modules\@openai\codex\bin\codex.js",
+            ])),
+            PathBuf::from(r"E:\Env\nodejs\node_modules\@openai\codex\bin\codex.js")
+        );
+        assert_eq!(
+            extract_node_entry_script_from_argv(&os(&["node.exe", "-e", "console.log(1)"])),
+            PathBuf::new()
+        );
+        assert_eq!(
+            extract_node_entry_script_from_argv(&os(&["node.exe", "--print=1+1"])),
+            PathBuf::new()
+        );
+        if let Ok(sr) = std::env::var("SystemRoot") {
+            assert_eq!(
+                expand_reg_env_vars(r"%SystemRoot%\System32"),
+                format!(r"{sr}\System32")
+            );
+        }
     }
 }

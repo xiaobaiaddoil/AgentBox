@@ -441,6 +441,15 @@ pub fn get_target_spec(target_id: &str) -> Option<&'static LaunchTargetSpec> {
     None
 }
 
+pub fn preset_id_for_target(target_id: &str) -> Option<&'static str> {
+    BUILTIN_PRESETS.iter().find_map(|p| {
+        p.targets
+            .iter()
+            .any(|t| t.id.eq_ignore_ascii_case(target_id))
+            .then_some(p.id)
+    })
+}
+
 /// Checks whether `p` is a launchable file, including WindowsApps App Execution Aliases
 /// (`IO_REPARSE_TAG_APPEXECLINK`) whose `metadata()` follow returns an error despite being executable.
 pub fn is_launchable_file(p: &Path) -> bool {
@@ -573,10 +582,45 @@ fn format_plan_badge(raw_plan: &str) -> Option<String> {
     Some(badge)
 }
 
+fn non_empty_str_field(obj: &serde_json::Value, key: &str) -> bool {
+    obj.get(key)
+        .and_then(|x| x.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Checks whether `.codex\auth.json` text contains actual OpenAI/Codex credentials
+/// (non-empty OAuth tokens or `OPENAI_API_KEY`), rejecting placeholder objects such as
+/// `{}` or `{"status":"initializing"}`.
+pub fn has_valid_codex_auth_credentials(raw: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
+    else {
+        return false;
+    };
+    if !v.is_object() {
+        return false;
+    }
+    if non_empty_str_field(&v, "OPENAI_API_KEY") || non_empty_str_field(&v, "id_token") {
+        return true;
+    }
+    if let Some(tokens) = v.get("tokens").filter(|t| t.is_object()) {
+        if non_empty_str_field(tokens, "id_token")
+            || non_empty_str_field(tokens, "access_token")
+            || non_empty_str_field(tokens, "refresh_token")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Read-only parser for `.codex\auth.json` that extracts ONLY human-readable identity metadata
 /// (email & subscription tier from the JWT `id_token` payload). Never returns tokens or API keys.
 pub fn probe_codex_auth_json_display(raw: &str) -> Option<String> {
     let v = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')).ok()?;
+    if !v.is_object() {
+        return None;
+    }
     let id_token = v
         .get("tokens")
         .and_then(|t| t.get("id_token"))
@@ -626,15 +670,17 @@ pub fn probe_codex_auth_json_display(raw: &str) -> Option<String> {
         }
     }
 
-    if v.get("OPENAI_API_KEY")
-        .and_then(|x| x.as_str())
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
-    {
+    if non_empty_str_field(&v, "OPENAI_API_KEY") {
         return Some("API Key 认证".to_string());
     }
 
-    if v.is_object() {
+    if id_token.is_some()
+        || v.get("tokens").is_some_and(|t| {
+            t.is_object()
+                && (non_empty_str_field(t, "access_token")
+                    || non_empty_str_field(t, "refresh_token"))
+        })
+    {
         return Some("已配置认证".to_string());
     }
     None
@@ -714,10 +760,7 @@ pub fn probe_preset_account(preset_id: &str, user_root: &Path) -> Option<String>
             if raw.trim().is_empty() {
                 return None;
             }
-            if let Some(display) = probe_codex_auth_json_display(&raw) {
-                return Some(display);
-            }
-            Some("已配置认证".to_string())
+            probe_codex_auth_json_display(&raw)
         }
         "windsurf" => {
             let p = user_root.join(r"AppData\Roaming\Windsurf\User\globalStorage\storage.json");

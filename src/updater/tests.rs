@@ -429,11 +429,15 @@ fn batch(f: &Fake) -> Batch {
 }
 #[test]
 fn missing_builtins_can_check_and_download_but_never_deploy() {
-    let mut cfg: AppConfig = serde_json::from_value(json!({
+    let tmp = winapi::unique_temp_path(&std::env::temp_dir().join("agentbox-missing-builtins"));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg: AppConfig = serde_json::from_value(json!({
+        "userHome": tmp.to_string_lossy(),
         "customUpdaterItems":[{"id":"sample","package":"test"}]
     }))
     .unwrap();
-    cfg.custom_updater_items[0].confirm_trust().unwrap();
+    cfg.confirm_custom_updater_trust_with_guard(false, 0)
+        .unwrap();
     let mut b = Batch::freeze(
         &cfg,
         &[
@@ -468,6 +472,7 @@ fn missing_builtins_can_check_and_download_but_never_deploy() {
         assert_eq!(e.status(), &Status::Missing);
         assert!(e.release().is_none() && e.artifact().is_none());
     }
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 #[test]
 fn partial_failure_serial_install_and_rule_history() {
@@ -634,6 +639,10 @@ fn node_requires_exact_package_script() {
         &l,
         Path::new("e:/Env/nodejs/node_modules/@openai/codex/bin/codex.js")
     ));
+    assert!(node_matches(
+        &l,
+        Path::new(r"E:\Env\nodejs\\node_modules\@openai\codex\bin\codex.js")
+    ));
     for path in [
         r"E:\Other\codex.js",
         r".\bin\codex.js",
@@ -716,20 +725,31 @@ fn clean_duplicate_copies_enforces_official_keep_running_guard_and_reprobe() {
     let cancel = AtomicBool::new(false);
 
     // 1. Refuses deleting official canonical copy.
+    let freeze = |copy: &LocalInstall, keep: Vec<LocalInstall>| CleanPlan {
+        remove: vec![FrozenCleanCopy {
+            exe_path: copy.exe_path.clone(),
+            install_dir: copy.install_dir.clone(),
+            version: copy.version.clone(),
+            kind: copy.kind.clone(),
+            scope: copy.scope,
+            method: CleanupMethod::DeletePortableFile,
+        }],
+        keep,
+    };
     let err = clean_duplicate_copies_with(
         &cfg,
         "agy_cli",
-        std::slice::from_ref(&official.exe_path),
+        &freeze(&official, vec![legacy.clone()]),
         &cancel,
         |_| Ok(Detection::Conflict(vec![official.clone(), legacy.clone()])),
         diag_fn,
         |_| Ok(vec![]),
-        |_, _, _| unreachable!(),
+        |_, _, _, _| unreachable!(),
     )
     .unwrap_err();
     assert!(err.contains("官方标准保留副本"), "{err}");
 
-    // 2. Refuses deleting all copies (even when neither is canonical).
+    // 2. Refuses deleting all copies (empty keep or ManualReview).
     let extra_a = LocalInstall {
         exe_path: PathBuf::from(r"C:\Temp\a\agy.exe"),
         install_dir: PathBuf::from(r"C:\Temp\a"),
@@ -744,18 +764,70 @@ fn clean_duplicate_copies_enforces_official_keep_running_guard_and_reprobe() {
         kind: InstallKind::Portable,
         scope: InstallScope::User,
     };
+    let all_plan = CleanPlan {
+        remove: vec![
+            FrozenCleanCopy {
+                exe_path: extra_a.exe_path.clone(),
+                install_dir: extra_a.install_dir.clone(),
+                version: extra_a.version.clone(),
+                kind: extra_a.kind.clone(),
+                scope: extra_a.scope,
+                method: CleanupMethod::DeletePortableFile,
+            },
+            FrozenCleanCopy {
+                exe_path: extra_b.exe_path.clone(),
+                install_dir: extra_b.install_dir.clone(),
+                version: extra_b.version.clone(),
+                kind: extra_b.kind.clone(),
+                scope: extra_b.scope,
+                method: CleanupMethod::DeletePortableFile,
+            },
+        ],
+        keep: vec![],
+    };
     let err = clean_duplicate_copies_with(
         &cfg,
         "agy_cli",
-        &[extra_a.exe_path.clone(), extra_b.exe_path.clone()],
+        &all_plan,
         &cancel,
         |_| Ok(Detection::Conflict(vec![extra_a.clone(), extra_b.clone()])),
         diag_fn,
         |_| Ok(vec![]),
-        |_, _, _| unreachable!(),
+        |_, _, _, _| unreachable!(),
     )
     .unwrap_err();
     assert!(err.contains("至少必须保留 1 份"), "{err}");
+
+    // 2b. Refuses ManualReview copy (when no official canonical copy exists) AND aborts on version drift.
+    let err = clean_duplicate_copies_with(
+        &cfg,
+        "agy_cli",
+        &freeze(&extra_a, vec![extra_b.clone()]),
+        &cancel,
+        |_| Ok(Detection::Conflict(vec![extra_a.clone(), extra_b.clone()])),
+        diag_fn,
+        |_| Ok(vec![]),
+        |_, _, _, _| unreachable!(),
+    )
+    .unwrap_err();
+    assert!(err.contains("需人工核对"), "{err}");
+
+    let drifted_legacy = LocalInstall {
+        version: "1.5.25".into(),
+        ..legacy.clone()
+    };
+    let err = clean_duplicate_copies_with(
+        &cfg,
+        "agy_cli",
+        &freeze(&legacy, vec![official.clone()]),
+        &cancel,
+        |_| Ok(Detection::Conflict(vec![official.clone(), drifted_legacy.clone()])),
+        diag_fn,
+        |_| Ok(vec![]),
+        |_, _, _, _| unreachable!(),
+    )
+    .unwrap_err();
+    assert!(err.contains("已变化"), "{err}");
 
     // 3. Refuses when target duplicate is currently running.
     let running_conflict = Conflict {
@@ -769,12 +841,12 @@ fn clean_duplicate_copies_enforces_official_keep_running_guard_and_reprobe() {
     let err = clean_duplicate_copies_with(
         &cfg,
         "agy_cli",
-        std::slice::from_ref(&legacy.exe_path),
+        &freeze(&legacy, vec![official.clone()]),
         &cancel,
         |_| Ok(Detection::Conflict(vec![official.clone(), legacy.clone()])),
         diag_fn,
         |_| Ok(vec![running_conflict.clone()]),
-        |_, _, _| unreachable!(),
+        |_, _, _, _| unreachable!(),
     )
     .unwrap_err();
     assert!(err.contains("正在运行中") && err.contains("999"), "{err}");
@@ -785,7 +857,7 @@ fn clean_duplicate_copies_enforces_official_keep_running_guard_and_reprobe() {
     let outcome = clean_duplicate_copies_with(
         &cfg,
         "agy_cli",
-        std::slice::from_ref(&legacy.exe_path),
+        &freeze(&legacy, vec![official.clone()]),
         &cancel,
         |_| {
             calls += 1;
@@ -797,7 +869,7 @@ fn clean_duplicate_copies_enforces_official_keep_running_guard_and_reprobe() {
         },
         diag_fn,
         |_| Ok(vec![]),
-        |copy, method, _| {
+        |_, copy, method, _| {
             assert_eq!(*method, CleanupMethod::DeletePortableFile);
             cleaned.push(copy.exe_path.clone());
             Ok(())

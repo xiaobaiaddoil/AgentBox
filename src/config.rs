@@ -38,13 +38,30 @@ impl CustomUpdaterItem {
     pub fn raw(&self) -> &serde_json::Value {
         &self.raw
     }
+}
 
-    pub fn confirm_trust(&mut self) -> Result<(), String> {
-        let spec = self.parsed.as_mut().map_err(|e| e.clone())?;
-        let fingerprint = spec.fingerprint()?;
-        self.raw["trustedFingerprint"] = fingerprint.clone().into();
-        spec.trusted_fingerprint = Some(fingerprint);
-        Ok(())
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdaterTrustStore {
+    #[serde(default)]
+    trusted_fingerprints: HashMap<String, String>,
+}
+
+fn normalize_abs_config_path(path: &Path) -> Option<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let s = abs
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
     }
 }
 
@@ -198,6 +215,10 @@ pub struct AppConfig {
     /// Verified backup path created when corrupt config.json was loaded (if any).
     #[serde(skip)]
     pub load_backup_path: Option<PathBuf>,
+
+    /// Active config.json path used when generating exact host ReadFilePath protection rules.
+    #[serde(skip)]
+    pub config_file_path: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -327,6 +348,7 @@ impl Default for AppConfig {
             managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
+            config_file_path: None,
         }
     }
 }
@@ -415,6 +437,7 @@ impl AppConfig {
         if cfg.enabled_agents.is_empty() {
             cfg.enabled_agents.push("antigravity".to_string());
         }
+        cfg.config_file_path = normalize_abs_config_path(path);
         cfg
     }
 
@@ -435,6 +458,7 @@ impl AppConfig {
         };
         let fresh = Self {
             managed_boxes: Some(Vec::new()),
+            config_file_path: normalize_abs_config_path(path),
             ..Self::default()
         };
         fresh.save(path)?;
@@ -593,6 +617,133 @@ impl AppConfig {
 
     pub fn codex_auth_profiles_dir(&self) -> PathBuf {
         Path::new(&self.user_home).join(r"AppData\Local\AgentBox\codex_auth_profiles")
+    }
+
+    /// Host-only trust store for user-confirmed custom updater fingerprints.
+    /// Protected from sandbox access via `ClosedFilePath=%LocalAppData%\AgentBox\updater_trust.json*`.
+    pub fn updater_trust_path(&self) -> PathBuf {
+        Path::new(&self.user_home).join(r"AppData\Local\AgentBox\updater_trust.json")
+    }
+
+    pub fn load_updater_trust_map(&self) -> HashMap<String, String> {
+        if self.user_home.trim().is_empty() {
+            return HashMap::new();
+        }
+        let path = self.updater_trust_path();
+        if crate::sandboxie::path_has_any_reparse_point_from_root(&path) {
+            return HashMap::new();
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return HashMap::new();
+        };
+        let Ok(store) = serde_json::from_str::<UpdaterTrustStore>(raw.trim_start_matches('\u{feff}'))
+        else {
+            return HashMap::new();
+        };
+        store
+            .trusted_fingerprints
+            .into_iter()
+            .filter(|(id, fp)| {
+                !id.trim().is_empty()
+                    && fp.len() == 64
+                    && fp.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .collect()
+    }
+
+    fn save_updater_trust_map(&self, map: &HashMap<String, String>) -> Result<(), String> {
+        if self.user_home.trim().is_empty() {
+            return Err("用户目录为空，无法保存更新器信任记录。".into());
+        }
+        let path = self.updater_trust_path();
+        if crate::sandboxie::path_has_any_reparse_point_from_root(&path) {
+            return Err(format!(
+                "安全拦截：更新器信任文件路径含重解析点 ({})",
+                path.display()
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("创建更新器信任目录失败 ({}): {e}", parent.display()))?;
+        }
+        if crate::sandboxie::path_has_any_reparse_point_from_root(&path) {
+            return Err(format!(
+                "安全拦截：更新器信任目录含重解析点 ({})",
+                path.display()
+            ));
+        }
+        let store = UpdaterTrustStore {
+            trusted_fingerprints: map.clone(),
+        };
+        let json = serde_json::to_string_pretty(&store)
+            .map_err(|e| format!("序列化 updater_trust.json 失败: {e}"))?;
+        let (tmp_path, mut f) = winapi::create_unique_temp_file(&path)
+            .map_err(|e| format!("创建临时信任文件失败: {e}"))?;
+        if let Err(e) = f.write_all(json.as_bytes()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("写入临时信任文件失败: {e}"));
+        }
+        let _ = f.sync_all();
+        drop(f);
+        if let Err(e) = winapi::atomic_replace_file(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("保存 updater_trust.json 失败: {e}"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn confirm_custom_updater_trust_with_guard(
+        &self,
+        in_sandbox: bool,
+        index: usize,
+    ) -> Result<(), String> {
+        if in_sandbox {
+            return Err("安全保护：沙盒内禁止写入更新器信任记录，请在宿主机确认。".into());
+        }
+        let item = self
+            .custom_updater_items
+            .get(index)
+            .ok_or_else(|| "自定义条目索引无效。".to_string())?;
+        let spec = item.parsed.as_ref().map_err(|e| e.clone())?;
+        let fp = spec.fingerprint()?;
+        let path = self.updater_trust_path();
+        if crate::sandboxie::path_has_any_reparse_point_from_root(&path) {
+            return Err(format!(
+                "安全拦截：更新器信任文件路径含重解析点 ({})",
+                path.display()
+            ));
+        }
+        let mut map = match fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str::<UpdaterTrustStore>(raw.trim_start_matches('\u{feff}'))
+                .map_err(|e| format!("updater_trust.json 已损坏，拒绝覆盖：{e}"))?
+                .trusted_fingerprints,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => return Err(format!("读取 updater_trust.json 失败：{e}")),
+        };
+        map.insert(spec.id.clone(), fp);
+        self.save_updater_trust_map(&map)
+    }
+
+    pub(crate) fn revoke_custom_updater_trust_with_guard(&self, in_sandbox: bool, id: &str) {
+        if in_sandbox || self.user_home.trim().is_empty() {
+            return;
+        }
+        let path = self.updater_trust_path();
+        if crate::sandboxie::path_has_any_reparse_point_from_root(&path) {
+            return;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(mut store) =
+            serde_json::from_str::<UpdaterTrustStore>(raw.trim_start_matches('\u{feff}'))
+        else {
+            return;
+        };
+        if store.trusted_fingerprints.remove(id).is_some() {
+            let _ = self.save_updater_trust_map(&store.trusted_fingerprints);
+        }
     }
 
     pub fn get_box_codex_auth_profile(&self, box_name: &str) -> Option<&str> {
@@ -955,16 +1106,39 @@ mod updater_tests {
 
     #[test]
     fn trust_is_bound_to_item_contents() {
-        let mut cfg: AppConfig = serde_json::from_value(json!({
+        let tmp = winapi::unique_temp_path(&std::env::temp_dir().join("agentbox-trust-test"));
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg: AppConfig = serde_json::from_value(json!({
+            "userHome": tmp.to_string_lossy(),
             "customUpdaterItems":[{"id":"sample","package":"@test/tool"}]
-        })).unwrap();
+        }))
+        .unwrap();
         let pending = |cfg: &AppConfig| UpdateCatalog::new(cfg).targets[9].needs_trust();
         assert!(pending(&cfg));
-        cfg.custom_updater_items[0].confirm_trust().unwrap();
+
+        // Legacy/planted trustedFingerprint in config.json alone must NEVER grant trust!
+        let fp = cfg.custom_updater_items[0]
+            .parsed
+            .as_ref()
+            .unwrap()
+            .fingerprint()
+            .unwrap();
+        let planted: AppConfig = serde_json::from_value(json!({
+            "userHome": tmp.to_string_lossy(),
+            "customUpdaterItems":[{"id":"sample","package":"@test/tool","trustedFingerprint": fp}]
+        }))
+        .unwrap();
+        assert!(pending(&planted));
+
+        // In-sandbox trust writes are blocked; host trust write binds strictly to item contents.
+        assert!(cfg.confirm_custom_updater_trust_with_guard(true, 0).is_err());
+        cfg.confirm_custom_updater_trust_with_guard(false, 0)
+            .unwrap();
         assert!(!pending(&cfg));
-        let mut saved = serde_json::to_value(cfg).unwrap();
+        let mut saved = serde_json::to_value(&cfg).unwrap();
         assert!(!pending(&serde_json::from_value(saved.clone()).unwrap()));
         saved["customUpdaterItems"][0]["package"] = json!("@test/changed");
         assert!(pending(&serde_json::from_value(saved).unwrap()));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

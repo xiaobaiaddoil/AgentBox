@@ -136,7 +136,11 @@ fn parse_cli_args_from<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
             "--progids" => out.progids = iter.next(),
             "--apply-chrome" => out.apply_chrome = true,
             "--clear-wincred" => out.clear_wincred = Some(winapi::AntigravityIsolation::Full),
-            "--isolate-ag-unified" => out.clear_wincred = Some(winapi::AntigravityIsolation::UnifiedOnly),
+            "--isolate-ag-unified" => {
+                if out.clear_wincred.is_none() {
+                    out.clear_wincred = Some(winapi::AntigravityIsolation::UnifiedOnly);
+                }
+            }
             "--clear-openai-wincred" => out.clear_openai_wincred = true,
             "--clear-openai-auth-files" => out.clear_openai_auth_files = true,
             "--launch-exe" => out.launch_exe = iter.next(),
@@ -302,21 +306,31 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let decoded_chrome = cli
-            .chrome_b64
-            .as_deref()
-            .and_then(sandboxie::decode_base64_utf8)
-            .or(cli.chrome)
-            .unwrap_or_default();
-        let decoded_profile = cli
-            .profile_b64
-            .as_deref()
-            .and_then(sandboxie::decode_base64_utf8)
-            .or(cli.profile)
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
+        let decoded_chrome = match cli.chrome_b64.as_deref() {
+            Some(b64) => match sandboxie::decode_base64_utf8(b64) {
+                Some(s) => s,
+                None => return ExitCode::from(1),
+            },
+            None => cli.chrome.unwrap_or_default(),
+        };
+        let decoded_profile = match cli.profile_b64.as_deref() {
+            Some(b64) => match sandboxie::decode_base64_utf8(b64) {
+                Some(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        return ExitCode::from(1);
+                    }
+                    Some(trimmed.to_string())
+                }
+                None => return ExitCode::from(1),
+            },
+            None => cli
+                .profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+        };
         let req = sandboxie::PrepareBoxRequest {
             apply_chrome: cli.apply_chrome,
             chrome_exe: decoded_chrome,
@@ -342,28 +356,44 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let explicit_chrome = match cli
-            .chrome_b64
-            .as_deref()
-            .and_then(sandboxie::decode_base64_utf8)
-            .or(cli.chrome)
-        {
-            Some(raw) => {
-                let trimmed = raw.trim().to_string();
-                if trimmed.is_empty() {
-                    return ExitCode::from(1);
+        let explicit_chrome = match cli.chrome_b64.as_deref() {
+            Some(b64) => match sandboxie::decode_base64_utf8(b64) {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() {
+                        return ExitCode::from(1);
+                    }
+                    Some(trimmed)
                 }
-                Some(trimmed)
-            }
-            None => None,
+                None => return ExitCode::from(1),
+            },
+            None => match cli.chrome {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() {
+                        return ExitCode::from(1);
+                    }
+                    Some(trimmed)
+                }
+                None => None,
+            },
         };
         let explicit_profile = if cli.clear_profile {
             Some(String::new())
         } else {
-            cli.profile_b64
-                .as_deref()
-                .and_then(sandboxie::decode_base64_utf8)
-                .or(cli.profile)
+            match cli.profile_b64.as_deref() {
+                Some(b64) => match sandboxie::decode_base64_utf8(b64) {
+                    Some(raw) => {
+                        let trimmed = raw.trim().to_string();
+                        if trimmed.is_empty() {
+                            return ExitCode::from(1);
+                        }
+                        Some(trimmed)
+                    }
+                    None => return ExitCode::from(1),
+                },
+                None => cli.profile,
+            }
         };
         if let (Some(chrome), Some(raw_profile)) = (&explicit_chrome, &explicit_profile) {
             let profile = Some(raw_profile.trim()).filter(|s| !s.is_empty());
@@ -389,6 +419,10 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::from(1),
         };
+    }
+
+    if winapi::is_in_sandbox() {
+        return ExitCode::from(1);
     }
 
     if winapi::is_admin() {
@@ -665,6 +699,12 @@ mod tests {
         assert_eq!(parsed.clear_wincred, Some(winapi::AntigravityIsolation::Full));
         let upgrade = parse_cli_args_from(["--isolate-ag-unified".to_string()]);
         assert_eq!(upgrade.clear_wincred, Some(winapi::AntigravityIsolation::UnifiedOnly));
+        // --isolate-ag-unified must never downgrade an already-requested Full isolation
+        let no_downgrade = parse_cli_args_from([
+            "--clear-wincred".to_string(),
+            "--isolate-ag-unified".to_string(),
+        ]);
+        assert_eq!(no_downgrade.clear_wincred, Some(winapi::AntigravityIsolation::Full));
         assert!(parsed.clear_openai_wincred);
         assert!(parsed.clear_openai_auth_files);
         assert_eq!(
