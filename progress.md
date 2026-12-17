@@ -1215,3 +1215,45 @@
 - 改动文件清单：
   - `progress.md`：追加 `af09a78` 合入 `main` 记录。
 - 回滚方式：在 `main` 执行 `git revert -m 1 af09a78` 可完整回退本次合并（原分支 `fix/updater-npm-hardlink` 保留未删除）。
+
+## 2026-12-17 - Task: 修复全盘直通下 Antigravity 欢迎页无法保存
+
+### What was done
+- 在 `codex/fix-antigravity-atomic-save` 上保留盘符直通和原有文件隔离，增加仅匹配 Antigravity 状态父目录的规则，让沙盒可以原子替换状态和摘要文件。
+- 旧配置缺少规则时提示同步，关闭全盘直通或停用预设后同步清理规则。未替换主工作区程序，未合并或发布。
+
+### Testing
+- 回归测试先在旧代码上因缺少精确规则失败，修复后 `cargo test --offline --quiet` 通过 181 项。覆盖旧配置检测、同步、预检、共享子路径和开关回退。
+- `cargo build --release --offline --locked --quiet` 通过。`cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings` 通过。相对 main 审查未发现阻断项。
+- Sandboxie-Plus 1.19.1 单盒对照保留 C 盘直通。原配置下测试临时文件落盒后首次替换失败。仅加一条精确父目录规则后，状态和摘要测试文件首次创建、再次替换均成功且仅落盒，presence 与宿主机临时目录测试文件仍落宿主机。已清理测试标记。
+- Antigravity 2.41.2 在该规则下重新启动，已完成引导的账号直接进入主界面，摘要更新，状态及摘要重命名错误均为 0。仍有 play.googleapis.com 解析报错。首次 Continue 在前次关闭 C 盘直通的对照中已通过，本轮未重置账号重复引导。未进行多账号同时登录测试。
+- 实机临时修改的 Sandboxie.ini 已恢复、重载并与原备份逐字节核对，宿主机状态文件哈希未变。
+
+### Notes
+- `src/sandboxie.rs` 增加精确目录规则、启动检查、规则清理及回归测试。
+- `docs/ARCHITECTURE_AND_GUIDE.md` 补充规则范围、升级同步与实机验收方法。
+- `.agents/memory/notes/2026-12-17-sandbox-full-host-access.md` 追加文件通配与父目录匹配的区别。
+- `.agents/memory/INDEX.md` 增加更正记录入口。
+- `progress.md` 追加本轮验证与回滚记录。
+- 回滚点为本地 main 的 `9ede05d`。仅需撤销本次提交时执行 `git revert <本次修复提交号>`。实机测试配置已回滚，无需另外恢复。
+
+## 2026-12-17 - Task: 将 Antigravity 保存修复迁入 E:\Projects\AgentBox
+
+### What was done
+- 将修复分支 `codex/fix-antigravity-atomic-save` 的 `831b4ce` 无冲突合入本地 `main`，将该分支的 Release 程序迁至项目根目录。保留原配置、用户未提交的规范修改和原工作树。
+- 仅迁移项目与程序，未同步外部沙盒配置、推送或发布。新版启用时需同步配置并重新启动相关沙盒。
+
+### Testing
+- 合并暂存树在追加本记录前与 `831b4ce` 完全一致。目标目录运行 `cargo test --offline --locked --quiet` 通过 181 项，`cargo build --release --locked --offline --quiet` 成功。
+- 根目录程序和源工作树的 Release 产物逐字节一致，SHA-256 为 `25e58e588b9b86850fedcdcd4ffbe0fc22c8e802daa6cd080c52ca97ec795ada`。E 盘另行复编的产物哈希不同，保留在 target 下，未用于替换根目录程序。
+- 核对旧程序备份与迁移前文件一致，AGENTS.md 和 config.json 的 SHA-256 均保持原值。
+
+### Notes
+- `src/sandboxie.rs` 合入精确父目录规则、启动检查、规则清理和回归测试。
+- `docs/ARCHITECTURE_AND_GUIDE.md` 合入旧配置升级及验证说明。
+- `.agents/memory/INDEX.md` 合入状态保存更正记录入口。
+- `.agents/memory/notes/2026-12-17-sandbox-full-host-access.md` 合入父目录规则说明。
+- `progress.md` 合入修复记录并追加本次迁移结果。
+- `AgentBox.exe` 使用修复分支构建的程序，未纳入 Git。
+- `AgentBox.old.20261217-133528.exe` 是原程序的本地备份，未纳入 Git。
+- 源码回滚点为 `9ede05d`，可用 `git revert -m 1 <本次合并提交号>`。程序回滚时退出 AgentBox，在项目根目录执行 `cp -p AgentBox.old.20261217-133528.exe AgentBox.exe`。

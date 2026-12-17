@@ -31,3 +31,9 @@
   2. 所有会被原子重命名的隔离文件（如 `.gemini\antigravity-unified-session*`、`agyhub_summaries_proto.pb*`、`antigravity_state.pbtxt*`、`models_cache.json*` 等）统一使用 `*` 通配并在同步时通过 `stale_managed_rule_keys_with_ini` 自动淘汰旧精确规则；
   3. Antigravity 与 GPT 共享统一的 Fail-Closed 预检（核验 `SbiePst.dat*`、Credentials/Vault、预设核心 `WriteFilePath`、无 `OpenCredentials`/`OpenProtectedStorage`/`NoSecurityIsolation`/冲突 `OpenIpcPath`/冲突 `OpenKeyPath`），仅在规则全部完整同步到 `[box_name]` 后放行无进程前缀裸盘符根 `OpenPipePath=X:\`；
   4. 新盒执行全量 WinCred 隔断（含 `gemini:antigravity-unified`），已有旧盒执行 `UnifiedOnly` 增量隔断以保护原 `gemini:antigravity`；凭据隔断或已绑定 Chrome Profile 写入失败时 `prepare_box_with_guard` 直接中止启动，绝不继续拉起目标进程。
+
+## 2026-12-17 更正 · Antigravity 状态文件原子替换
+
+补充上文第 2 条。文件通配规则能隔离临时文件和目标文件，但全盘直通时还要隔离重命名使用的父目录句柄。Sandboxie-Plus 1.19.1 的 [File_RenameFile](https://github.com/sandboxie-plus/Sandboxie/blob/v1.19.1/Sandboxie/core/dll/file.c#L8348-L8366) 会打开目标父目录。[路径解析](https://github.com/sandboxie-plus/Sandboxie/blob/v1.19.1/Sandboxie/core/drv/process_util.c#L661-L672) 中的前导 `|` 禁止追加通配符。
+
+全盘直通并启用 Antigravity 时保留 `WriteFilePath=|<用户目录>\.gemini\antigravity` 和原有文件通配规则。移除 `|` 会扩大隔离范围，影响共享会话与跨窗口锁。校验规则变更时同时覆盖沙盒内原子替换和共享子路径的实际落点。

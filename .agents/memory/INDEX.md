@@ -16,3 +16,4 @@
 - [2026-12-16 - 彻底移除代理功能与 Less-is-More 三标签页极简 UI 重构](./notes/2026-12-16-no-proxy-less-is-more-ui.md)：全链路去除本地中继与宿主机代理回退（兼容旧 `config.json`），将 UI 收敛为「工作台 / 账号 / 管理」三标签页并保持全部 P0 安全与状态机不变量。
 - [2026-12-17 - 沙盒全盘直通宿主机目录与原生用户令牌（Full Host Access）](./notes/2026-12-17-sandbox-full-host-access.md)：默认开启 `fullHostAccess`，以全盘 `OpenPipePath=A:\..Z:\` + `\Device\Mup\*` + `DontOpenForBoxed=n` + `BlockNetworkFiles=n` + `OriginalToken=y` 实现开发无阻，同时以跨盒 `ClosedFilePath`、OS Vault/Updater `WriteFilePath`、`Sandboxie.ini` `ReadFilePath` 与精化 GPT Fail-Closed 预检守住多账号隔离边界。
 - [2026-12-17 - 本机 AI Agent 程序更新中心架构与安全边界](./notes/2026-12-17-agent-updater.md)：新增第四标签页「更新」与零新增第三方 crate 的原生 WinHTTP/BCrypt/WinTrust 更新引擎，确立 9 项内置目录、生效副本探测、精确冲突关闭、独立状态机互锁与自定义条目逐条容错约定。
+- [2026-12-17 - 更正全盘直通下的 Antigravity 状态保存](./notes/2026-12-17-sandbox-full-host-access.md)：保留文件通配隔离，精确匹配重命名所需的父目录，维持会话和锁目录共享。
