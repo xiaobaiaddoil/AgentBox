@@ -5306,6 +5306,7 @@ impl BoxManagerApp {
                     format!("已查 {checked}/{visible}")
                 };
                 ui.colored_label(TEXT_SECONDARY, summary);
+                ui.colored_label(TEXT_MUTED, "按周限额 ↓");
             });
         });
         if self.in_sandbox {
@@ -5332,12 +5333,16 @@ impl BoxManagerApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for provider in Provider::ALL {
-                    let mut group = self
+                    let mut group: Vec<_> = self
                         .quotas
                         .visible()
                         .filter(|i| i.provider == provider)
-                        .peekable();
-                    if self.quotas.filter == QuotaFilter::All && group.peek().is_some() {
+                        .collect();
+                    if group.is_empty() {
+                        continue;
+                    }
+                    group.sort_by_key(|item| quota_weekly_sort_key(item));
+                    if self.quotas.filter == QuotaFilter::All {
                         ui.colored_label(TEXT_MUTED, provider.label());
                     }
                     for item in group {
@@ -5358,17 +5363,94 @@ impl BoxManagerApp {
     }
 }
 
+fn is_weekly_bucket(bucket: &QuotaBucket) -> bool {
+    let label = bucket.label.trim().to_ascii_lowercase();
+    label.contains("周") || label.contains("7天") || label.contains("7d") || label.contains("weekly")
+}
+
+fn is_primary_weekly_group(provider: Provider, group: &str) -> bool {
+    let g = group.trim().to_ascii_lowercase();
+    match provider {
+        Provider::Antigravity => g == "gemini",
+        Provider::Codex => g == "主限额",
+        Provider::ClaudeCode => g == "claude",
+    }
+}
+
+/// Orders accounts by remaining weekly quota descending:
+/// 0 = Ready with weekly bucket, 1 = Ready without weekly bucket, 2 = Loading/Idle, 3 = Error.
+fn quota_weekly_sort_key(
+    item: &QuotaItem,
+) -> (u8, std::cmp::Reverse<i32>, std::cmp::Reverse<i32>, &str) {
+    let to_bp = |f: f32| {
+        let clamped = if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 };
+        (clamped * 10_000.0).round() as i32
+    };
+    match &item.state {
+        QuotaState::Ready(report) => {
+            let weekly: Vec<&QuotaBucket> = report
+                .buckets
+                .iter()
+                .filter(|b| is_weekly_bucket(b))
+                .collect();
+            if weekly.is_empty() {
+                let fallback = report
+                    .buckets
+                    .iter()
+                    .map(|b| to_bp(b.remaining_fraction))
+                    .min()
+                    .unwrap_or(-1);
+                (
+                    1,
+                    std::cmp::Reverse(fallback),
+                    std::cmp::Reverse(-1),
+                    item.key.as_str(),
+                )
+            } else {
+                let primary = weekly
+                    .iter()
+                    .find(|b| is_primary_weekly_group(item.provider, &b.group))
+                    .copied()
+                    .unwrap_or(weekly[0]);
+                let secondary_min = weekly
+                    .iter()
+                    .map(|b| to_bp(b.remaining_fraction))
+                    .min()
+                    .unwrap_or(0);
+                (
+                    0,
+                    std::cmp::Reverse(to_bp(primary.remaining_fraction)),
+                    std::cmp::Reverse(secondary_min),
+                    item.key.as_str(),
+                )
+            }
+        }
+        QuotaState::Loading | QuotaState::Idle => (
+            2,
+            std::cmp::Reverse(-1),
+            std::cmp::Reverse(-1),
+            item.key.as_str(),
+        ),
+        QuotaState::Error { .. } => (
+            3,
+            std::cmp::Reverse(-1),
+            std::cmp::Reverse(-1),
+            item.key.as_str(),
+        ),
+    }
+}
+
 fn quota_card(ui: &mut egui::Ui, item: &QuotaItem, now: u64, enabled: bool) -> bool {
     let mut refresh = false;
     egui::Frame::NONE
         .fill(BG_SURFACE)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(14, 10))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.spacing_mut().interact_size.y = 26.0;
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().interact_size.y = 24.0;
             let (checked, plan) = match &item.state {
                 QuotaState::Ready(r) => (Some(r.checked_at_unix), r.plan.as_deref()),
                 QuotaState::Error {
@@ -5428,9 +5510,13 @@ fn quota_card(ui: &mut egui::Ui, item: &QuotaItem, now: u64, enabled: bool) -> b
                 QuotaState::Ready(report) => {
                     if report.buckets.is_empty() {
                         ui.colored_label(TEXT_MUTED, "已连通账号，暂无可展示的限额窗口");
-                    }
-                    for bucket in &report.buckets {
-                        quota_bucket(ui, bucket, now);
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                            for bucket in &report.buckets {
+                                quota_bucket_ring(ui, bucket, now);
+                            }
+                        });
                     }
                     if let Some(note) = &report.extra_note {
                         ui.label(egui::RichText::new(note).small().color(TEXT_MUTED));
@@ -5459,8 +5545,12 @@ fn quota_card(ui: &mut egui::Ui, item: &QuotaItem, now: u64, enabled: bool) -> b
     refresh
 }
 
-fn quota_bucket(ui: &mut egui::Ui, bucket: &QuotaBucket, now: u64) {
-    let fraction = bucket.remaining_fraction.clamp(0.0, 1.0);
+fn quota_bucket_ring(ui: &mut egui::Ui, bucket: &QuotaBucket, now: u64) {
+    let fraction = if bucket.remaining_fraction.is_finite() {
+        bucket.remaining_fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let color = if fraction >= 0.40 {
         RUNNING.text
     } else if fraction >= 0.15 {
@@ -5468,38 +5558,110 @@ fn quota_bucket(ui: &mut egui::Ui, bucket: &QuotaBucket, now: u64) {
     } else {
         Color32::from_rgb(248, 113, 113)
     };
-    ui.horizontal(|ui| {
-        let width = ui.available_width();
-        ui.scope(|ui| {
-            ui.set_max_width(width * 0.4);
-            ui.add(egui::Label::new(format!("{} · {}", bucket.group, bucket.label)).wrap());
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(detail) = &bucket.detail {
-                ui.scope(|ui| {
-                    ui.set_max_width(width * 0.3);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(detail).small().color(TEXT_MUTED))
-                            .wrap(),
-                    );
-                });
-            }
-            if let Some(ts) = bucket.reset_at_unix {
-                ui.colored_label(TEXT_MUTED, quota::format_reset_countdown(ts, now as i64));
-            }
-            ui.label(
-                egui::RichText::new(quota::format_remaining_percent(fraction))
-                    .strong()
-                    .color(color),
-            );
-        });
-    });
-    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), egui::Sense::hover());
-    ui.painter().rect_filled(bar, 3, BG_RECESSED);
+    let pct_text = quota::format_remaining_percent(fraction);
+    let title = format!("{} · {}", bucket.group, bucket.label);
+    let reset_text = bucket
+        .reset_at_unix
+        .map(|ts| quota::format_reset_countdown(ts, now as i64));
+
+    let pad_x = 8.0;
+    let pad_y = 5.0;
+    let ring_size = 42.0;
+    let gap = 8.0;
+    let tile_h = ring_size + pad_y * 2.0;
+    let small_size = ui.text_style_height(&egui::TextStyle::Small).min(12.5);
+    let title_font = egui::FontId::proportional(small_size);
+    let sub_font = egui::FontId::proportional((small_size - 0.5).max(10.5));
+    let pct_font = egui::FontId::proportional(10.5);
+
+    let title_galley = ui
+        .painter()
+        .layout_no_wrap(title.clone(), title_font, TEXT_PRIMARY);
+    let reset_galley = reset_text
+        .as_deref()
+        .map(|s| ui.painter().layout_no_wrap(s.to_string(), sub_font.clone(), TEXT_MUTED));
+    let detail_galley = bucket
+        .detail
+        .as_deref()
+        .map(|s| ui.painter().layout_no_wrap(s.to_string(), sub_font, TEXT_MUTED));
+    let sub_w = match (&reset_galley, &detail_galley) {
+        (Some(r), Some(d)) => r.size().x + 6.0 + d.size().x,
+        (Some(r), None) => r.size().x,
+        (None, Some(d)) => d.size().x,
+        (None, None) => 0.0,
+    };
+    let has_sub = reset_galley.is_some() || detail_galley.is_some();
+    let text_w = title_galley.size().x.max(sub_w);
+    let tile_w = (pad_x + ring_size + gap + text_w + pad_x).min(ui.available_width().max(120.0));
+
+    let (tile_rect, resp) = ui.allocate_exact_size(vec2(tile_w, tile_h), egui::Sense::hover());
+    let painter = ui.painter_at(tile_rect);
+
+    painter.rect(
+        tile_rect,
+        CornerRadius::same(6),
+        BG_RECESSED,
+        Stroke::new(1.0, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    // Circular ring gauge
+    let center = egui::pos2(tile_rect.left() + pad_x + ring_size * 0.5, tile_rect.center().y);
+    let stroke_w = 3.8;
+    let radius = ring_size * 0.5 - stroke_w * 0.5 - 1.0;
+    painter.circle_stroke(center, radius, Stroke::new(stroke_w, BG_ELEVATED));
     if fraction > 0.0 {
-        let fill = egui::Rect::from_min_size(bar.min, vec2(bar.width() * fraction, bar.height()));
-        ui.painter().rect_filled(fill, 3, color);
+        if fraction >= 0.999 {
+            painter.circle_stroke(center, radius, Stroke::new(stroke_w, color));
+        } else {
+            let start_angle = -std::f32::consts::FRAC_PI_2;
+            let sweep = fraction * std::f32::consts::TAU;
+            let steps = ((sweep / std::f32::consts::TAU) * 40.0).ceil().max(4.0) as usize;
+            let points: Vec<egui::Pos2> = (0..=steps)
+                .map(|i| {
+                    let angle = start_angle + sweep * (i as f32 / steps as f32);
+                    center + vec2(angle.cos() * radius, angle.sin() * radius)
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, Stroke::new(stroke_w, color)));
+        }
     }
+    painter.text(center, egui::Align2::CENTER_CENTER, &pct_text, pct_font, color);
+
+    // Compact label & reset metadata beside the ring, vertically centered
+    let text_x = tile_rect.left() + pad_x + ring_size + gap;
+    let text_h = if has_sub {
+        let sub_h = reset_galley
+            .as_ref()
+            .or(detail_galley.as_ref())
+            .map(|g| g.size().y)
+            .unwrap_or(0.0);
+        title_galley.size().y + 2.0 + sub_h
+    } else {
+        title_galley.size().y
+    };
+    let text_top = tile_rect.center().y - text_h * 0.5;
+    let sub_y = text_top + title_galley.size().y + 2.0;
+    painter.galley(egui::pos2(text_x, text_top), title_galley, TEXT_PRIMARY);
+
+    let mut sub_x = text_x;
+    if let Some(g) = reset_galley {
+        let w = g.size().x;
+        painter.galley(egui::pos2(sub_x, sub_y), g, TEXT_MUTED);
+        sub_x += w + 6.0;
+    }
+    if let Some(g) = detail_galley {
+        painter.galley(egui::pos2(sub_x, sub_y), g, TEXT_MUTED);
+    }
+
+    let mut hover = format!("{title}：剩余 {pct_text}");
+    if let Some(ref reset) = reset_text {
+        hover.push_str(&format!("\n{reset}"));
+    }
+    if let Some(ref detail) = bucket.detail {
+        hover.push_str(&format!("\n{detail}"));
+    }
+    resp.on_hover_text(hover);
 }
 
 type LocalCatalog = Vec<(Target, Result<Detection, String>)>;
@@ -7585,6 +7747,7 @@ mod ui_tests {
                 "Codex (1)",
                 "Claude Code (1)",
                 "查询中 2/3",
+                "按周限额 ↓",
                 "取消",
                 "查询全部",
                 "Antigravity",
@@ -7736,6 +7899,174 @@ mod ui_tests {
         app.cancel_quota_query();
         app.drain_quota_events();
         assert_eq!(app.quotas.items[0].state, QuotaState::Idle);
+    }
+
+    #[test]
+    fn quotas_sort_by_weekly_remaining_descending_and_ring_row_fits() {
+        let now = quota::now_unix_secs();
+        let make_ag = |name: &str, gem_5h: f32, gem_week: f32, third_week: f32| QuotaItem {
+            key: AccountTarget::AntigravityBox(name.into()).stable_key(),
+            identity_fingerprint: format!("ag:{name}"),
+            provider: Provider::Antigravity,
+            target: AccountTarget::AntigravityBox(name.into()),
+            title: format!("沙盒 · {name}"),
+            subtitle: format!("{name}@example.com"),
+            bound_scopes: vec![name.into()],
+            state: QuotaState::Ready(quota::QuotaReport {
+                plan: None,
+                account_label: None,
+                buckets: vec![
+                    QuotaBucket {
+                        group: "Gemini".into(),
+                        label: "5h 窗口".into(),
+                        remaining_fraction: gem_5h,
+                        reset_at_unix: Some(now as i64 + 3600),
+                        detail: None,
+                    },
+                    QuotaBucket {
+                        group: "Gemini".into(),
+                        label: "周限额".into(),
+                        remaining_fraction: gem_week,
+                        reset_at_unix: Some(now as i64 + 86400),
+                        detail: None,
+                    },
+                    QuotaBucket {
+                        group: "Claude & GPT".into(),
+                        label: "5h 窗口".into(),
+                        remaining_fraction: 1.0,
+                        reset_at_unix: None,
+                        detail: None,
+                    },
+                    QuotaBucket {
+                        group: "Claude & GPT".into(),
+                        label: "周限额".into(),
+                        remaining_fraction: third_week,
+                        reset_at_unix: None,
+                        detail: None,
+                    },
+                ],
+                extra_note: None,
+                checked_at_unix: now,
+            }),
+        };
+        let low = make_ag("low", 0.9, 0.16, 1.0);
+        let mid_a = make_ag("mid_a", 0.5, 0.60, 0.4);
+        let mid_b = make_ag("mid_b", 0.5, 0.60, 0.9);
+        let high = make_ag("high", 0.2, 0.88, 0.5);
+        let no_weekly = QuotaItem {
+            key: AccountTarget::AntigravityBox("noweek".into()).stable_key(),
+            identity_fingerprint: "ag:noweek".into(),
+            provider: Provider::Antigravity,
+            target: AccountTarget::AntigravityBox("noweek".into()),
+            title: "沙盒 · noweek".into(),
+            subtitle: "noweek@example.com".into(),
+            bound_scopes: vec!["noweek".into()],
+            state: QuotaState::Ready(quota::QuotaReport {
+                plan: None,
+                account_label: None,
+                buckets: vec![QuotaBucket {
+                    group: "Gemini".into(),
+                    label: "5h 窗口".into(),
+                    remaining_fraction: 1.0,
+                    reset_at_unix: None,
+                    detail: None,
+                }],
+                extra_note: None,
+                checked_at_unix: now,
+            }),
+        };
+        let idle = QuotaItem {
+            key: AccountTarget::AntigravityBox("idle".into()).stable_key(),
+            identity_fingerprint: "ag:idle".into(),
+            provider: Provider::Antigravity,
+            target: AccountTarget::AntigravityBox("idle".into()),
+            title: "沙盒 · idle".into(),
+            subtitle: "idle@example.com".into(),
+            bound_scopes: vec!["idle".into()],
+            state: QuotaState::Idle,
+        };
+        let err = QuotaItem {
+            key: AccountTarget::AntigravityBox("err".into()).stable_key(),
+            identity_fingerprint: "ag:err".into(),
+            provider: Provider::Antigravity,
+            target: AccountTarget::AntigravityBox("err".into()),
+            title: "沙盒 · err".into(),
+            subtitle: "err@example.com".into(),
+            bound_scopes: vec!["err".into()],
+            state: QuotaState::Error {
+                kind: QuotaErrorKind::NotLoggedIn,
+                message: "未登录".into(),
+                checked_at_unix: now,
+            },
+        };
+
+        let mut items = [&err, &low, &idle, &mid_a, &no_weekly, &high, &mid_b];
+        items.sort_by_key(|item| quota_weekly_sort_key(item));
+        let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "ag:box:high",
+                "ag:box:mid_b",
+                "ag:box:mid_a",
+                "ag:box:low",
+                "ag:box:noweek",
+                "ag:box:idle",
+                "ag:box:err",
+            ]
+        );
+
+        // Verify 4 ring tiles fit neatly in one horizontal row at 1140x760 with zero overlap/clip.
+        let mut app = app();
+        app.active_tab = ActiveTab::Quotas;
+        app.quotas.items = vec![low, high];
+        let size = vec2(1140.0, 760.0);
+        let rows = labels(&mut app, size);
+        let high_pos = rows
+            .iter()
+            .find(|r| r.0 == "沙盒 · high")
+            .unwrap()
+            .1
+            .top();
+        let low_pos = rows
+            .iter()
+            .find(|r| r.0 == "沙盒 · low")
+            .unwrap()
+            .1
+            .top();
+        assert!(high_pos < low_pos, "expected high ({high_pos}) above low ({low_pos})");
+        for (i, (text, rect, clip)) in rows.iter().enumerate() {
+            assert!(
+                clip.expand(1.0).contains_rect(*rect),
+                "clipped {text} {rect:?} {clip:?}"
+            );
+            for (other, bounds, _) in &rows[..i] {
+                assert!(
+                    !rect.intersects(*bounds),
+                    "{text} {rect:?} overlaps {other} {bounds:?}"
+                );
+            }
+        }
+        // All 4 Gemini/Claude&GPT labels of the first card share the same row (within 1-line/2-line vertical centering delta).
+        let ring_tops: Vec<f32> = rows
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.0.as_str(),
+                    "Gemini · 5h 窗口"
+                        | "Gemini · 周限额"
+                        | "Claude & GPT · 5h 窗口"
+                        | "Claude & GPT · 周限额"
+                )
+            })
+            .take(4)
+            .map(|r| r.1.top())
+            .collect();
+        assert_eq!(ring_tops.len(), 4);
+        assert!(
+            ring_tops.iter().all(|y| (*y - ring_tops[0]).abs() < 12.0),
+            "expected all 4 rings on one row, got tops: {ring_tops:?}"
+        );
     }
 
     fn updates_app() -> BoxManagerApp {

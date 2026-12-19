@@ -1421,3 +1421,26 @@
   - `src/quota/tests.rs`：补充 Proto3 缺省 0% 与辅助输出路径/封装单测
   - `progress.md`：追加本次排错与验证记录
 - 回滚方式：在 `feature/account-quota` 上执行 `git revert HEAD` 即可撤销本次源码修复；可执行程序可将 `AgentBox.old.20261220-010746.exe` 恢复为 `AgentBox.exe`。
+
+
+## 2026-12-20 - Task: 额度页改为紧凑圆环进度样式并按周限额从大到小排序
+
+### What was done
+- 将「额度」页各限额窗口由纵向进度条行改为横向自动换行的紧凑圆环瓦片（`quota_bucket_ring`）：
+  - 采用精确尺寸分配（`allocate_exact_size`）与 `painter` 直绘（`42x42` 圆环 + 环心百分比 + 右侧标题/重置倒计时垂直居中，悬停显示完整详情），避免 `egui::horizontal_wrapped` 嵌套布局导致阶梯错位；
+  - 收紧卡片内边距与行距，1140×760 下 4 个 Antigravity 限额窗口同排显示，显著节省纵向空间。
+- 在各厂商分组内新增按周限额剩余比例**从大到小排序**（`quota_weekly_sort_key`），并在顶部汇总旁显示 `按周限额 ↓` 提示：
+  - 优先取各厂商主周限额桶（Antigravity `Gemini`、Codex `主限额`、Claude Code `Claude`），同分按该账号所有周限额最小值降序；
+  - 排序层级：`已查询（含周限额）` → `已查询（仅非周限额）` → `查询中 / 未查询` → `异常`。
+- 将 Release 产物部署至根目录 `E:\Projects\AgentBox\AgentBox.exe`（原程序备份见执行输出）。
+
+### Testing
+- `cargo test --offline --quiet`：**220 passed; 0 failed; 0 ignored**（1.53s，新增 `quotas_sort_by_weekly_remaining_descending_and_ring_row_fits` 覆盖主/次周限额降序排序、状态层级排序、4 圆环同行对齐及零重叠/零裁切断言）。
+- `cargo clippy --offline --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**退出码 0（0 errors, 0 warnings）**。
+- `cargo build --release --offline --target-dir target/release_stage`：**成功**（44.43s）。
+
+### Notes
+- 改动文件清单：
+  - `src/ui.rs`：新增 `quota_bucket_ring`、`is_weekly_bucket`、`is_primary_weekly_group`、`quota_weekly_sort_key`，收紧 `quota_card` 布局并更新/新增 UI 回归测试
+  - `progress.md`：追加本轮改动与验证记录
+- 回滚方式：在 `feature/account-quota` 上执行 `git revert HEAD` 即可撤销源码改动；可执行程序可用本次生成的 `AgentBox.old.*.exe` 恢复。
