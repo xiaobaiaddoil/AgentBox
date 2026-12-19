@@ -1310,3 +1310,35 @@
 - 改动文件清单：
   - `progress.md`：追加 `9d651f9` 合入 `main` 记录。
 - 回滚方式：在 `main` 执行 `git revert -m 1 9d651f9` 可完整回退本次合并（原分支 `fix/comprehensive-code-review` 保留未删除）；程序回退可将 `AgentBox.old.20261217-145549.exe` 恢复为 `AgentBox.exe`。
+
+
+## 2026-12-17 - Task: 按 Tier 1 + Tier 2(1, 2) 完成功能精简与沙盒/控面边界加固
+
+### What was done
+- 在独立分支 `refactor/simplify-surface-and-harden`（基线 `main` `6ea14bb`）完成批准方案 **Tier 1 + Tier 2(1, 2)** 的代码精简、配置无损迁移与安全边界加固，共净精简 Rust 源码 **3,916** 行（`src/` 下 12 个文件改动：+607 / -4,523，当前总计 27,481 行）：
+  - **Tier 1 — 废弃开关收敛、控面合并与死代码清理**：
+    - 移除「共享目录」（`projectDirs`）与「冲突目录」（`conflictDllDirs`）的 UI 卡片及持久化写入（保留一次性 `#[serde(skip_serializing)]` 反序列化迁移入 `removedProjectDirs` / `removedConflictDllDirs` 清理队列，下次同步自动从 `Sandboxie.ini` 无损清理并清除队列；同时保留 `config.rs` 中的 `detect_mactype_dll_dirs()` 在后台静默注入 MacType `ClosedFilePath`）。
+    - 将 `fullHostAccess` 与 `protectInstallDirs` 从 UI/配置开关升级为**永久内置开启**的安全不变量（旧 JSON 中的对应字段反序列化时忽略且保存时不再写回；旧 v1 `ideExe` / `agentCandidates` 延续一次性反序列化迁移）。
+    - 合并托管控面闭锁规则为统一 `AGENTBOX_LOCAL_DATA_CLOSED_RULE`（`ClosedFilePath=%LocalAppData%\AgentBox\*`），替代原先更窄的 `codex_auth_profiles\*` 与 `updater_trust.json*` 规则，并在 `stale_managed_rule_keys_with_ini` 中自动淘汰历史窄规则；同步完成后自动清空 `managedInstallDirHistory`。
+    - 移除已失效的宿主机 HKCU「修复宿主机链接用 Chrome 打开」（`ensure_chrome_url_handlers`、`ConfirmFixChromeRegistry`）；将「屏蔽/恢复 `antigravity://`」收纳并门控在 `is_agent_enabled("antigravity") || antigravity_protocol_blocked`。
+    - 清理遗留死代码与重复逻辑：删除 `clear-antigravity-wincred-in-box` / `clear-openai-wincred-in-box` / `apply-chrome-profile-in-box` CLI 子命令及 `--chrome`/`--profile`/`--clear-profile` 参数（Profile 应用统一收口至 `spawn_in_box_prepare`）、移除 `winapi.rs` 重复/废弃函数（`close_update_process`、重复的 `path_has_any_reparse_point_from_root` 委托给 `winapi::path_has_reparse_point_from_root_ex`）、移除 `should_clear_openai_wincred_on_launch` 的冗余二次检查。
+    - UI 与预设细节打磨：「工作台」仅在 Codex 启用或已有绑定时显示 Codex 绑定行、`更多 ▾` 仅在隔离区存在时显示「打开隔离区」；「账号」宿主机状态栏按已启用预设动态展示；`CODEX_TARGETS[0].process_names` 补充 `"chatgpt-desktop.exe"`。
+  - **Tier 2(1, 2) — 内置官方更新器收敛与冲突只读化**：
+    - (1) 移除自定义更新条目体系（`CustomUpdaterItem`、`CustomSpec`、`updater_trust.json` 持久化、UI `UpdateEditor` / `+ 添加`、`Status::NeedsTrust` 以及 `transport.rs` 的自定义直链 SSRF DNS 固定路径），收敛为仅维护 9 个内置官方 AI 工具。
+    - (2) 移除高风险自动多副本删除/卸载器（`CleanPlan`、`CleanupMethod`、`ConflictDiagnosis`、`diagnose_conflict*`、`clean_copy`、`is_registered_uninstall_dir`、`ConfirmCleanDuplicateCopies`），保留 Fail-Closed `Detection::Conflict` 拦截并在详情区提供只读副本路径与「打开目录」。
+  - **按约定显式保留项**：保留 `enableCdpThemeDaemon`（仅在启用 `antigravity` 时于「管理 → 运行选项」展示）及「Chrome 扩展同步」完整功能。
+- 更新 `docs/ARCHITECTURE_AND_GUIDE.md` 以反映最新模块职责、安全边界及宿主机验收清单；将本次 Release 产物部署至根目录 `E:\Projects\AgentBox\AgentBox.exe`（原程序重命名为 `AgentBox.old.20261217-205123.exe`，并清理历史未锁定的 `AgentBox.old.20261217-145549.exe`）。保留用户工作区内未提交的 `AGENTS.md` 修改未触动；未提交、未合并 `main`、未推送远端。
+
+### Testing
+- `cargo test --offline --quiet`：**173 passed; 0 failed; 0 ignored**（0.81s，涵盖更新后的配置迁移、全盘直通不变量、统一 `AGENTBOX_LOCAL_DATA_CLOSED_RULE`、旧规则淘汰与 UI 门控单测）。
+- `cargo clippy --offline --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**退出码 0（0 errors, 0 warnings）**。
+- `cargo build --release --offline --target-dir target/release_stage`：**成功**（50.77s）。
+- 根目录部署校验：`E:\Projects\AgentBox\AgentBox.exe`（`5,609,472` bytes，较前版 `5,901,312` bytes 缩减 291,840 bytes）与 `target\release_stage\release\AgentBox.exe` SHA-256 逐字节一致，均为 `76C7A8A2EEF644F7A7C16E183BA50F36D289C1DC9516C5A0FC9E6A2C47768646`。
+- 宿主机实机未验证项（当前代理运行于沙盒 `maquisnoeleen` 内）：宿主机直接启动新 `AgentBox.exe` 的桌面 UI 交互、真实 Sandboxie-Plus 配置同步与重载（含 `removedProjectDirs` / `removedConflictDllDirs` 清理与 MacType 静默规则）、以及真实 Chrome/Agent 拉起与更新检查流程需由用户在宿主机完成复测。
+
+### Notes
+- 改动文件清单：
+  - `src/agents.rs`、`src/config.rs`、`src/main.rs`、`src/sandboxie.rs`、`src/ui.rs`、`src/winapi.rs`、`src/updater.rs`、`src/updater/detect.rs`、`src/updater/engine.rs`、`src/updater/source.rs`、`src/updater/tests.rs`、`src/updater/transport.rs`
+  - `docs/ARCHITECTURE_AND_GUIDE.md`、`progress.md`
+  - 运行产物（未纳入 Git）：`AgentBox.exe`（旧备份 `AgentBox.old.20261217-205123.exe`）
+- 回滚方式：当前改动位于未提交分支 `refactor/simplify-surface-and-harden`（基线 `main` `6ea14bb`）；若需回退可执行程序，退出 `AgentBox.exe` 后将 `AgentBox.old.20261217-205123.exe` 恢复为 `AgentBox.exe`；若需撤销源码改动，可检出/切回 `main`（注意保留工作区未提交的 `AGENTS.md`）。

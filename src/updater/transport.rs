@@ -1,7 +1,6 @@
 use super::*;
 use std::{
     ffi::c_void,
-    net::{IpAddr, ToSocketAddrs},
     ptr::{null, null_mut},
     time::Instant,
 };
@@ -54,33 +53,6 @@ pub fn parse(url: &str) -> Result<(String, String)> {
         return Err("URL 路径含非法目录穿越或编码分隔符".into());
     }
     Ok((host, normalized_path))
-}
-
-fn public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v) => {
-            let [a, b, c, _] = v.octets();
-            !matches!(
-                (a, b, c),
-                (0 | 10 | 127, _, _)
-                    | (100, 64..=127, _)
-                    | (169, 254, _)
-                    | (172, 16..=31, _)
-                    | (192, 0, 0)
-                    | (192, 88, 99)
-                    | (192, 168, _)
-                    | (198, 18 | 19, _)
-                    | (224.., _, _)
-            ) && !v.is_documentation()
-        }
-        IpAddr::V6(v) => {
-            let [a, b, ..] = v.segments();
-            (0x2000..0x4000).contains(&a)
-                && a != 0x2002
-                && !(a == 0x2001 && (b <= 0x1ff || b == 0xdb8))
-                && !(a == 0x3fff && b <= 0x0fff)
-        }
-    }
 }
 
 const CLAUDE_CODE_GCS_BUCKET_PREFIX: &str =
@@ -204,30 +176,10 @@ pub fn stream(
     Ok(())
 }
 
-fn public_address(host: &str) -> Result<Vec<u16>> {
-    let addresses: Vec<_> = (host, 443)
-        .to_socket_addrs()
-        .map_err(|e| e.to_string())?
-        .collect();
-    if addresses.is_empty() || addresses.iter().any(|addr| !public(addr.ip())) {
-        return Err("非公网地址".into());
-    }
-    let address = addresses
-        .iter()
-        .find(|a| a.is_ipv4())
-        .unwrap_or(&addresses[0]);
-    Ok(wide(&address.ip().to_string()))
-}
-
-pub fn pin_public_dns(t: &Target) -> bool {
-    t.custom.as_ref().is_some_and(|spec| spec.url.is_some())
-}
-
 // Handles live on this worker only. Cancellation is sampled between synchronous reads.
 pub fn get(
     url: &str,
     hosts: &[&str],
-    pin_public_dns: bool,
     limit: u64,
     cancel: &AtomicBool,
     write: impl FnMut(&[u8], Progress) -> Result<()>,
@@ -235,14 +187,9 @@ pub fn get(
     let mut url = url.to_string();
     check(cancel)?;
     unsafe {
-        let access_type = if pin_public_dns {
-            WINHTTP_ACCESS_TYPE_NO_PROXY
-        } else {
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
-        };
         let session = Handle::new(WinHttpOpen(
             windows_sys::core::w!("AgentBox/2"),
-            access_type,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),
             0,
@@ -266,18 +213,6 @@ pub fn get(
             let flags = WINHTTP_DISABLE_REDIRECTS
                 | WINHTTP_DISABLE_COOKIES
                 | WINHTTP_DISABLE_AUTHENTICATION;
-            if pin_public_dns {
-                let resolved = public_address(&host)?;
-                if WinHttpSetOption(
-                    req.0,
-                    WINHTTP_OPTION_RESOLUTION_HOSTNAME,
-                    resolved.as_ptr().cast(),
-                    ((resolved.len() - 1) * 2) as u32,
-                ) == 0
-                {
-                    return Err(error());
-                }
-            }
             if WinHttpSetOption(
                 req.0,
                 WINHTTP_OPTION_DISABLE_FEATURE,
@@ -330,7 +265,7 @@ pub fn get(
 pub fn metadata(url: &str, cancel: &AtomicBool) -> Result<String> {
     let (host, _) = parse(url)?;
     let mut data = Vec::new();
-    get(url, &[&host], false, LIMIT as u64, cancel, |b, _| {
+    get(url, &[&host], LIMIT as u64, cancel, |b, _| {
         data.extend_from_slice(b);
         Ok(())
     })?;
@@ -341,28 +276,7 @@ pub fn metadata(url: &str, cancel: &AtomicBool) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
-    fn only_custom_direct_links_pin_public_addresses() {
-        let cfg: AppConfig = serde_json::from_value(serde_json::json!({
-            "customUpdaterItems": [
-                {"id":"direct","url":"https://downloads.cursor.com/a.exe",
-                    "installer":"inno","exePath":r"D:\Tools\App.exe"},
-                {"id":"git","repo":"a/b","assetPattern":"a.exe",
-                    "installer":"inno","exePath":r"D:\Tools\App.exe"},
-                {"id":"npm","package":"pkg"}
-            ]
-        }))
-        .unwrap();
-        let catalog = UpdateCatalog::new(&cfg);
-        assert!(catalog.disabled.is_empty());
-        for t in catalog.targets {
-            assert_eq!(pin_public_dns(&t), t.id() == "direct");
-        }
-        for ip in ["198.18.0.0", "198.19.255.255"] {
-            assert!(!public(ip.parse().unwrap()));
-        }
-    }
-    #[test]
-    fn denies_credentials_ambiguous_hosts_and_private_addresses() {
+    fn denies_credentials_ambiguous_hosts_and_path_traversal() {
         for url in [
             "http://test.com",
             "https://a@evil.com",
@@ -379,25 +293,6 @@ mod tests {
         ] {
             assert!(parse(url).is_err(), "{url}");
         }
-        for ip in [
-            "127.0.0.1",
-            "0.0.0.0",
-            "10.1.1.1",
-            "100.64.1.1",
-            "172.31.1.1",
-            "192.0.0.1",
-            "192.88.99.1",
-            "192.168.1.1",
-            "::1",
-            "fe80::1",
-            "fc00::1",
-            "3fff::1",
-            "::ffff:127.0.0.1",
-        ] {
-            assert!(!public(ip.parse().unwrap()), "{ip}");
-        }
-        assert!(public("8.8.8.8".parse().unwrap()));
-        assert!(public("192.0.1.1".parse().unwrap()));
 
         // Path traversal & encoded separators blocked in URL path, but signed query strings preserved
         for bad_path in [
