@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,25 +95,56 @@ fn parse_auth(raw: &str) -> Result<Auth, QuotaError> {
 }
 
 fn read_auth(path: &Path) -> Result<Auth, QuotaError> {
-    let root = path.ancestors().last().ok_or_else(not_logged_in)?;
-    if !path.is_absolute() || sandboxie::path_has_reparse_point_between(root, path).unwrap_or(true)
-    {
+    if !path.is_absolute() {
         return Err(QuotaError::new(
             QuotaErrorKind::SandboxBlocked,
             "Codex 认证路径不安全",
         ));
     }
-    let mut file = File::open(path).map_err(|_| not_logged_in())?;
+    let root = path.ancestors().last().ok_or_else(not_logged_in)?;
+    if sandboxie::path_has_reparse_point_between(root, path).unwrap_or(true) {
+        return Err(QuotaError::new(
+            QuotaErrorKind::SandboxBlocked,
+            "Codex 认证路径不安全",
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(not_logged_in()),
+        Err(_) => {
+            return Err(QuotaError::new(
+                QuotaErrorKind::SandboxBlocked,
+                "Codex 认证路径不安全",
+            ));
+        }
+    }
+    let (_dirs, file) = crate::updater::open_verified_readonly_file(path).map_err(|_| {
+        QuotaError::new(QuotaErrorKind::SandboxBlocked, "Codex 认证路径不安全")
+    })?;
+    let modified = file.metadata().ok().and_then(|m| m.modified().ok());
     let mut raw = String::new();
-    file.read_to_string(&mut raw).map_err(|_| not_logged_in())?;
+    file.take(1024 * 1024)
+        .read_to_string(&mut raw)
+        .map_err(|_| not_logged_in())?;
     let mut auth = parse_auth(&raw)?;
-    auth.modified = file.metadata().ok().and_then(|m| m.modified().ok());
+    auth.modified = modified;
     Ok(auth)
 }
 
 impl Auth {
+    fn account_id_matches(&self, other: &Self) -> bool {
+        match (self.account_id.as_deref(), other.account_id.as_deref()) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     fn newer_than(&self, current: &Self) -> bool {
-        if self.identity.is_none() || self.identity != current.identity {
+        if self.identity.is_none()
+            || self.identity != current.identity
+            || !self.account_id_matches(current)
+        {
             return false;
         }
         match (self.refreshed, current.refreshed) {
@@ -178,7 +208,10 @@ pub(crate) fn query_profile(
         if !sandboxie::is_valid_box_name(name) {
             continue;
         }
-        let user = sandboxie::resolve_box_data_dir_best_effort(cfg, name).join(r"user\current");
+        let Ok(box_dir) = sandboxie::resolve_box_data_dir_authoritative(cfg, name) else {
+            continue;
+        };
+        let user = box_dir.join(r"user\current");
         let bound = |id: &str| {
             id.eq_ignore_ascii_case(profile_id)
                 || (host_bound && id == sandboxie::CODEX_AUTH_BIND_HOST)
@@ -203,7 +236,24 @@ pub(crate) fn query_host(
     if home.as_os_str().is_empty() {
         return Err(not_logged_in());
     }
-    query(read_auth(&home.join(AUTH_FILE))?, cancel)
+    let mut auth = read_auth(&home.join(AUTH_FILE))?;
+    if auth.identity.is_some() {
+        for name in ctx.cfg.managed_boxes.as_deref().unwrap_or_default() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(QuotaError::new(QuotaErrorKind::Network, "查询已取消"));
+            }
+            if !sandboxie::is_valid_box_name(name) {
+                continue;
+            }
+            if ctx.cfg.get_box_codex_auth_profile(name) != Some(sandboxie::CODEX_AUTH_BIND_HOST) {
+                continue;
+            }
+            if let Ok(box_dir) = sandboxie::resolve_box_data_dir_authoritative(&ctx.cfg, name) {
+                auth.consider_peer(&box_dir.join(r"user\current"));
+            }
+        }
+    }
+    query(auth, cancel)
 }
 
 pub(crate) fn query_box(
@@ -217,7 +267,12 @@ pub(crate) fn query_box(
             "非法沙盒名称",
         ));
     }
-    let root = sandboxie::resolve_box_data_dir_best_effort(&ctx.cfg, box_name);
+    let root = sandboxie::resolve_box_data_dir_authoritative(&ctx.cfg, box_name).map_err(|_| {
+        QuotaError::new(
+            QuotaErrorKind::SandboxBlocked,
+            "无法权威解析沙盒数据目录，请检查 Sandboxie.ini",
+        )
+    })?;
     query(
         read_auth(&root.join(r"user\current").join(AUTH_FILE))?,
         cancel,
@@ -279,29 +334,40 @@ fn credits_note(credits: &Value) -> Option<String> {
     if credits["has_credits"] != true {
         return None;
     }
-    let balance = match &credits["balance"] {
-        Value::Number(n) => format!("${}", n),
-        v => {
-            let amount = text(v)?;
-            if amount.parse::<f64>().is_ok() {
-                format!("${}", amount)
-            } else {
-                amount.to_string()
-            }
-        }
-    };
-    Some(format!("额外额度余额: {balance}"))
+    let numeric = match &credits["balance"] {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    if !numeric.is_finite() {
+        return None;
+    }
+    Some(format!("额外额度余额: ${numeric:.2}"))
 }
 
 fn parse_response(response: &http::HttpResponse, now: u64) -> Result<QuotaReport, QuotaError> {
     let v = response
         .usage_json("Token 已过期或失效，请在对应终端/桌面端运行一次 Codex 刷新或重新登录")?;
-    let plan = text(&v["plan_type"]).map(|raw| {
+    let recognized = [
+        "rate_limit",
+        "code_review_rate_limit",
+        "additional_rate_limits",
+        "credits",
+        "plan_type",
+    ]
+    .into_iter()
+    .any(|key| v.get(key).is_some_and(|field| !field.is_null()));
+    if !recognized {
+        return Err(QuotaError::new(
+            QuotaErrorKind::Network,
+            "Codex 额度响应缺少有效字段",
+        ));
+    }
+    let plan = text(&v["plan_type"]).and_then(|raw| {
         ["Plus", "Pro", "Team", "Free", "Enterprise", "Edu"]
             .into_iter()
             .find(|p| p.eq_ignore_ascii_case(raw))
-            .unwrap_or(raw)
-            .to_string()
+            .map(str::to_string)
     });
     let mut buckets = Vec::new();
     add_windows(&mut buckets, "主限额", &v["rate_limit"], now as i64);
@@ -312,15 +378,17 @@ fn parse_response(response: &http::HttpResponse, now: u64) -> Result<QuotaReport
         now as i64,
     );
     if let Some(limits) = v["additional_rate_limits"].as_array() {
-        for limit in limits {
-            if let Some(name) = text(&limit["limit_name"]) {
-                add_windows(&mut buckets, name, &limit["rate_limit"], now as i64);
+        for limit in limits.iter().take(16) {
+            if let Some(name) = text(&limit["limit_name"])
+                .and_then(|raw| super::sanitize_display_label(raw, 48))
+            {
+                add_windows(&mut buckets, &name, &limit["rate_limit"], now as i64);
             }
         }
     }
     Ok(QuotaReport {
         plan,
-        account_label: text(&v["email"]).map(str::to_owned),
+        account_label: text(&v["email"]).and_then(|raw| super::sanitize_display_label(raw, 64)),
         buckets,
         extra_note: credits_note(&v["credits"]),
         checked_at_unix: now,
@@ -411,6 +479,14 @@ mod tests {
         assert!(peer.newer_than(&current));
         assert!(!current.newer_than(&peer));
         assert!(!other.newer_than(&current));
+        current.account_id = Some("workspace".into());
+        assert!(!peer.newer_than(&current));
+        peer.account_id = Some("other".into());
+        assert!(!peer.newer_than(&current));
+        current.account_id = None;
+        assert!(!peer.newer_than(&current));
+        current.account_id = Some("OTHER".into());
+        assert!(peer.newer_than(&current));
         peer.modified = Some(UNIX_EPOCH + Duration::from_secs(1));
         current.modified = Some(UNIX_EPOCH);
         peer.refreshed = current.refreshed;
@@ -478,9 +554,39 @@ mod tests {
             0,
         )
         .unwrap();
-        assert_eq!(r.plan.as_deref(), Some("Custom"));
+        assert_eq!(r.plan, None);
         assert_eq!(r.account_label, None);
         assert!(r.buckets.is_empty());
+    }
+
+    #[test]
+    fn rejects_untrusted_display_fields_and_nonfinite_balances() {
+        let body = json!({
+            "plan_type":"sk-test", "email":"Bearer abc",
+            "additional_rate_limits":[{"limit_name":"access_token",
+                "rate_limit":{"primary_window":{"used_percent":0}}}],
+            "credits":{"has_credits":true,"balance":"secret"}
+        }).to_string();
+        let r = parse_response(&http::HttpResponse { status: 200, body }, 0).unwrap();
+        assert!(r.plan.is_none() && r.account_label.is_none() && r.extra_note.is_none());
+        assert!(r.buckets.is_empty());
+        for balance in [json!("NaN"), json!("inf"), json!("1e999")] {
+            assert_eq!(credits_note(&json!({"has_credits":true,"balance":balance})), None);
+        }
+        for balance in [json!(" 2.5 "), json!(2.5)] {
+            assert_eq!(credits_note(&json!({"has_credits":true,"balance":balance})).as_deref(),
+                Some("额外额度余额: $2.50"));
+        }
+    }
+
+    #[test]
+    fn rejects_empty_or_error_payloads() {
+        for body in ["{}", r#"{"plan_type":null}"#, r#"{"error":"unauthorized"}"#] {
+            let response = http::HttpResponse { status: 200, body: body.into() };
+            let err = parse_response(&response, 0).unwrap_err();
+            assert_eq!(err.kind, QuotaErrorKind::Network);
+            assert!(!err.message.contains("unauthorized"));
+        }
     }
 
     #[test]

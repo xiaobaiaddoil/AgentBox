@@ -10,10 +10,12 @@
 - `src/config.rs`：`config.json` 原子读写、损坏备份保护（`config.json.corrupt-*`）、v1 → v2 无损向后兼容升级（旧配置自动保持 `enabledAgents: ["antigravity"]` 不破坏现有沙盒；遗留的 `enableLocalRelay` / `localRelayPort` / `fullHostAccess` / `protectInstallDirs` / `customUpdaterItems` 字段读取时自动忽略、保存时不再写回；旧 `ideExe` / `agentCandidates` 与 `projectDirs` / `conflictDllDirs` 仅在反序列化时一次性迁移至 `customToolPaths` / `removed*` 清理队列并在同步后自清）、`managedInstallDirHistory` 持久化、Chrome `Local State` Profile 枚举与 MacType 冲突目录静默探测（`detect_mactype_dll_dirs()`）。
 - `src/sandboxie.rs`：Sandboxie-Plus 核心引擎——全盘直通（`DontOpenForBoxed=n` / `BlockNetworkFiles=n` / `OriginalToken=y` / `OpenPipePath=A:\..Z:\` & `\Device\Mup\*`）与 GUI 安装目录只读保护作为**永久内置不变量**生效；按已启用预设汇总去重 `OpenFilePath` / `WriteFilePath` / `ReadFilePath` / `ClosedFilePath` / `LingerProcess`（含 `%LocalAppData%\AgentBox\*` 统一控制面隔离与 MacType 静默隔离，同步后自动清理历史遗留规则与 `managedInstallDirHistory`）；托管白名单过滤；时间戳轮转备份与原子写；无损隔离区影子迁移（`_agbm_quarantine`）；多目标进程与窗口可见性探测；严格 PID 完整性校验与沙盒归属分类（`Host` / `ManagedBox` / `UnmanagedBox` / `Unknown`）；统一通过 `prepare-box-in-box` 完成原生 Win32 沙盒内 Chrome Profile 绑定与启动自愈；GUI 防双开与 CLI 隔离 PowerShell 终端启动（全链路不探测、不注入任何代理配置）。
 - `src/winapi.rs`：Win32 封装（UAC 提权、`MoveFileExW` 原子替换、`path_has_reparse_point_from_root_ex` 统一重解析点遍历、SCM `SbieSvc` 状态、`OpenProcess`+`QueryFullProcessImageNameW`、ToolHelp32 全机进程快照与 `(PID, 创建时间, 完整路径)` 精准身份复核、PE `GetFileVersionInfoW` 版本读取、`EnumWindows` 可见性检测与窗口唤起、Chrome 与系统 `UserChoice` ProgId 注册表探测、沙盒内 `HKCU`/`HKCR` Profile 写入与宿主机 `antigravity://` 协议屏蔽/恢复）。
-- `src/updater.rs` 及 `src/updater/{detect,source,transport,trust,engine,tests}.rs`：零新增第三方 crate 的本机 AI Agent 程序更新引擎——固定维护 **9 个内置官方程序**（Antigravity Agent / IDE / `agy` CLI、OpenAI Codex CLI & 桌面端、Claude Code CLI、Gemini CLI、Cursor IDE、Windsurf IDE）；基于原生 WinHTTP（内置官方源 `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`）、手动逐跳重定向与路径穿越校验、BCrypt SHA-256/512、Authenticode (`WinVerifyTrust` + 发布者 CN 核验)、缓存重解析点/硬链接防护、独占句柄 `FileRenameInfo` 便携原子替换、NSIS/Inno/npm/WinGet/Store/Portable 串行部署编排；多副本冲突保持 Fail-Closed 拦截并展示只读副本路径与「打开目录」（已移除自定义更新源、自定义直链 SSRF 与自动删除/卸载器）。
-- `src/ui.rs`：4 标签页极简异步暗色界面（Less is More，1.5 秒后台轮询）：
+- `src/updater.rs` 及 `src/updater/{detect,source,transport,trust,engine,tests}.rs`：零新增第三方 crate 的本机 AI Agent 程序更新引擎——固定维护 **9 个内置官方程序**（Antigravity Agent / IDE / `agy` CLI、OpenAI Codex CLI & 桌面端、Claude Code CLI、Gemini CLI、Cursor IDE、Windsurf IDE）；基于原生 WinHTTP（内置官方源 `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`）、手动逐跳重定向与路径穿越校验、BCrypt SHA-256/512、Authenticode (`WinVerifyTrust` + 发布者 CN 核验)、缓存重解析点/硬链接防护、独占句柄 `FileRenameInfo` 便携原子替换、NSIS/Inno/npm/WinGet/Store/Portable 串行部署编排；多副本冲突保持 Fail-Closed 拦截并展示只读副本路径与「打开目录」（已移除自定义更新源、自定义直链 SSRF 与自动删除/卸载器）；并向额度模块复用目录祖先锁定与发布者核验原语（`verify_locked_publisher`、`open_verified_readonly_file`）。
+- `src/quota.rs` 及 `src/quota/{http,codex,claude,antigravity,tests}.rs`：零新增第三方 crate 的**各账号只读额度查询引擎**，支持 **Antigravity（各托管沙盒与宿主机 via `agy usage --json`）、OpenAI Codex（档案库 / 宿主机 / 独立沙盒 via 原生 WinHTTP `chatgpt.com/backend-api/wham/usage`）与 Claude Code（宿主机 / 沙盒 via 原生 WinHTTP `api.anthropic.com/api/oauth/usage`）**；全链路严格只读（绝不触发 OAuth Refresh Token 轮换或回写凭据文件），含严格 HTTPS/域名固定/禁重定向 WinHTTP、账号去重与 `account_id` 工作区强匹配、内存内最新刷新 Token 择优、Antigravity 沙盒读前隔离预检与 Google LLC 签名锁定校验、输出白名单去秘钥化与解析内存放大上限。
+- `src/ui.rs`：5 标签页极简异步暗色界面（Less is More，1.5 秒后台轮询）：
   - **「工作台」**：左栏沙盒列表 + 右栏当前沙盒控制区（运行状态、实际登录态、`结束沙盒`、`更多 ▾` 次级动作菜单——`打开隔离区` 仅存在时显示；Chrome / Codex 身份绑定——Codex 行在预设停用且未绑定时隐藏；变更才启用的 `应用` 按钮；GUI / CLI 启动行）；
   - **「账号」**：统一内联 `+ 添加账号` 面板（浏览器登录 / 从宿主机导入 / 从本地 JSON 导入 / 从已有沙盒导入单选切换，不阻塞后台 1.5s 登录轮询）、Codex 账号列表、宿主机状态栏（动态仅展示已启用预设）与宿主机 Codex 切换、默认折叠的 `Chrome Profiles` 与 `Chrome 扩展同步`；
+  - **「额度」**：与 `is_busy` 完全解耦的集中额度看板，目标发现下沉至后台快照线程，由单持久协调线程调度受限并发池（HTTP 最多 4 路、Antigravity 最多 2 路），支持按厂商筛选、一键批量/单项按需刷新与即时取消、色阶进度条与重置倒计时、按账号指纹缓存失效防跨号串显，以及安全状态变更（`security_epoch`）自动中止陈旧查询；
   - **「更新」**：独立更新状态机驱动的本机内置 9 项程序更新中心（检查更新、一键更新全部、仅下载预缓存、缓存目录打开与安全清理、多副本冲突路径只读展示 +「打开目录」、两阶段精确冲突进程确认弹窗与部署后同步提醒）；
   - **「管理」**：统一收纳沙盒新建/纳管/编辑、单行 `Agent 预设`（展开查看/修改可执行路径）、按条件显示的默认折叠高级区（`运行选项` 仅在启用 `antigravity` 时显示 `enableCdpThemeDaemon`；`基础路径`；`宿主机协议辅助` 仅在启用 `antigravity` 或当前已屏蔽时提供 `antigravity://` 屏蔽/恢复）与 `打开 Sandboxie` 入口；顶部全局栏集中展示「刷新」「同步配置」与独立异常/登录恢复条。
 
@@ -59,14 +61,23 @@
     - **传输、校验与缓存防护**：仅允许 HTTPS（手动逐跳验证重定向最多 5 跳、拒绝 URL 路径段 `.`/`..` 及 `%2e`/`%2f`/`%5c` 穿越同时保留合法签名查询串；内置官方源绑定厂商域名与精确存储桶前缀白名单并自动兼容系统代理/TUN Fake-IP；单构件大小上限 1 GiB、单次下载总超时 10 分钟）；下载文件落位于 `%LocalAppData%\AgentBox\updates\<id>\<version>\`，使用程序生成文件名、`CREATE_NEW` 临时文件与逐层祖先目录重解析点拦截；无预期摘要构件绝不复用磁盘缓存，便携替换改用独占句柄（`share_mode(0)`）+ `SetFileInformationByHandle(FileRenameInfo)` 消除重命名窗口 TOCTOU；严格区分下载、校验与允许部署三个独立状态，仅通过哈希/Authenticode 签名与发布者大小写无关核验、且产品身份匹配的构件允许静默部署（如 Windsurf 上游改名 `Devin*` 时自动拦截静默覆盖，仅允许下载核查）。对 `npm` 全局包装包通过 Win32 `FindFirstFileNameW` / `FindNextFileNameW` 逐一复核所有硬链接均严格位于 `<prefix>\node_modules\` 内方予放行，指向包目录之外的硬链接及缓存/便携/原生文件的硬链接一律继续拒绝。
     - **无通用提权入口与精确冲突关闭**：绝不新增通用提权 CLI 参数；用户级更新以普通权限运行，仅对已二次复核通过的内置机器级官方安装器直接通过 `ShellExecuteExW("runas")` 申请系统 UAC（区分用户取消与安装超时 `DeploymentUnknown`）；部署前按 `(PID, 创建时间, 完整映像路径)`、Node 参数跳过脚本识别与 Sandboxie `/listpids` 精确归属冲突进程，先统一对全部目标发送 `WM_CLOSE` 并共享 5 秒等待窗口（严格区分已退出与 `ERROR_ACCESS_DENIED`），超时后再由用户二次确认是否强制终止，绝不按 `node.exe` / `powershell.exe` 名称误杀或整箱终止。
     - **独立更新状态机与双向互锁**：检查与下载不占用 `is_busy` 或弹窗，不中断 1.5s 后台轮询与 Codex 登录轮询；进入冲突关闭、串行部署或 `DeploymentUnknown` 时自动锁定其他配置写操作与登录操作，并全局顶部提示 `DeploymentUnknown` 恢复条——「重新验证」发现版本稳定或目标已不再处于多副本冲突且无目标进程运行时允许显式解锁写入锁；存在活跃/异常 Codex 登录、沙盒内运行、管理员权限、配置损坏或 INI 读取/重载错误时一律拦截部署。
+13. **各账号只读额度查询与安全边界**：
+    - **纯只读与零互踢**：Codex 与 Claude Code 均严格基于本地已有 OAuth `access_token` 只读查询，绝不调用 Refresh Token 刷新端点、绝不写回任何 `auth.json` 或 `.credentials.json`；查询前对 JWT `exp` / `expiresAt` 做本地过期快失败；Codex 档案查询仅在内存中比对宿主机/已绑定沙盒（要求账号身份与 `account_id` 工作区双重匹配）的 `last_refresh` 择优取最新 Token，消除运行中沙盒并发轮换互踢风险。
+    - **传输与凭据读取加固**：WinHTTP 仅允许 HTTPS 且精确匹配官方域名（`chatgpt.com`、`api.anthropic.com`），启用 `WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION` 杜绝 Bearer 重定向泄露，拒绝 CRLF/NUL 请求头注入与 1 MiB 超长响应，拒绝含非空 `"error"` 或缺少厂商特征字段的 HTTP 200 畸形载荷；本地凭据均通过祖先目录锁定 + `FILE_FLAG_OPEN_REPARSE_POINT` 验证句柄读取，沙盒路径必须通过权威 `Sandboxie.ini` 解析（失败即 Fail-Closed）。
+    - **Antigravity 沙盒查询门控与防泄露**：管理员提权态、沙盒内运行、INI 读取/重载异常、登录占用态、安全代次（`security_epoch`）陈旧、或只读 `antigravity_launch_isolation` 判定尚未完成凭据隔断准备时一律 Fail-Closed 拦截；启动前对 `agy.exe` 强制执行目录锁定 + Google LLC Authenticode 发布者核验，并对 `Start.exe` 锁定常规文件句柄，支持取消信号即时中断等待；全部展示字段（分组、套餐、余额）均经白名单与凭据特征过滤，并设分组/窗口数量上限防内存放大。
+    - **异步看板与指纹一致**：目标发现完全在后台快照线程中复用已解析 INI 执行；UI 采用单持久协调线程 + 可替换待执行槽位避免取消重启堆积线程，且完全不占用 `is_busy`；每条账号按 `identity_fingerprint` 缓存状态，账号切换时自动失效旧结果并丢弃迟到的旧在途事件。
 
 ---
 
 ## 3. 宿主机验收清单
 
 1. 关闭旧版 `AgentBox.exe`，从宿主机直接双击根目录 **`AgentBox.exe`**。
-2. 确认界面已升级为 **「工作台 / 账号 / 更新 / 管理」** 4 个顶层标签页，且不再出现任何代理/中继配置项；原有托管沙盒、登录账号与 Chrome / Codex 绑定均原样继承（旧 `config.json` 若含 `enableLocalRelay` / `localRelayPort` 不报错且不丢失数据）。
-3. 切到 **「更新」**，验证：
+2. 确认界面已升级为 **「工作台 / 账号 / 额度 / 更新 / 管理」** 5 个顶层标签页，且不再出现任何代理/中继配置项；原有托管沙盒、登录账号与 Chrome / Codex 绑定均原样继承（旧 `config.json` 若含 `enableLocalRelay` / `localRelayPort` 不报错且不丢失数据）。
+3. 切到 **「额度」**，验证：
+   - 顶部筛选胶囊（全部 / Antigravity / Codex / Claude Code）统计准确，Codex 档案与宿主机 `@host` 绑定徽章展示清晰；
+   - 点击 **「查询全部」**（或切换分类后点击 **「查询 Codex」** 等）与单条卡片 **「刷新」**，验证 Antigravity 各沙盒（Gemini / Claude & GPT 5h/周窗口）、Codex 档案（5h/7天窗口与套餐）及 Claude Code（若已登录）均正常展示剩余百分比色阶进度条与重置倒计时；
+   - 验证查询期间不阻塞切换其他标签页或 1.5s 状态轮询，点击 **「取消」** 可即时中断；Token 过期或未登录账号给出明确中文状态徽章且不泄露任何 Token 片段。
+4. 切到 **「更新」**，验证：
    - 初始即展示全部 9 个内置程序的本地安装状态与版本号（无需联网等待）；
    - 点击 **「检查更新」**，核对各官方版本比对结果（如 Antigravity IDE `2.9.0 → 2.10.0`、Codex CLI、Antigravity CLI `agy` 等）及筛选器（全部 / 可更新 / 已安装 / 未安装）；
    - 对单个可更新程序分别验证 **「下载」**（进度条、取消、缓存复用与「打开位置」精准高亮）和 **「更新」**（冲突进程按宿主机/沙盒分组确认弹窗、优雅关闭、保留原目录静默覆盖、部署后自动重探版本及路径变更时的「同步配置」提醒）；

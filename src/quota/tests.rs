@@ -23,6 +23,10 @@ fn rfc3339_utc_fraction_offsets_and_leap_day() {
         "2026-02-29T00:00:00Z",
         "2026-13-01T00:00:00Z",
         "2026-12-01T00:00:00+25:00",
+        "2026-12-20T12:00:00.Z",
+        "2026-12-20T12:00:00+1",
+        "2026-12-20T+1:00:00Z",
+        "+1",
         "malformed",
     ] {
         assert_eq!(parse_rfc3339_unix(invalid), None, "{invalid}");
@@ -43,8 +47,10 @@ fn remaining_percent_rounds_and_clamps() {
 
 #[test]
 fn reset_countdown_rounds_up_to_minutes() {
+    assert_eq!(format_reset_countdown(i64::MIN, 100), "已重置（待刷新）");
     for (seconds, expected) in [
-        (-1, "即将重置"),
+        (-1, "已重置（待刷新）"),
+        (0, "已重置（待刷新）"),
         (60, "即将重置"),
         (61, "2m 后重置"),
         (3600, "1h 后重置"),
@@ -111,7 +117,7 @@ fn discovers_antigravity_boxes_and_signed_in_host() {
         .preset_accounts
         .insert("antigravity".into(), "alice".into());
     let host = HashMap::from([("antigravity".into(), "bob".into())]);
-    let items = discover_targets(&cfg, &boxes, &[], &host);
+    let items = discover_targets(&cfg, &boxes, &[], &host, None);
     assert_eq!(items.len(), 3);
     assert_eq!(
         items[0].target,
@@ -125,7 +131,7 @@ fn discovers_antigravity_boxes_and_signed_in_host() {
     assert_eq!(items[2].target, AccountTarget::AntigravityHost);
     assert_eq!(items[2].subtitle, "bob");
     assert_eq!(
-        discover_targets(&cfg, &boxes, &[], &HashMap::new()).len(),
+        discover_targets(&cfg, &boxes, &[], &HashMap::new(), None).len(),
         2
     );
 }
@@ -138,7 +144,7 @@ fn codex_vault_merges_direct_and_host_bindings_but_keeps_standalone_box() {
     cfg.set_box_codex_auth_profile("Linked", Some("@host"));
     let mut boxes = [sandbox("Direct"), sandbox("Linked"), sandbox("Local")];
     for sb in &mut boxes {
-        sb.preset_accounts.insert("codex".into(), sb.name.clone());
+        sb.preset_accounts.insert("codex".into(), "alice".into());
     }
     let profiles = [CodexAuthProfileInfo {
         id: "work".into(),
@@ -146,7 +152,7 @@ fn codex_vault_merges_direct_and_host_bindings_but_keeps_standalone_box() {
         file_path: Path::new(&cfg.user_home).join("work.json"),
     }];
     let host = HashMap::from([("codex".into(), "alice".into())]);
-    let items = discover_targets(&cfg, &boxes, &profiles, &host);
+    let items = discover_targets(&cfg, &boxes, &profiles, &host, None);
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].target, AccountTarget::CodexProfile("work".into()));
     assert_eq!(items[0].bound_scopes, ["宿主机", "Direct", "Linked"]);
@@ -154,7 +160,7 @@ fn codex_vault_merges_direct_and_host_bindings_but_keeps_standalone_box() {
     assert_eq!(items[1].bound_scopes, ["Local"]);
 
     cfg.host_codex_auth_profile = None;
-    let items = discover_targets(&cfg, &boxes, &profiles, &host);
+    let items = discover_targets(&cfg, &boxes, &profiles, &host, None);
     assert_eq!(items.len(), 3);
     assert_eq!(items[0].bound_scopes, ["Direct"]);
     assert_eq!(items[1].target, AccountTarget::CodexHost);
@@ -163,11 +169,38 @@ fn codex_vault_merges_direct_and_host_bindings_but_keeps_standalone_box() {
 }
 
 #[test]
+fn stale_codex_host_binding_and_missing_host_keep_distinct_accounts() {
+    let mut cfg = config();
+    cfg.host_codex_auth_profile = Some("work".into());
+    cfg.set_box_codex_auth_profile("Linked", Some("@host"));
+    let mut linked = sandbox("Linked");
+    linked.preset_accounts.insert("codex".into(), "bob".into());
+    let boxes = [linked];
+    let profiles = [CodexAuthProfileInfo {
+        id: "work".into(),
+        account_display: "alice".into(),
+        file_path: Path::new(&cfg.user_home).join("work.json"),
+    }];
+    let host = HashMap::from([("codex".into(), "bob".into())]);
+    let items = discover_targets(&cfg, &boxes, &profiles, &host, None);
+    assert_eq!(items.len(), 2);
+    assert!(items[0].bound_scopes.is_empty());
+    assert_eq!(items[1].target, AccountTarget::CodexHost);
+    assert_eq!(items[1].bound_scopes, ["宿主机", "Linked"]);
+
+    cfg.host_codex_auth_profile = None;
+    let items = discover_targets(&cfg, &boxes, &profiles, &HashMap::new(), None);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].target, AccountTarget::CodexBox("Linked".into()));
+}
+
+#[test]
 fn claude_discovery_respects_preset_and_existing_credentials() {
     let mut cfg = config();
     let boxes = [sandbox("Alpha"), sandbox("Empty")];
+    let ini_lines = vec!["[Alpha]".to_string()];
     let discover = |cfg: &AppConfig| {
-        discover_targets(cfg, &boxes, &[], &HashMap::new())
+        discover_targets(cfg, &boxes, &[], &HashMap::new(), Some(&ini_lines))
             .into_iter()
             .map(|item| item.target)
             .collect::<Vec<_>>()
@@ -225,10 +258,7 @@ fn parses_agy_usage_in_group_and_window_order() {
     assert_eq!(report.checked_at_unix, 123);
     let buckets = &report.buckets;
     assert_eq!(buckets.len(), 4);
-    assert_eq!(
-        buckets[1].detail.as_deref(),
-        Some("You have used some of your weekly limit...")
-    );
+    assert!(buckets.iter().all(|b| b.detail.is_none()));
     let expected = [
         (
             "Gemini",
@@ -290,6 +320,29 @@ fn agy_usage_clamps_fractions_and_preserves_unknown_window_order() {
 }
 
 #[test]
+fn agy_rejects_secret_labels_and_bounds_groups_and_windows() {
+    use serde_json::json;
+    let parse = |groups| {
+        let data = json!({"command":{"data":{"groups":groups}}});
+        parse_agy_usage_json(&data.to_string(), 0)
+    };
+    let window = json!({"window":"5h","remaining_fraction":0.5,"description":"Bearer secret"});
+    for group in [
+        json!({"name":"sk-test","buckets":[window]}),
+        json!({"name":"Other","buckets":[{"name":"Bearer abc","remaining_fraction":1}]}),
+    ] {
+        assert!(parse(vec![group]).is_err());
+    }
+    let group = json!({"name":"界".repeat(1024),"buckets":vec![window.clone(); 17]});
+    let report = parse(vec![group.clone()]).unwrap();
+    assert_eq!(report.buckets.len(), 16);
+    assert!(report.buckets.iter().all(|b| b.group.chars().count() == 48 && b.detail.is_none()));
+    assert_eq!(parse(vec![group; 3]).unwrap().buckets.len(), 32);
+    let single = json!({"name":"Other","buckets":[window]});
+    assert_eq!(parse(vec![single; 17]).unwrap().buckets.len(), 16);
+}
+
+#[test]
 fn agy_failures_are_classified_without_echoing_sensitive_output() {
     for (json, kind) in [
         (
@@ -348,9 +401,41 @@ fn context() -> QuotaQueryContext {
     QuotaQueryContext {
         cfg: config(),
         in_sandbox: false,
+        is_admin: false,
+        security_epoch: Arc::new(AtomicU64::new(0)),
+        expected_security_epoch: 0,
         ini_read_error: None,
         last_reload_error: None,
         active_login_box: None,
+    }
+}
+
+#[test]
+fn agy_rejects_admin_and_stale_queries_before_tool_lookup() {
+    let mut ctx = context();
+    let cancel = AtomicBool::new(false);
+    for admin in [true, false] {
+        ctx.is_admin = admin;
+        if !admin {
+            ctx.security_epoch.fetch_add(1, Ordering::Release);
+        }
+        let host = antigravity::query_host(&ctx, &cancel).unwrap_err();
+        assert_eq!(host.kind, QuotaErrorKind::SandboxBlocked);
+        assert_eq!(blocked(&ctx, "Box"), host.message);
+        assert!(host.message.contains(if admin { "管理员" } else { "安全状态" }));
+    }
+}
+
+#[test]
+fn box_queries_require_authoritative_ini() {
+    let ctx = context();
+    for target in [
+        AccountTarget::CodexBox("Box".into()),
+        AccountTarget::ClaudeBox("Box".into()),
+    ] {
+        let err = query_target(&ctx, &target, &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(err.kind, QuotaErrorKind::SandboxBlocked);
+        assert!(err.message.contains("Sandboxie.ini"));
     }
 }
 

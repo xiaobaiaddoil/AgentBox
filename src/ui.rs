@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,7 @@ struct SnapshotPayload {
     chrome_extensions: Vec<ChromeExtensionInfo>,
     chrome_external_ext_ids: Vec<String>,
     codex_auth_profiles: Vec<CodexAuthProfileInfo>,
+    quota_items: Vec<QuotaItem>,
     resolved_target_exes: HashMap<String, Option<PathBuf>>,
     antigravity_protocol_blocked: bool,
     sync_path_fields: bool,
@@ -450,6 +451,7 @@ pub struct BoxManagerApp {
     quota_tx: Sender<(u64, QuotaEvent)>,
     quota_rx: Receiver<(u64, QuotaEvent)>,
     quota_job_id: u64,
+    quota_security_epoch: Arc<AtomicU64>,
 
     updates: Updates,
     update_tx: Sender<(u64, UpdateEvent)>,
@@ -515,11 +517,12 @@ impl BoxManagerApp {
         let (tx, rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let (quota_tx, quota_rx) = mpsc::channel();
-        let mut app = Self {
+        Self {
             quotas: Quotas::default(),
             quota_tx,
             quota_rx,
             quota_job_id: 0,
+            quota_security_epoch: Arc::new(AtomicU64::new(0)),
             updates: Updates::default(),
             update_tx,
             update_rx,
@@ -576,9 +579,14 @@ impl BoxManagerApp {
             last_poll_at: Instant::now() - Duration::from_secs(10),
             status_text: "正在加载沙盒与 Agent 预设状态...".to_string(),
             modal: ModalState::None,
-        };
-        app.sync_quota_targets();
-        app
+        }
+    }
+
+    fn bump_quota_security_epoch(&mut self, cancel_running: bool) {
+        self.quota_security_epoch.fetch_add(1, Ordering::AcqRel);
+        if cancel_running && self.quotas.running {
+            self.cancel_quota_query();
+        }
     }
 
     fn bump_config_epoch(&mut self) {
@@ -612,10 +620,14 @@ impl BoxManagerApp {
         thread::spawn(move || {
             let guard = WorkerPanicGuard::new(tx, ctx_clone, true, "刷新沙盒状态");
             let mut cfg = AppConfig::load_with_backup(&cfg_path, None, false);
-            if !winapi::is_in_sandbox() && cfg.managed_boxes.is_none() && cfg.load_error.is_none()
-                && let Ok(lines) = sandboxie::read_ini_lines_auto(&cfg.ini_path())
+            let mut ini_lines = sandboxie::read_ini_lines_auto(&cfg.ini_path()).ok();
+            if !winapi::is_in_sandbox()
+                && cfg.managed_boxes.is_none()
+                && cfg.load_error.is_none()
+                && let Some(ref lines) = ini_lines
             {
-                sandboxie::ensure_managed_boxes_migrated(&mut cfg, &cfg_path, &lines);
+                sandboxie::ensure_managed_boxes_migrated(&mut cfg, &cfg_path, lines);
+                ini_lines = sandboxie::read_ini_lines_auto(&cfg.ini_path()).ok();
             }
             let snapshot = sandboxie::get_sandbox_snapshot(&cfg);
             // Cache isolation checks off the UI thread. Login rechecks rules and PIDs.
@@ -631,6 +643,13 @@ impl BoxManagerApp {
             );
             let chrome_external_ext_ids = winapi::read_chrome_external_extension_ids();
             let codex_auth_profiles = sandboxie::list_codex_auth_profiles(&cfg);
+            let quota_items = quota::discover_targets(
+                &cfg,
+                &snapshot.managed,
+                &codex_auth_profiles,
+                &snapshot.host_accounts,
+                ini_lines.as_deref(),
+            );
             let resolved_target_exes = collect_resolved_target_exes(&cfg);
             let antigravity_protocol_blocked = winapi::is_antigravity_protocol_blocked();
             guard.send(WorkerEvent::SnapshotReady {
@@ -644,6 +663,7 @@ impl BoxManagerApp {
                     chrome_extensions,
                     chrome_external_ext_ids,
                     codex_auth_profiles,
+                    quota_items,
                     resolved_target_exes,
                     antigravity_protocol_blocked,
                     sync_path_fields,
@@ -738,6 +758,12 @@ impl BoxManagerApp {
         {
             self.bump_config_epoch();
         }
+        let security_changed = self.ini_read_error != payload.snapshot.ini_read_error
+            || self.cfg.sandboxie_dir != payload.cfg.sandboxie_dir
+            || self.cfg.sandbox_root_dir != payload.cfg.sandbox_root_dir
+            || self.cfg.managed_boxes != payload.cfg.managed_boxes
+            || self.cfg.enabled_agents != payload.cfg.enabled_agents;
+        let ini_degraded = payload.snapshot.ini_read_error.is_some();
         self.cfg = payload.cfg;
         self.updates.merge_catalog(payload.catalog);
         self.ini_read_error = payload.snapshot.ini_read_error;
@@ -751,7 +777,10 @@ impl BoxManagerApp {
         self.codex_auth_profiles = payload.codex_auth_profiles;
         self.resolved_target_exes = payload.resolved_target_exes;
         self.antigravity_protocol_blocked = payload.antigravity_protocol_blocked;
-        self.sync_quota_targets();
+        if security_changed {
+            self.bump_quota_security_epoch(ini_degraded);
+        }
+        self.quotas.sync_targets(payload.quota_items);
 
         if self.host_codex_profile_sel.is_empty()
             || sync_path_fields
@@ -952,6 +981,7 @@ impl BoxManagerApp {
                         Ok(Some(session)) => {
                             self.pending_vault_codex_login = Some(session);
                             self.login_state = LoginState::Interrupted;
+                            self.bump_quota_security_epoch(true);
                         }
                         Err(e) => self.login_state = LoginState::Invalid(e),
                         Ok(None) => {}
@@ -961,7 +991,11 @@ impl BoxManagerApp {
                     if full_sync && error.is_none() {
                         self.updates.sync_required = false;
                     }
-                    self.last_reload_error = error;
+                    let degraded = error.is_some();
+                    if self.last_reload_error != error {
+                        self.last_reload_error = error;
+                        self.bump_quota_security_epoch(degraded);
+                    }
                 }
                 WorkerEvent::VaultCodexLoginStarted { session } => {
                     if session.isolation_failed {
@@ -977,6 +1011,7 @@ impl BoxManagerApp {
                     self.login_state = LoginState::Waiting;
                     self.add_account_mode = None;
                     self.pending_vault_codex_login = Some(*session);
+                    self.bump_quota_security_epoch(true);
                 }
                 WorkerEvent::LoginFinished { message, restore_error, import_failed } => {
                     self.is_busy = false;
@@ -987,6 +1022,7 @@ impl BoxManagerApp {
                         LoginState::Interrupted
                     } else {
                         self.pending_vault_codex_login = None;
+                        self.bump_quota_security_epoch(false);
                         LoginState::Waiting
                     };
                     self.status_text = match &self.login_state {
@@ -4874,27 +4910,181 @@ impl QuotaFilter {
 }
 
 enum QuotaEvent {
-    ItemStarted { key: String },
-    ItemFinished { key: String, state: QuotaState },
+    ItemStarted {
+        key: String,
+        identity_fingerprint: String,
+    },
+    ItemFinished {
+        key: String,
+        identity_fingerprint: String,
+        state: QuotaState,
+    },
     BatchFinished,
 }
 
+struct QuotaBatchReq {
+    id: u64,
+    targets: Vec<(String, String, AccountTarget)>,
+    qctx: QuotaQueryContext,
+    cancel: Arc<AtomicBool>,
+    ctx: egui::Context,
+}
+
 #[derive(Default)]
+struct QuotaCoordinatorSlot {
+    pending: Option<QuotaBatchReq>,
+    shutdown: bool,
+}
+
 struct Quotas {
     items: Vec<QuotaItem>,
     filter: QuotaFilter,
+    active_batch_filter: QuotaFilter,
     cancel: Arc<AtomicBool>,
-    coordinator: Option<thread::JoinHandle<()>>,
+    queue: Arc<(Mutex<QuotaCoordinatorSlot>, Condvar)>,
+    coordinator_started: bool,
     running: bool,
     completed: usize,
     total: usize,
 }
 
+impl Default for Quotas {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            filter: QuotaFilter::All,
+            active_batch_filter: QuotaFilter::All,
+            cancel: Arc::new(AtomicBool::new(false)),
+            queue: Arc::new((Mutex::new(QuotaCoordinatorSlot::default()), Condvar::new())),
+            coordinator_started: false,
+            running: false,
+            completed: 0,
+            total: 0,
+        }
+    }
+}
+
+impl Drop for Quotas {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        let (slot, wake) = &*self.queue;
+        if let Ok(mut guard) = slot.lock() {
+            guard.shutdown = true;
+            guard.pending = None;
+            wake.notify_all();
+        }
+    }
+}
+
+fn run_quota_coordinator(
+    queue: Arc<(Mutex<QuotaCoordinatorSlot>, Condvar)>,
+    tx: Sender<(u64, QuotaEvent)>,
+) {
+    loop {
+        let req = {
+            let (slot, wake) = &*queue;
+            let Ok(mut guard) = slot.lock() else {
+                break;
+            };
+            while guard.pending.is_none() && !guard.shutdown {
+                guard = match wake.wait(guard) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+            if guard.shutdown {
+                break;
+            }
+            guard.pending.take()
+        };
+        let Some(req) = req else {
+            continue;
+        };
+        let QuotaBatchReq {
+            id,
+            targets,
+            qctx,
+            cancel,
+            ctx,
+        } = req;
+        let send = |event| {
+            let _ = tx.send((id, event));
+            ctx.request_repaint();
+        };
+        if cancel.load(Ordering::Relaxed) {
+            send(QuotaEvent::BatchFinished);
+            continue;
+        }
+        let query = |key: String, identity_fingerprint: String, target: AccountTarget| {
+            send(QuotaEvent::ItemStarted {
+                key: key.clone(),
+                identity_fingerprint: identity_fingerprint.clone(),
+            });
+            let result = std::panic::catch_unwind(|| quota::query_target(&qctx, &target, &cancel))
+                .unwrap_or_else(|_| {
+                    Err(quota::QuotaError::new(
+                        QuotaErrorKind::Unsupported,
+                        "额度查询异常退出，请重试。",
+                    ))
+                });
+            let state = match result {
+                Ok(report) => QuotaState::Ready(report),
+                Err(err) => QuotaState::Error {
+                    kind: err.kind,
+                    message: err.message,
+                    checked_at_unix: quota::now_unix_secs(),
+                },
+            };
+            send(QuotaEvent::ItemFinished {
+                key,
+                identity_fingerprint,
+                state,
+            });
+        };
+        let (ag, http): (Vec<_>, Vec<_>) = targets
+            .into_iter()
+            .partition(|(_, _, target)| target.provider() == Provider::Antigravity);
+        // Each pool takes the next account as soon as a worker is free.
+        let pools = [(ag, 2), (http, 4)].map(|(items, limit)| {
+            let workers = limit.min(items.len());
+            (Mutex::new(items.into_iter()), workers)
+        });
+        thread::scope(|scope| {
+            for (pool_queue, workers) in &pools {
+                for _ in 0..*workers {
+                    scope.spawn(|| {
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let next_item = pool_queue.lock().ok().and_then(|mut q| q.next());
+                            let Some((key, identity_fingerprint, target)) = next_item else {
+                                break;
+                            };
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            query(key, identity_fingerprint, target);
+                        }
+                    });
+                }
+            }
+        });
+        send(QuotaEvent::BatchFinished);
+    }
+}
+
 impl Quotas {
     fn sync_targets(&mut self, mut items: Vec<QuotaItem>) {
-        let mut states: HashMap<_, _> = self.items.drain(..).map(|i| (i.key, i.state)).collect();
+        let mut states: HashMap<_, _> = self
+            .items
+            .drain(..)
+            .map(|i| (i.key, (i.identity_fingerprint, i.state)))
+            .collect();
         for item in &mut items {
-            if let Some(state) = states.remove(&item.key) {
+            if let Some((identity, state)) = states.remove(&item.key)
+                && identity == item.identity_fingerprint
+            {
                 item.state = state;
             }
         }
@@ -4909,32 +5099,35 @@ impl Quotas {
 }
 
 impl BoxManagerApp {
-    fn sync_quota_targets(&mut self) {
-        self.quotas.sync_targets(quota::discover_targets(
-            &self.cfg,
-            &self.sandboxes,
-            &self.codex_auth_profiles,
-            &self.host_accounts,
-        ));
-    }
-
     fn drain_quota_events(&mut self) {
         while let Ok((id, event)) = self.quota_rx.try_recv() {
             if id != self.quota_job_id || !self.quotas.running {
                 continue;
             }
-            let (key, state) = match event {
-                QuotaEvent::ItemStarted { key } => (key, QuotaState::Loading),
-                QuotaEvent::ItemFinished { key, state } => {
-                    self.quotas.completed += 1;
-                    (key, state)
-                }
+            let (key, identity_fingerprint, state, finished) = match event {
+                QuotaEvent::ItemStarted {
+                    key,
+                    identity_fingerprint,
+                } => (key, identity_fingerprint, QuotaState::Loading, false),
+                QuotaEvent::ItemFinished {
+                    key,
+                    identity_fingerprint,
+                    state,
+                } => (key, identity_fingerprint, state, true),
                 QuotaEvent::BatchFinished => {
                     self.quotas.running = false;
                     continue;
                 }
             };
-            if let Some(item) = self.quotas.items.iter_mut().find(|i| i.key == key) {
+            if finished {
+                self.quotas.completed = (self.quotas.completed + 1).min(self.quotas.total);
+            }
+            if let Some(item) = self
+                .quotas
+                .items
+                .iter_mut()
+                .find(|i| i.key == key && i.identity_fingerprint == identity_fingerprint)
+            {
                 item.state = state;
             }
         }
@@ -4943,6 +5136,10 @@ impl BoxManagerApp {
     fn cancel_quota_query(&mut self) {
         self.quotas.cancel.store(true, Ordering::Relaxed);
         self.quotas.running = false;
+        let (slot, _) = &*self.quotas.queue;
+        if let Ok(mut guard) = slot.lock() {
+            guard.pending = None;
+        }
         for item in &mut self.quotas.items {
             if item.state == QuotaState::Loading {
                 item.state = QuotaState::Idle;
@@ -4955,103 +5152,103 @@ impl BoxManagerApp {
             self.cancel_quota_query();
         }
         let filter = self.quotas.filter;
-        self.start_quota_query(ctx, |item| filter.matches(item.provider));
+        self.start_quota_query(ctx, filter, |item| filter.matches(item.provider));
     }
 
     fn trigger_quota_query_one(&mut self, ctx: &egui::Context, key: &str) {
         if !self.quotas.running {
-            self.start_quota_query(ctx, |item| item.key == key);
+            let filter = self
+                .quotas
+                .items
+                .iter()
+                .find(|i| i.key == key)
+                .map(|i| match i.provider {
+                    Provider::Antigravity => QuotaFilter::Antigravity,
+                    Provider::Codex => QuotaFilter::Codex,
+                    Provider::ClaudeCode => QuotaFilter::ClaudeCode,
+                })
+                .unwrap_or(QuotaFilter::All);
+            self.start_quota_query(ctx, filter, |item| item.key == key);
         }
     }
 
-    fn start_quota_query(&mut self, ctx: &egui::Context, select: impl Fn(&QuotaItem) -> bool) {
+    fn start_quota_query(
+        &mut self,
+        ctx: &egui::Context,
+        batch_filter: QuotaFilter,
+        select: impl Fn(&QuotaItem) -> bool,
+    ) {
         let mut targets = Vec::new();
         for item in &mut self.quotas.items {
             if select(item) {
                 item.state = QuotaState::Loading;
-                targets.push((item.key.clone(), item.target.clone()));
+                targets.push((
+                    item.key.clone(),
+                    item.identity_fingerprint.clone(),
+                    item.target.clone(),
+                ));
             }
         }
         if targets.is_empty() {
             return;
         }
 
+        if !self.quotas.coordinator_started {
+            let queue = self.quotas.queue.clone();
+            let tx = self.quota_tx.clone();
+            if thread::Builder::new()
+                .name("quota-coordinator".into())
+                .spawn(move || run_quota_coordinator(queue, tx))
+                .is_err()
+            {
+                self.quotas.running = false;
+                let now = quota::now_unix_secs();
+                for item in &mut self.quotas.items {
+                    if item.state == QuotaState::Loading {
+                        item.state = QuotaState::Error {
+                            kind: QuotaErrorKind::Network,
+                            message: "启动额度查询线程失败，请重试".to_string(),
+                            checked_at_unix: now,
+                        };
+                    }
+                }
+                return;
+            }
+            self.quotas.coordinator_started = true;
+        }
+
         self.quota_job_id += 1;
         let id = self.quota_job_id;
         let cancel = Arc::new(AtomicBool::new(false));
         self.quotas.cancel = cancel.clone();
+        self.quotas.active_batch_filter = batch_filter;
         self.quotas.running = true;
         self.quotas.completed = 0;
         self.quotas.total = targets.len();
         let qctx = QuotaQueryContext {
             cfg: self.cfg.clone(),
             in_sandbox: self.in_sandbox,
+            is_admin: self.is_admin,
             ini_read_error: self.ini_read_error.clone(),
             last_reload_error: self.last_reload_error.clone(),
             active_login_box: self
                 .pending_vault_codex_login
                 .as_ref()
                 .map(|s| s.runner_box.clone()),
+            security_epoch: self.quota_security_epoch.clone(),
+            expected_security_epoch: self.quota_security_epoch.load(Ordering::Acquire),
         };
-        let tx = self.quota_tx.clone();
-        let ctx = ctx.clone();
-        let previous = self.quotas.coordinator.take();
-        self.quotas.coordinator = Some(thread::spawn(move || {
-            // Cancel is immediate in the UI. Keep the worker limits across restarts.
-            if let Some(previous) = previous {
-                let _ = previous.join();
-            }
-            let send = |event| {
-                let _ = tx.send((id, event));
-                ctx.request_repaint();
-            };
-            let query = |key: String, target: AccountTarget| {
-                send(QuotaEvent::ItemStarted { key: key.clone() });
-                let result =
-                    std::panic::catch_unwind(|| quota::query_target(&qctx, &target, &cancel))
-                        .unwrap_or_else(|_| {
-                            Err(quota::QuotaError::new(
-                                QuotaErrorKind::Unsupported,
-                                "额度查询异常退出，请重试。",
-                            ))
-                        });
-                let state = match result {
-                    Ok(report) => QuotaState::Ready(report),
-                    Err(err) => QuotaState::Error {
-                        kind: err.kind,
-                        message: err.message,
-                        checked_at_unix: quota::now_unix_secs(),
-                    },
-                };
-                send(QuotaEvent::ItemFinished { key, state });
-            };
-            let (ag, http): (Vec<_>, Vec<_>) = targets
-                .into_iter()
-                .partition(|(_, target)| target.provider() == Provider::Antigravity);
-            // Each pool takes the next account as soon as a worker is free.
-            let pools = [(ag, 2), (http, 4)].map(|(items, limit)| {
-                let workers = limit.min(items.len());
-                (std::sync::Mutex::new(items.into_iter()), workers)
+        let (slot, wake) = &*self.quotas.queue;
+        if let Ok(mut guard) = slot.lock() {
+            guard.pending = Some(QuotaBatchReq {
+                id,
+                targets,
+                qctx,
+                cancel,
+                ctx: ctx.clone(),
             });
-            thread::scope(|scope| {
-                for (queue, workers) in &pools {
-                    for _ in 0..*workers {
-                        scope.spawn(|| {
-                            loop {
-                                let Some((key, target)) = queue.lock().unwrap().next() else {
-                                    break;
-                                };
-                                if cancel.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                query(key, target);
-                            }
-                        });
-                    }
-                }
-            });
-            send(QuotaEvent::BatchFinished);
-        }));
+            wake.notify_one();
+        }
     }
 
     fn ui_tab_quotas(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -5076,7 +5273,11 @@ impl BoxManagerApp {
             visible = self.quotas.visible().count();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let running = self.quotas.running;
-                if ui_btn_enabled(ui, "查询全部", BtnVariant::Primary, !running && visible > 0)
+                let query_label = match self.quotas.filter.provider() {
+                    Some(p) => format!("查询 {}", p.label()),
+                    None => "查询全部".to_string(),
+                };
+                if ui_btn_enabled(ui, &query_label, BtnVariant::Primary, !running && visible > 0)
                     .clicked()
                 {
                     self.trigger_quota_query_all(ctx);
@@ -5085,7 +5286,15 @@ impl BoxManagerApp {
                     self.cancel_quota_query();
                 }
                 let summary = if self.quotas.running {
-                    format!("查询中 {}/{}", self.quotas.completed, self.quotas.total)
+                    match self.quotas.active_batch_filter.provider() {
+                        Some(p) => format!(
+                            "查询 {} {}/{}",
+                            p.label(),
+                            self.quotas.completed,
+                            self.quotas.total
+                        ),
+                        None => format!("查询中 {}/{}", self.quotas.completed, self.quotas.total),
+                    }
                 } else {
                     let checked = self
                         .quotas
@@ -5194,9 +5403,12 @@ fn quota_card(ui: &mut egui::Ui, item: &QuotaItem, now: u64, enabled: bool) -> b
                                 pill_badge(ui, plan, RUNNING);
                             });
                         }
-                        if matches!(item.target, AccountTarget::CodexProfile(_))
-                            && !item.bound_scopes.is_empty()
-                        {
+                        let show_scopes = match item.target {
+                            AccountTarget::CodexProfile(_) => !item.bound_scopes.is_empty(),
+                            AccountTarget::CodexHost => item.bound_scopes.len() > 1,
+                            _ => false,
+                        };
+                        if show_scopes {
                             pill_badge(
                                 ui,
                                 &format!("绑定: {}", item.bound_scopes.join(" · ")),
@@ -7219,8 +7431,9 @@ mod ui_tests {
 
     fn quota_items() -> Vec<QuotaItem> {
         let now = quota::now_unix_secs();
-        let item = |target: AccountTarget, title: &str, state| QuotaItem {
+        let item = |target: AccountTarget, title: &str, identity: &str, state| QuotaItem {
             key: target.stable_key(),
+            identity_fingerprint: identity.into(),
             provider: target.provider(),
             target,
             title: title.into(),
@@ -7231,6 +7444,7 @@ mod ui_tests {
         let mut profile = item(
             AccountTarget::CodexProfile("personal".into()),
             "档案 · personal",
+            "codex:test@example.com",
             QuotaState::Ready(quota::QuotaReport {
                 plan: Some("Plus".into()),
                 account_label: None,
@@ -7259,17 +7473,20 @@ mod ui_tests {
             item(
                 AccountTarget::AntigravityHost,
                 "宿主机 · Antigravity",
+                "ag:test@example.com",
                 QuotaState::Idle,
             ),
             item(
                 AccountTarget::AntigravityBox("Work".into()),
                 "沙盒 · Work",
+                "ag:",
                 QuotaState::Loading,
             ),
             profile,
             item(
                 AccountTarget::ClaudeHost,
                 "宿主机 · Claude Code",
+                "claude:test@example.com",
                 QuotaState::Error {
                     kind: QuotaErrorKind::TokenExpired,
                     message: "请重新登录 Claude Code".into(),
@@ -7280,13 +7497,20 @@ mod ui_tests {
     }
 
     #[test]
-    fn quotas_sync_targets_preserves_existing_state() {
+    fn quotas_sync_targets_preserves_same_identity_and_invalidates_changed_account() {
         let mut app = app();
         let old = quota_items();
         app.quotas.items = old.clone();
         let mut cfg = app.cfg.clone();
         cfg.user_home.clear();
         cfg.host_codex_auth_profile = Some("personal".into());
+        let profiles = vec![CodexAuthProfileInfo {
+            id: "Personal".into(),
+            account_display: "test@example.com (Plus)".into(),
+            file_path: PathBuf::new(),
+        }];
+        let host_accounts = HashMap::from([("claude_code".into(), "other@example.com".into())]);
+        let discovered = quota::discover_targets(&cfg, &app.sandboxes, &profiles, &host_accounts, None);
         app.tx
             .send(WorkerEvent::SnapshotReady {
                 epoch: app.config_epoch,
@@ -7295,7 +7519,7 @@ mod ui_tests {
                     cfg,
                     snapshot: SandboxSnapshot {
                         ini_read_error: None,
-                        host_accounts: HashMap::from([("claude_code".into(), "new Claude".into())]),
+                        host_accounts,
                         managed: app.sandboxes.clone(),
                         unmanaged_names: vec![],
                     },
@@ -7303,11 +7527,8 @@ mod ui_tests {
                     chrome_profiles: vec![],
                     chrome_extensions: vec![],
                     chrome_external_ext_ids: vec![],
-                    codex_auth_profiles: vec![CodexAuthProfileInfo {
-                        id: "Personal".into(),
-                        account_display: "new Codex".into(),
-                        file_path: PathBuf::new(),
-                    }],
+                    codex_auth_profiles: profiles,
+                    quota_items: discovered,
                     resolved_target_exes: HashMap::new(),
                     antigravity_protocol_blocked: false,
                     sync_path_fields: false,
@@ -7317,15 +7538,33 @@ mod ui_tests {
         app.drain_worker_events(&egui::Context::default());
         let items = &app.quotas.items;
         assert!(!items.iter().any(|i| i.key == old[0].key));
-        for (item, previous) in items.iter().zip(&old[1..]) {
-            assert_eq!(item.key, previous.key);
-            assert_eq!(item.state, previous.state);
-        }
+        // Same identity (Work ag: and Personal codex:test@example.com) preserve cached state.
+        assert_eq!(items[0].key, old[1].key);
+        assert_eq!(items[0].state, old[1].state);
+        assert_eq!(items[1].key, old[2].key);
+        assert_eq!(items[1].state, old[2].state);
         assert_eq!(items[1].title, "档案 · Personal");
-        assert_eq!(items[1].subtitle, "new Codex");
         assert_eq!(items[1].bound_scopes, ["宿主机"]);
-        assert_eq!(items[2].subtitle, "new Claude");
+        // Changed account identity on ClaudeHost resets old cached Error back to Idle.
+        assert_eq!(items[2].key, old[3].key);
+        assert_eq!(items[2].subtitle, "other@example.com");
+        assert_eq!(items[2].state, QuotaState::Idle);
         assert!(items[3..].iter().all(|i| i.state == QuotaState::Idle));
+
+        // Stale in-flight event carrying old identity fingerprint is discarded.
+        app.quotas.running = true;
+        app.quota_tx
+            .send((
+                app.quota_job_id,
+                QuotaEvent::ItemFinished {
+                    key: old[3].key.clone(),
+                    identity_fingerprint: old[3].identity_fingerprint.clone(),
+                    state: old[3].state.clone(),
+                },
+            ))
+            .unwrap();
+        app.drain_quota_events();
+        assert_eq!(app.quotas.items[2].state, QuotaState::Idle);
     }
 
     #[test]
@@ -7406,6 +7645,7 @@ mod ui_tests {
         let rows = click(&mut app, WINDOW_SIZES[0], "Codex (1)");
         assert_eq!(app.quotas.filter, QuotaFilter::Codex);
         assert_eq!(app.quotas.visible().count(), 1);
+        assert!(rows.iter().any(|r| r.0 == "查询 Codex"));
         assert!(rows.iter().any(|r| r.0 == "档案 · personal"));
         assert!(
             !rows
@@ -7418,8 +7658,15 @@ mod ui_tests {
         app.cancel_quota_query();
         assert!(!app.quotas.running && app.quotas.cancel.load(Ordering::Relaxed));
         let key = app.quotas.items[1].key.clone();
+        let identity_fingerprint = app.quotas.items[1].identity_fingerprint.clone();
         app.quota_tx
-            .send((id, QuotaEvent::ItemStarted { key }))
+            .send((
+                id,
+                QuotaEvent::ItemStarted {
+                    key,
+                    identity_fingerprint,
+                },
+            ))
             .unwrap();
         app.drain_quota_events();
         assert_eq!(app.quotas.items[1].state, QuotaState::Idle);
@@ -7428,6 +7675,20 @@ mod ui_tests {
             app.quotas.items[3].state,
             QuotaState::Error { .. }
         ));
+
+        // CodexHost displays binding badge when @host sandboxes share host quota.
+        app.quotas.items.push(QuotaItem {
+            key: AccountTarget::CodexHost.stable_key(),
+            identity_fingerprint: "codex:host@example.com".into(),
+            provider: Provider::Codex,
+            target: AccountTarget::CodexHost,
+            title: "宿主机 · Codex".into(),
+            subtitle: "host@example.com".into(),
+            bound_scopes: vec!["宿主机".into(), "LinkedBox".into()],
+            state: QuotaState::Idle,
+        });
+        let host_rows = labels(&mut app, WINDOW_SIZES[1]);
+        assert!(host_rows.iter().any(|r| r.0 == "绑定: 宿主机 · LinkedBox"));
     }
 
     #[test]
@@ -7435,15 +7696,13 @@ mod ui_tests {
         let mut app = app();
         app.quotas.items = quota_items();
         let ctx = egui::Context::default();
-        // Hold the previous coordinator until cancellation so no provider is contacted.
-        let (release, wait) = mpsc::channel();
-        app.quotas.coordinator = Some(thread::spawn(move || {
-            let _ = wait.recv();
-        }));
+        // Prevent the persistent coordinator from running real providers during this state test.
+        app.quotas.coordinator_started = true;
         app.quotas.filter = QuotaFilter::Antigravity;
         app.trigger_quota_query_all(&ctx);
         assert!(app.quotas.running && !app.is_busy && app.can_manage_boxes() && app.poll_due());
         assert_eq!(app.quotas.total, 2);
+        assert_eq!(app.quotas.active_batch_filter, QuotaFilter::Antigravity);
         let batch = app.quota_job_id;
         app.cancel_quota_query();
 
@@ -7461,6 +7720,7 @@ mod ui_tests {
                 batch,
                 QuotaEvent::ItemFinished {
                     key: "ag:host".into(),
+                    identity_fingerprint: app.quotas.items[0].identity_fingerprint.clone(),
                     state: QuotaState::Idle,
                 },
             ))
@@ -7474,8 +7734,6 @@ mod ui_tests {
         assert_eq!(app.quotas.items[0].state, QuotaState::Loading);
 
         app.cancel_quota_query();
-        release.send(()).unwrap();
-        app.quotas.coordinator.take().unwrap().join().unwrap();
         app.drain_quota_events();
         assert_eq!(app.quotas.items[0].state, QuotaState::Idle);
     }
@@ -8153,6 +8411,7 @@ mod ui_tests {
                     chrome_extensions: Vec::new(),
                     chrome_external_ext_ids: Vec::new(),
                     codex_auth_profiles: Vec::new(),
+                    quota_items: Vec::new(),
                     resolved_target_exes: HashMap::new(),
                     antigravity_protocol_blocked: false,
                     sync_path_fields: true,

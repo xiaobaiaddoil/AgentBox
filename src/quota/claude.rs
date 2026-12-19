@@ -1,4 +1,4 @@
-use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -32,9 +32,12 @@ fn parse_credentials(raw: &str, now: i64) -> Result<(String, Option<String>), Qu
             return Err(QuotaError::new(QuotaErrorKind::TokenExpired, EXPIRED));
         }
     }
-    let plan = match (field("subscriptionType"), field("rateLimitTier")) {
+    let plan = match (
+        field("subscriptionType").and_then(|s| super::sanitize_display_label(s, 32)),
+        field("rateLimitTier").and_then(|s| super::sanitize_display_label(s, 32)),
+    ) {
         (Some(plan), Some(tier)) => Some(format!("{plan} ({tier})")),
-        (plan, tier) => plan.or(tier).map(str::to_owned),
+        (plan, tier) => plan.or(tier),
     };
     Ok((token.to_owned(), plan))
 }
@@ -61,21 +64,47 @@ pub(crate) fn query_box(
             "非法沙盒名称",
         ));
     }
-    let root = sandboxie::resolve_box_data_dir_best_effort(&ctx.cfg, box_name);
+    let root = sandboxie::resolve_box_data_dir_authoritative(&ctx.cfg, box_name).map_err(|_| {
+        QuotaError::new(
+            QuotaErrorKind::SandboxBlocked,
+            "无法权威解析沙盒数据目录，请检查 Sandboxie.ini",
+        )
+    })?;
     query(&root.join(r"user\current"), cancel)
 }
 
 fn query(user_root: &Path, cancel: &AtomicBool) -> Result<QuotaReport, QuotaError> {
     let path = user_root.join(r".claude\.credentials.json");
-    let root = path.ancestors().last().ok_or_else(not_logged_in)?;
-    if !path.is_absolute() || sandboxie::path_has_reparse_point_between(root, &path).unwrap_or(true)
-    {
+    if !path.is_absolute() {
         return Err(QuotaError::new(
             QuotaErrorKind::SandboxBlocked,
             "Claude 认证路径不安全",
         ));
     }
-    let raw = fs::read_to_string(path).map_err(|_| not_logged_in())?;
+    let root = path.ancestors().last().ok_or_else(not_logged_in)?;
+    if sandboxie::path_has_reparse_point_between(root, &path).unwrap_or(true) {
+        return Err(QuotaError::new(
+            QuotaErrorKind::SandboxBlocked,
+            "Claude 认证路径不安全",
+        ));
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(not_logged_in()),
+        Err(_) => {
+            return Err(QuotaError::new(
+                QuotaErrorKind::SandboxBlocked,
+                "Claude 认证路径不安全",
+            ));
+        }
+    }
+    let (_dirs, file) = crate::updater::open_verified_readonly_file(&path).map_err(|_| {
+        QuotaError::new(QuotaErrorKind::SandboxBlocked, "Claude 认证路径不安全")
+    })?;
+    let mut raw = String::new();
+    file.take(1024 * 1024)
+        .read_to_string(&mut raw)
+        .map_err(|_| not_logged_in())?;
     let (token, plan) = parse_credentials(&raw, now_unix_secs() as i64)?;
     let bearer = format!("Bearer {token}");
     let headers = [
@@ -114,6 +143,22 @@ fn parse_response(
     plan: Option<String>,
 ) -> Result<QuotaReport, QuotaError> {
     let v = response.usage_json(EXPIRED)?;
+    let recognized = [
+        "five_hour",
+        "seven_day",
+        "seven_day_sonnet",
+        "seven_day_opus",
+        "seven_day_oauth_apps",
+        "extra_usage",
+    ]
+    .into_iter()
+    .any(|key| v.get(key).is_some());
+    if !recognized {
+        return Err(QuotaError::new(
+            QuotaErrorKind::Network,
+            "Claude 额度响应缺少有效字段",
+        ));
+    }
     let mut buckets = Vec::new();
     for (key, group, label) in [
         ("five_hour", "Claude", "5h 窗口"),
@@ -251,6 +296,29 @@ mod tests {
         assert!(r.extra_note.is_none());
         let note = extra_note(&json!({"is_enabled":true,"used_credits":5,"monthly_limit":50}));
         assert_eq!(note.as_deref(), Some("额外用量: 5/50"));
+    }
+
+    #[test]
+    fn filters_untrusted_plan_fields_independently() {
+        let plan = |subscription: &str, tier: &str| {
+            let data = json!({"claudeAiOauth":{"accessToken":"token",
+                "subscriptionType":subscription,"rateLimitTier":tier}});
+            parse_credentials(&data.to_string(), 0).unwrap().1
+        };
+        assert_eq!(plan("Bearer xyz", "sk-test"), None);
+        assert_eq!(plan("pro", "bad\ntier").as_deref(), Some("pro"));
+        assert_eq!(plan("eyJxxx", &"a".repeat(50)), Some("a".repeat(32)));
+    }
+
+    #[test]
+    fn rejects_empty_or_error_payloads_but_allows_null_windows() {
+        for body in ["{}", r#"{"error":"unauthorized"}"#] {
+            let response = http::HttpResponse { status: 200, body: body.into() };
+            let err = parse_response(&response, None).unwrap_err();
+            assert_eq!(err.kind, QuotaErrorKind::Network);
+            assert!(!err.message.contains("unauthorized"));
+        }
+        assert!(report(json!({"five_hour":null})).buckets.is_empty());
     }
 
     #[test]

@@ -17,10 +17,16 @@ pub(crate) struct HttpResponse {
 impl HttpResponse {
     pub(super) fn usage_json(&self, expired: &str) -> Result<serde_json::Value, QuotaError> {
         match self.status {
-            200 => serde_json::from_str::<serde_json::Value>(&self.body)
-                .ok()
-                .filter(|v| v.is_object())
-                .ok_or_else(|| network("额度响应格式无效")),
+            200 => {
+                let value = serde_json::from_str::<serde_json::Value>(&self.body)
+                    .ok()
+                    .filter(|v| v.is_object())
+                    .ok_or_else(|| network("额度响应格式无效"))?;
+                if value.get("error").is_some_and(|e| !e.is_null()) {
+                    return Err(network("额度接口返回错误载荷"));
+                }
+                Ok(value)
+            }
             401 | 403 => Err(QuotaError::new(QuotaErrorKind::TokenExpired, expired)),
             429 => Err(QuotaError::new(
                 QuotaErrorKind::RateLimited,
@@ -259,6 +265,17 @@ pub(crate) fn get_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_non_null_errors_even_with_usage_fields() {
+        let mut response = HttpResponse {
+            status: 200,
+            body: r#"{"error":"unauthorized","plan_type":"pro"}"#.into(),
+        };
+        assert_eq!(response.usage_json("").unwrap_err(), network("额度接口返回错误载荷"));
+        response.body = r#"{"error":null,"plan_type":"pro"}"#.into();
+        assert!(response.usage_json("").is_ok());
+    }
 
     #[test]
     fn restricts_authority_and_path() {

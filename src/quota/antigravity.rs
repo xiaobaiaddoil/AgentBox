@@ -7,8 +7,14 @@ use serde_json::Value;
 
 use super::{
     QuotaBucket, QuotaError, QuotaErrorKind, QuotaQueryContext, QuotaReport, now_unix_secs,
+    sanitize_display_label,
 };
-use crate::{config::AppConfig, sandboxie};
+use crate::{config::AppConfig, sandboxie, updater};
+
+const MAX_GROUPS: usize = 16;
+const MAX_BUCKETS_PER_GROUP: usize = 16;
+const MAX_TOTAL_BUCKETS: usize = 32;
+const MAX_GROUP_NAME_CHARS: usize = 48;
 
 fn valid_exe(path: &Path) -> bool {
     path.is_file() && !sandboxie::path_has_any_reparse_point_from_root(path)
@@ -45,12 +51,36 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), QuotaError> {
     Ok(())
 }
 
+fn check_common_guards(ctx: &QuotaQueryContext) -> Result<(), QuotaError> {
+    if ctx.is_admin {
+        return Err(QuotaError::new(
+            QuotaErrorKind::SandboxBlocked,
+            "当前以管理员权限运行，为避免高权限执行外部 CLI 已禁止查询 Antigravity 额度",
+        ));
+    }
+    if ctx.is_security_stale() {
+        return Err(QuotaError::new(
+            QuotaErrorKind::SandboxBlocked,
+            "安全状态已变更，本次查询已中止，请重试",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn query_host(
     ctx: &QuotaQueryContext,
     cancel: &AtomicBool,
 ) -> Result<QuotaReport, QuotaError> {
     check_cancel(cancel)?;
+    check_common_guards(ctx)?;
     let exe = agy_exe(&ctx.cfg)?;
+    let _agy_lock = updater::verify_locked_publisher(&exe, "Google LLC").map_err(|_| {
+        QuotaError::new(
+            QuotaErrorKind::SandboxBlocked,
+            "agy.exe 未通过 Google LLC 数字签名核验",
+        )
+    })?;
+    check_common_guards(ctx)?;
     run_usage(Command::new(&exe), "agy usage", cancel)
 }
 
@@ -67,6 +97,7 @@ pub(crate) fn query_box(
             "AgentBox 当前运行于沙盒内，无法跨沙盒查询其他账号额度",
         ));
     }
+    check_common_guards(ctx)?;
     if ctx.ini_read_error.is_some() || ctx.last_reload_error.is_some() {
         return Err(QuotaError::new(
             blocked,
@@ -93,6 +124,22 @@ pub(crate) fn query_box(
     if let Some(err) = sandboxie::check_antigravity_auth_isolation_error(&ctx.cfg, box_name) {
         return Err(QuotaError::new(blocked, format!("隔离预检未通过：{err}")));
     }
+    let box_dir = sandboxie::resolve_box_data_dir_authoritative(&ctx.cfg, box_name).map_err(|_| {
+        QuotaError::new(blocked, "无法权威解析沙盒数据目录，请检查 Sandboxie.ini")
+    })?;
+    let box_user = box_dir.join(r"user\current");
+    match sandboxie::antigravity_launch_isolation(&ctx.cfg, box_name, "ag_agent", &box_user) {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return Err(QuotaError::new(
+                blocked,
+                "该沙盒尚未完成 Antigravity 凭据隔断准备，请先从「工作台」启动一次或重新同步",
+            ));
+        }
+        Err(err) => {
+            return Err(QuotaError::new(blocked, format!("隔离预检未通过：{err}")));
+        }
+    }
     let start = Path::new(ctx.cfg.sandboxie_dir.trim()).join("Start.exe");
     if !valid_exe(&start) {
         return Err(QuotaError::new(
@@ -100,11 +147,18 @@ pub(crate) fn query_box(
             "未找到 Sandboxie Start.exe，请检查管理页基础路径",
         ));
     }
+    let _start_lock = updater::open_verified_readonly_file(&start).map_err(|_| {
+        QuotaError::new(blocked, "Sandboxie Start.exe 路径校验失败")
+    })?;
     let exe = agy_exe(&ctx.cfg)?;
-    let mut cmd = Command::new(start);
+    let _agy_lock = updater::verify_locked_publisher(&exe, "Google LLC").map_err(|_| {
+        QuotaError::new(blocked, "agy.exe 未通过 Google LLC 数字签名核验")
+    })?;
+    check_common_guards(ctx)?;
+    let mut cmd = Command::new(&start);
     cmd.arg(format!("/box:{box_name}"))
         .args(["/silent", "/hide_window", "/wait"])
-        .arg(exe);
+        .arg(&exe);
     run_usage(cmd, &format!("Start.exe [{box_name}] agy usage"), cancel)
 }
 
@@ -115,7 +169,8 @@ fn run_usage(
 ) -> Result<QuotaReport, QuotaError> {
     check_cancel(cancel)?;
     cmd.args(["usage", "--json"]).creation_flags(0x0800_0000);
-    let result = sandboxie::run_command_output_with_timeout(&mut cmd, 25_000, label);
+    let result =
+        sandboxie::run_command_output_with_timeout_cancel(&mut cmd, 25_000, label, Some(cancel));
     check_cancel(cancel)?;
     let output = result.map_err(|err| QuotaError::new(QuotaErrorKind::Network, err))?;
     parse_agy_command_output(&output)
@@ -220,13 +275,19 @@ pub(crate) fn parse_agy_usage_json(stdout: &str, now_unix: u64) -> Result<QuotaR
         .and_then(Value::as_array_mut)
         .ok_or_else(invalid)?;
     let mut buckets = Vec::new();
-    for group in groups {
-        let name = match field(group, "name").unwrap_or_default() {
+    for group in groups.iter_mut().take(MAX_GROUPS) {
+        if buckets.len() >= MAX_TOTAL_BUCKETS {
+            break;
+        }
+        let raw_name = field(group, "name").unwrap_or_default();
+        let mapped = match raw_name {
             "Gemini Models" => "Gemini",
             "Claude and GPT models" => "Claude & GPT",
-            name => name,
-        }
-        .to_owned();
+            other => other,
+        };
+        let Some(name) = sanitize_display_label(mapped, MAX_GROUP_NAME_CHARS) else {
+            return Err(invalid());
+        };
         let windows = group
             .get_mut("buckets")
             .and_then(Value::as_array_mut)
@@ -236,23 +297,30 @@ pub(crate) fn parse_agy_usage_json(stdout: &str, now_unix: u64) -> Result<QuotaR
             Some("weekly") => 1,
             _ => 2,
         });
-        for bucket in windows {
+        for bucket in windows.iter().take(MAX_BUCKETS_PER_GROUP) {
+            if buckets.len() >= MAX_TOTAL_BUCKETS {
+                break;
+            }
             let label = match field(bucket, "window") {
-                Some("5h") => "5h 窗口",
-                Some("weekly") => "周限额",
+                Some("5h") => "5h 窗口".to_string(),
+                Some("weekly") => "周限额".to_string(),
                 _ => field(bucket, "name")
                     .or_else(|| field(bucket, "id"))
+                    .and_then(|raw| sanitize_display_label(raw, 32))
                     .ok_or_else(invalid)?,
             };
             let fraction = bucket["remaining_fraction"].as_f64().ok_or_else(invalid)?;
+            if !fraction.is_finite() {
+                return Err(invalid());
+            }
             buckets.push(QuotaBucket {
                 group: name.clone(),
-                label: label.to_owned(),
+                label,
                 remaining_fraction: (fraction as f32).clamp(0.0, 1.0),
                 reset_at_unix: field(bucket, "reset_time")
                     .filter(|s| s.is_ascii())
                     .and_then(super::parse_rfc3339_unix),
-                detail: field(bucket, "description").map(str::to_owned),
+                detail: None,
             });
         }
     }

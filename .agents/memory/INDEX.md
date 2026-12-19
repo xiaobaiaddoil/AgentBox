@@ -17,3 +17,4 @@
 - [2026-12-17 - 沙盒全盘直通宿主机目录与原生用户令牌（Full Host Access）](./notes/2026-12-17-sandbox-full-host-access.md)：默认开启 `fullHostAccess`，以全盘 `OpenPipePath=A:\..Z:\` + `\Device\Mup\*` + `DontOpenForBoxed=n` + `BlockNetworkFiles=n` + `OriginalToken=y` 实现开发无阻，同时以跨盒 `ClosedFilePath`、OS Vault/Updater `WriteFilePath`、`Sandboxie.ini` `ReadFilePath` 与精化 GPT Fail-Closed 预检守住多账号隔离边界。
 - [2026-12-17 - 本机 AI Agent 程序更新中心架构与安全边界](./notes/2026-12-17-agent-updater.md)：新增第四标签页「更新」与零新增第三方 crate 的原生 WinHTTP/BCrypt/WinTrust 更新引擎，确立 9 项内置目录、生效副本探测、精确冲突关闭、独立状态机互锁与自定义条目逐条容错约定。
 - [2026-12-17 - 更正全盘直通下的 Antigravity 状态保存](./notes/2026-12-17-sandbox-full-host-access.md)：保留文件通配隔离，精确匹配重命名所需的父目录，维持会话和锁目录共享。
+- [2026-12-19 - 各账号只读额度查询看板（Antigravity / Codex / Claude Code）](./notes/2026-12-19-account-quota-dashboard.md)：新增第 5 标签页「额度」与零新增依赖只读额度引擎，确立纯只读不刷新 OAuth、Google LLC 签名锁定、沙盒读前隔离预检、单协调线程与账号指纹失效约定。

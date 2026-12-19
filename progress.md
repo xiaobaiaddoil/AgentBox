@@ -1358,3 +1358,36 @@
 - 改动文件清单：
   - `progress.md`：追加 `refactor/simplify-surface-and-harden` 合入 `main` 的验证与回滚记录。
 - 回滚方式：在 `main` 上执行 `git revert -m 1 5304395` 即可安全撤销本次合入而不改写历史。
+
+
+## 2026-12-19 - Task: 新增「各账号各自额度查询」功能（独立「额度」标签页 + 只读额度引擎 + Codex Swarm 并行开发与对抗审查加固）
+
+### What was done
+- 基于已合并的最新 `main`（`295f61f`）创建功能分支 `feature/account-quota`，冻结 `src/quota.rs` 契约骨架后编排 **3 路本地 Codex CLI 并行开发**（`swarm/quota-http`、`swarm/quota-ag`、`swarm/quota-ui` 各自独立 worktree）与 **第 4 路 Codex 对抗安全审查**，并完成全部 18 项（7 P0 + 7 P1 + 4 P2）审查加固与回归测试：
+  - **纯只读多厂商额度查询引擎（`src/quota.rs`、`src/quota/{http,codex,claude,antigravity,tests}.rs`）**：
+    - 零新增第三方 crate，覆盖 **Antigravity**（各托管沙盒与宿主机 via `agy usage --json`）、**OpenAI Codex**（认证档案库 / 宿主机 / 独立沙盒 via 原生 WinHTTP `https://chatgpt.com/backend-api/wham/usage`）与 **Claude Code**（宿主机 / 沙盒 via 原生 WinHTTP `https://api.anthropic.com/api/oauth/usage`）；
+    - 全链路严格只读（绝不触发 OAuth Refresh Token 刷新或写回任何凭据文件，本地快失败检查 JWT `exp` / `expiresAt`）；Codex 档案在内存中比对宿主机及已绑定沙盒 `last_refresh` 择优取最新 Token，且强制校验账号身份与 `account_id` 工作区双重一致；
+    - WinHTTP 固定域名并启用 `WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION` 杜绝 Bearer 重定向泄露，拦截 CRLF/NUL 请求头注入、1 MiB 超长响应与含非空 `"error"` 或缺少特征字段的畸形 HTTP 200 载荷；本地凭据均经祖先目录锁定 + `FILE_FLAG_OPEN_REPARSE_POINT` 验证句柄读取，沙盒路径必须通过权威 `Sandboxie.ini` 解析；
+    - Antigravity 沙盒查询强制执行非管理员态、非沙盒内、权威目录解析、只读 `antigravity_launch_isolation` 预检、活体 `security_epoch`、取消信号即时中断等待，以及 `agy.exe` 的目录锁定 + Google LLC Authenticode 签名核验；所有 UI 展示字段经凭据特征过滤与长度/数量上限防护（最多 16 组 / 32 窗口）防泄露与内存放大。
+  - **独立「额度」第 5 顶层标签页（`src/ui.rs`）**：
+    - 新增顶层标签页 `ActiveTab::Quotas`（`工作台 / 账号 / 额度 / 更新 / 管理`），目标发现下沉至后台快照线程复用已解析 INI，UI 使用单持久协调线程 + 可替换待执行槽位与受限并发池（HTTP 最多 4 路、Antigravity 最多 2 路），完全不占用 `is_busy`；
+    - 支持按厂商筛选、一键批量/分类/单项刷新与即时取消、色阶进度条与饱和计算重置倒计时、Codex 档案与宿主机 `@host` 绑定徽章，以及按 `identity_fingerprint` 缓存失效与迟到旧事件丢弃。
+  - **文档与部署**：同步更新 `docs/ARCHITECTURE_AND_GUIDE.md`、新增 `.agents/memory/notes/2026-12-19-account-quota-dashboard.md` 并更新 `.agents/memory/INDEX.md`；Release 产物部署至根目录 `E:\Projects\AgentBox\AgentBox.exe`（原程序备份为 `AgentBox.old.20261220-003159.exe`）。保留工作区未提交的 `AGENTS.md` 未触动；未合并 `main`、未推送远端。
+
+### Testing
+- `cargo test --offline --quiet`：**218 passed; 0 failed; 0 ignored**（1.43s，含 45 项新增额度引擎/安全加固/UI 布局与并发回归测试）。
+- `cargo clippy --offline --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**退出码 0（0 errors, 0 warnings）**。
+- `cargo build --release --offline --target-dir target/release_stage`：**成功**（41.73s）。
+- 根目录部署校验：`E:\Projects\AgentBox\AgentBox.exe`（`5,791,744` bytes）与 `target\release_stage\release\AgentBox.exe` SHA-256 逐字节一致，均为 `EBFD349EFA55C10B65200A746B17ED65208A59642B5FC93CF7C1122C357739AB`。
+- 宿主机实机未验证项（当前代理运行于沙盒内）：宿主机直接启动新 `AgentBox.exe` 后在「额度」页实际点击「查询全部」联机核验 Antigravity 各托管沙盒（跨盒 `Start.exe` + `agy.exe` Google LLC 签名核验）、Codex 档案库与 Claude Code 实时配额返回需由用户在宿主机完成复测。
+
+### Notes
+- 改动文件清单：
+  - `src/quota.rs`、`src/quota/{http,codex,claude,antigravity,tests}.rs`：新增只读额度查询引擎与全套单测/加固回归测试
+  - `src/ui.rs`：新增第 5 顶层标签页「额度」、后台快照目标发现、单持久协调线程与 UI 回归测试
+  - `src/main.rs`：注册 `mod quota`
+  - `src/sandboxie.rs`：暴露 `antigravity_launch_isolation`、`resolve_box_data_dir_authoritative`、`resolve_box_data_dir_with_lines` 与可取消超时子进程辅助函数
+  - `src/updater.rs`：暴露目录锁定与签名/只读文件校验原语（`verify_locked_publisher`、`open_verified_readonly_file`）
+  - `docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/INDEX.md`、`.agents/memory/notes/2026-12-19-account-quota-dashboard.md`、`progress.md`
+  - 运行产物（未纳入 Git）：`AgentBox.exe`（旧备份 `AgentBox.old.20261220-003159.exe`）
+- 回滚方式：功能位于独立分支 `feature/account-quota`（基线 `main` `295f61f`）；如需回退程序，退出 `AgentBox.exe` 后将 `AgentBox.old.20261220-003159.exe` 恢复为 `AgentBox.exe`；源码可随时 `git checkout main`（注意保留工作区未提交的 `AGENTS.md`）。
