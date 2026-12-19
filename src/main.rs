@@ -2,6 +2,7 @@
 
 mod agents;
 mod config;
+mod quota;
 mod sandboxie;
 mod ui;
 mod updater;

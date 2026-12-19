@@ -4499,7 +4499,7 @@ fn validate_codex_auth_json_bytes(bytes: &[u8]) -> Result<String, String> {
     })
 }
 
-fn extract_codex_last_refresh(raw: &str) -> Option<String> {
+pub(crate) fn extract_codex_last_refresh(raw: &str) -> Option<String> {
     let v = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')).ok()?;
     v.get("last_refresh")
         .and_then(|x| x.as_str())
@@ -4545,7 +4545,7 @@ fn write_file_atomic_checked(
     Ok(())
 }
 
-fn read_codex_auth_binding_marker(box_user: &Path) -> Option<String> {
+pub(crate) fn read_codex_auth_binding_marker(box_user: &Path) -> Option<String> {
     let marker = box_user.join(CODEX_AUTH_BINDING_MARKER_FILE);
     if path_has_reparse_point_between(box_user, &marker).unwrap_or(true) {
         return None;
