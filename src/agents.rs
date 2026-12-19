@@ -96,7 +96,7 @@ pub const CODEX_TARGETS: &[LaunchTargetSpec] = &[
         kind: TargetKind::ElectronGui {
             supports_cdp_theme: false,
         },
-        process_names: &["ChatGPT.exe", "Codex.exe"],
+        process_names: &["ChatGPT.exe", "Codex.exe", "chatgpt-desktop.exe"],
     },
     LaunchTargetSpec {
         id: "codex_cli",

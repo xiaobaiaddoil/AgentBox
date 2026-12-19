@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::Value;
 use InstallScope::*;
 const AGENT: &str = "antigravity-hub-auto-updater-974169037036.us-central1.run.app";
 const IDE: &str = "antigravity-ide-auto-updater-974169037036.us-central1.run.app";
@@ -47,12 +48,6 @@ impl Release {
     pub fn hosts<'a>(&self, t: &'a Target) -> Result<Vec<&'a str>> {
         if self.method == Method::Npm {
             return Ok(vec!["registry.npmjs.org"]);
-        }
-        if let Some(s) = &t.custom {
-            if let Some(url) = &s.url {
-                let rest = url.strip_prefix("https://").ok_or("仅支持 HTTPS")?;
-                return Ok(vec![rest.split(['/', '?']).next().ok_or("来源缺失")?]);
-            }
         }
         Ok(match t.id() {
             "ag_agent" => vec![
@@ -274,7 +269,7 @@ pub fn expected_winget_package_id(t: &Target) -> Option<&str> {
         "windsurf" => Some("Codeium.Windsurf"),
         "ag_agent" => Some("Google.Antigravity"),
         "ag_ide" => Some("Google.AntigravityIDE"),
-        _ => t.custom.as_ref().and_then(|s| s.package_id.as_deref()),
+        _ => None,
     }
 }
 
@@ -311,30 +306,6 @@ pub fn resolve(
         if action != Action::Download && id != "windsurf" {
             return Release::new(None, String::new(), Method::Winget(package_id.clone()));
         }
-    }
-    if let Some(spec) = &t.custom {
-        let method = Method::Setup(spec.installer.ok_or("该通道不提供直链")?);
-        let mut r = if let (Some(repo), Some(pattern)) = (&spec.repo, &spec.asset_pattern) {
-            github(
-                &fetch(&format!(
-                    "https://api.github.com/repos/{repo}/releases/latest"
-                ))?,
-                repo,
-                pattern,
-                method,
-            )?
-        } else {
-            Release::new(
-                spec.version.clone(),
-                spec.url.clone().ok_or("缺少 URL")?,
-                method,
-            )?
-        };
-        if let Some(h) = &spec.sha256 {
-            r.digest = Some(trust::hex(h, 32)?)
-        }
-        r.publisher = spec.publisher.clone();
-        return Ok(r);
     }
     match id {
         "ag_agent" => agent(&transport::metadata(

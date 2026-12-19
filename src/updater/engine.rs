@@ -357,7 +357,6 @@ fn clear_under(dir: &Path, depth: usize) -> Result<usize> {
     Ok(removed)
 }
 
-#[allow(dead_code, reason = "Stage 2 cache controls")]
 pub fn clear_cache() -> Result<usize> {
     let root = cache_root()?;
     match fs::symlink_metadata(&root) {
@@ -487,7 +486,6 @@ pub fn prepare(
         let final_url = transport::get(
             &r.url,
             &r.hosts(t)?,
-            transport::pin_public_dns(t),
             MAX_INSTALLER_BYTES,
             cancel,
             |bytes, p| {
@@ -622,9 +620,6 @@ pub fn permitted(t: &Target, l: &LocalInstall, r: &Release) -> bool {
     let Ok(current) = Version::parse(&l.version) else {
         return false;
     };
-    if !t.trusted {
-        return false;
-    }
     if !r
         .version
         .as_ref()
@@ -633,8 +628,7 @@ pub fn permitted(t: &Target, l: &LocalInstall, r: &Release) -> bool {
         return false;
     }
     if l.scope == InstallScope::Machine
-        && (t.custom.is_some()
-            || r.publisher.is_none()
+        && (r.publisher.is_none()
             || !matches!(t.id(), "ag_agent" | "ag_ide" | "cursor" | "windsurf"))
     {
         return false;
@@ -993,167 +987,6 @@ pub fn deploy(
     }
 }
 
-pub(super) fn clean_copy(
-    target: &Target,
-    copy: &LocalInstall,
-    method: &detect::CleanupMethod,
-    cancel: &AtomicBool,
-) -> Result<()> {
-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-    transport::check(cancel)?;
-    match method {
-        detect::CleanupMethod::DeletePortableFile => {
-            if copy.kind != InstallKind::Portable || copy.scope != InstallScope::User {
-                return Err("仅允许自动删除用户级便携单文件副本。".into());
-            }
-            safe_path(&copy.exe_path)?;
-            if shared_host(&copy.exe_path)
-                || !copy
-                    .exe_path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-            {
-                return Err("安全保护：拒绝删除系统共享宿主或非可执行文件。".into());
-            }
-            let parent = copy.exe_path.parent().ok_or("无效副本路径")?;
-            let dirs = directories(parent, false)?;
-            let removed = remove_exact_file(&copy.exe_path)?;
-            drop(dirs);
-            if !removed {
-                return Err("目标不是普通文件或含重解析点，已拒绝删除。".into());
-            }
-            // Gently remove dedicated legacy `.gemini\bin` directory ONLY if completely empty.
-            if copy
-                .install_dir
-                .to_string_lossy()
-                .replace('/', r"\")
-                .trim_end_matches('\\')
-                .to_ascii_lowercase()
-                .ends_with(r"\.gemini\bin")
-            {
-                let _ = fs::remove_dir(&copy.install_dir);
-            }
-            Ok(())
-        }
-        detect::CleanupMethod::NpmUninstall { prefix, package } => {
-            if copy.scope != InstallScope::User {
-                return Err("仅允许自动卸载用户级 npm 全局副本，系统级副本请手动移除。".into());
-            }
-            if !matches!(&copy.kind, InstallKind::NpmGlobal { prefix: p, package: pkg } if p == prefix && pkg == package)
-                || target.package() != Some(package.as_str())
-            {
-                return Err("npm 副本身份与卸载参数不匹配。".into());
-            }
-            safe_path(prefix)?;
-            safe_path(&copy.install_dir)?;
-            safe_path(&copy.exe_path)?;
-            if !npm_name(package) {
-                return Err("非法 npm 包名。".into());
-            }
-            // Verify target directory and entrypoint safety (no reparse points or external hardlinks).
-            {
-                let _install_locks = directories(&copy.install_dir, false)?;
-                let local = lock_file(&copy.exe_path)?;
-                verify_local_install_file(copy, &local)?;
-            }
-            let (node, cli) = npm_tools(prefix)?;
-            let _dirs = directories(cli.parent().unwrap(), false)?;
-            let node_file = lock_file(&node)?;
-            if !matches!(
-                trust::publisher(&node, &node_file).as_deref(),
-                Some("OpenJS Foundation" | "Node.js Foundation")
-            ) {
-                return Err("Node 运行时数字签名不可信，已拒绝执行 npm 卸载。".into());
-            }
-            let _cli = lock_file(&cli)?;
-            transport::check(cancel)?;
-            let mut cmd = Command::new(node);
-            cmd.arg(cli)
-                .args(["uninstall", "--global", "--prefix"])
-                .arg(prefix)
-                .args(["--no-audit", "--no-fund"])
-                .arg(package)
-                .creation_flags(CREATE_NO_WINDOW);
-            let out = sandboxie::run_command_output_with_timeout(&mut cmd, 120_000, "npm uninstall")?;
-            transport::check(cancel)?;
-            if !out.status.success() {
-                let err_msg = String::from_utf8_lossy(&out.stderr);
-                let brief = err_msg.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-                return Err(format!(
-                    "npm uninstall 失败 ({:?}){}",
-                    out.status.code(),
-                    if brief.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {brief}")
-                    }
-                ));
-            }
-            if copy.exe_path.exists() {
-                return Err(format!(
-                    "npm uninstall 返回成功但目标入口仍存在：{}",
-                    copy.exe_path.display()
-                ));
-            }
-            Ok(())
-        }
-        detect::CleanupMethod::WingetUninstall { package_id } => {
-            if copy.scope != InstallScope::User {
-                return Err("仅允许自动卸载用户级 WinGet 副本，系统级副本请手动卸载。".into());
-            }
-            if !matches!(&copy.kind, InstallKind::Winget { package_id: id } if id == package_id)
-                || !source::winget_package_allowed(target, package_id)
-            {
-                return Err("WinGet 副本身份与目标允许列表不匹配。".into());
-            }
-            if !atom(package_id) || !package_id.contains('.') {
-                return Err("非法 WinGet 包 ID。".into());
-            }
-            if copy.version.is_empty() || Version::parse(&copy.version).is_err() {
-                return Err("WinGet 副本缺少有效版本号，拒绝执行未绑定版本的卸载。".into());
-            }
-            let path = winget()?;
-            let file = lock_file(&path)?;
-            if trust::publisher(&path, &file).as_deref() != Some("Microsoft Corporation") {
-                return Err("WinGet 数字签名不可信，已拒绝执行卸载。".into());
-            }
-            transport::check(cancel)?;
-            let mut cmd = Command::new(&path);
-            cmd.args([
-                "uninstall",
-                "--id",
-                package_id,
-                "--exact",
-                "--source",
-                "winget",
-                "--scope",
-                "user",
-                "--version",
-                &copy.version,
-                "--disable-interactivity",
-            ])
-            .creation_flags(CREATE_NO_WINDOW);
-            let out =
-                sandboxie::run_command_output_with_timeout(&mut cmd, 120_000, "WinGet uninstall")?;
-            transport::check(cancel)?;
-            if !out.status.success() {
-                return Err(format!("WinGet 卸载失败 ({:?})", out.status.code()));
-            }
-            if copy.exe_path.exists() {
-                return Err(format!(
-                    "WinGet 卸载返回成功但目标副本仍存在：{}",
-                    copy.exe_path.display()
-                ));
-            }
-            Ok(())
-        }
-        detect::CleanupMethod::ManualNativeUninstall => {
-            Err("原生安装目录或系统级应用不支持自动删除，请通过 Windows 卸载程序或打开目录手动移除。".into())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1187,11 +1020,7 @@ mod tests {
 
     #[test]
     fn cache_ignores_remote_filenames() {
-        let t = Target {
-            id: "cursor".into(),
-            custom: None,
-            trusted: true,
-        };
+        let t = Target { id: "cursor".into() };
         let root = Path::new(r"C:\Users\me\AppData\Local\AgentBox\updates");
         let mut r = Release {
             version: Some("2.10.0".into()),
@@ -1284,8 +1113,6 @@ mod tests {
     fn cached_artifact_requires_current_digest_and_single_link() {
         let t = Target {
             id: "gemini_cli".into(),
-            custom: None,
-            trusted: true,
         };
         let path = winapi::unique_temp_path(&env::temp_dir().join("agentbox-package"));
         fs::write(&path, b"package").unwrap();
@@ -1369,106 +1196,6 @@ mod tests {
         assert_eq!(names.len(), 2);
         drop(src_file);
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn clean_portable_copy_deletes_exact_file_and_rejects_hardlink_junction_and_shared_host() {
-        let root = winapi::unique_temp_path(&env::temp_dir().join("agentbox-clean-copy"));
-        let bin = root.join(r".gemini\bin");
-        fs::create_dir_all(&bin).unwrap();
-        let legacy = bin.join("agy.exe");
-        let sibling = root.join("official_agy.exe");
-        fs::write(&legacy, b"old-agy").unwrap();
-        fs::write(&sibling, b"new-agy").unwrap();
-
-        let target = Target {
-            id: "agy_cli".into(),
-            custom: None,
-            trusted: true,
-        };
-        let copy = LocalInstall {
-            exe_path: legacy.clone(),
-            install_dir: bin.clone(),
-            version: "1.5.24".into(),
-            kind: InstallKind::Portable,
-            scope: InstallScope::User,
-        };
-        let cancel = AtomicBool::new(false);
-        clean_copy(&target, &copy, &detect::CleanupMethod::DeletePortableFile, &cancel).unwrap();
-        assert!(!legacy.exists());
-        // Empty `.gemini\bin` is tidied automatically, while sibling official file stays intact.
-        assert!(!bin.exists());
-        assert_eq!(fs::read(&sibling).unwrap(), b"new-agy");
-
-        // Hardlink to official binary must be rejected without deleting either file.
-        fs::create_dir_all(&bin).unwrap();
-        fs::hard_link(&sibling, &legacy).unwrap();
-        assert!(
-            clean_copy(&target, &copy, &detect::CleanupMethod::DeletePortableFile, &cancel).is_err()
-        );
-        assert!(legacy.exists() && sibling.exists());
-        fs::remove_file(&legacy).unwrap();
-
-        // Shared host executable (e.g. node.exe) and Machine-scope portable must be rejected.
-        let node = bin.join("node.exe");
-        fs::write(&node, b"node").unwrap();
-        let shared_copy = LocalInstall {
-            exe_path: node.clone(),
-            ..copy.clone()
-        };
-        assert!(
-            clean_copy(&target, &shared_copy, &detect::CleanupMethod::DeletePortableFile, &cancel)
-                .is_err()
-        );
-        assert!(node.exists());
-        fs::remove_file(&node).unwrap();
-
-        let machine_copy = LocalInstall {
-            exe_path: sibling.clone(),
-            install_dir: root.clone(),
-            scope: InstallScope::Machine,
-            ..copy
-        };
-        assert!(
-            clean_copy(&target, &machine_copy, &detect::CleanupMethod::DeletePortableFile, &cancel)
-                .is_err()
-        );
-        assert!(sibling.exists());
-
-        // Junction ancestor must be rejected without touching the external target.
-        let external = winapi::unique_temp_path(&env::temp_dir().join("agentbox-clean-ext"));
-        fs::create_dir(&external).unwrap();
-        let ext_exe = external.join("agy.exe");
-        fs::write(&ext_exe, b"keep-external").unwrap();
-        let link = root.join("junc");
-        let mk = Command::new("cmd.exe")
-            .args(["/d", "/c", "mklink", "/J"])
-            .arg(&link)
-            .arg(&external)
-            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-            .output()
-            .unwrap();
-        assert!(mk.status.success());
-        let junc_copy = LocalInstall {
-            exe_path: link.join("agy.exe"),
-            install_dir: link.clone(),
-            version: "1.5.24".into(),
-            kind: InstallKind::Portable,
-            scope: InstallScope::User,
-        };
-        assert!(
-            clean_copy(&target, &junc_copy, &detect::CleanupMethod::DeletePortableFile, &cancel)
-                .is_err()
-        );
-        assert_eq!(fs::read(&ext_exe).unwrap(), b"keep-external");
-
-        fs::remove_dir(link).unwrap();
-        fs::remove_file(ext_exe).unwrap();
-        fs::remove_dir(external).unwrap();
-        fs::remove_file(sibling).unwrap();
-        fs::remove_dir(&bin).unwrap();
-        fs::remove_dir(bin.parent().unwrap()).unwrap();
-        fs::remove_dir(root).unwrap();
     }
 
     #[test]

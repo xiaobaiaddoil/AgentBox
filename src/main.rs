@@ -57,11 +57,8 @@ struct CliArgs {
     close_running: bool,
     user_home: Option<String>,
     config_path: Option<PathBuf>,
-    chrome: Option<String>,
     chrome_b64: Option<String>,
-    profile: Option<String>,
     profile_b64: Option<String>,
-    clear_profile: bool,
     progids: Option<String>,
     apply_chrome: bool,
     clear_wincred: Option<winapi::AntigravityIsolation>,
@@ -83,11 +80,8 @@ fn parse_cli_args_from<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
         close_running: false,
         user_home: None,
         config_path: None,
-        chrome: None,
         chrome_b64: None,
-        profile: None,
         profile_b64: None,
-        clear_profile: false,
         progids: None,
         apply_chrome: false,
         clear_wincred: None,
@@ -128,11 +122,8 @@ fn parse_cli_args_from<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
                     out.config_path = Some(PathBuf::from(v));
                 }
             }
-            "--chrome" => out.chrome = iter.next(),
             "--chrome-b64" => out.chrome_b64 = iter.next(),
-            "--profile" => out.profile = iter.next(),
             "--profile-b64" => out.profile_b64 = iter.next(),
-            "--clear-profile" => out.clear_profile = true,
             "--progids" => out.progids = iter.next(),
             "--apply-chrome" => out.apply_chrome = true,
             "--clear-wincred" => out.clear_wincred = Some(winapi::AntigravityIsolation::Full),
@@ -281,21 +272,6 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
         };
     }
 
-    // In-sandbox native WinCred tombstone writer (never touches host Credential Manager)
-    if action == "clear-antigravity-wincred-in-box" {
-        return match winapi::tombstone_antigravity_wincred_in_sandbox(winapi::AntigravityIsolation::Full) {
-            Ok(_) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::from(1),
-        };
-    }
-
-    if action == "clear-openai-wincred-in-box" {
-        return match winapi::tombstone_openai_wincred_in_sandbox() {
-            Ok(_) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::from(1),
-        };
-    }
-
     // Combined single-invocation in-sandbox preflight + target launcher (eliminates cold-start SBIE2308 race)
     if action == "prepare-box-in-box" {
         let progids: Vec<String> = cli
@@ -311,7 +287,7 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
                 Some(s) => s,
                 None => return ExitCode::from(1),
             },
-            None => cli.chrome.unwrap_or_default(),
+            None => String::new(),
         };
         let decoded_profile = match cli.profile_b64.as_deref() {
             Some(b64) => match sandboxie::decode_base64_utf8(b64) {
@@ -324,12 +300,7 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
                 }
                 None => return ExitCode::from(1),
             },
-            None => cli
-                .profile
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string()),
+            None => None,
         };
         let req = sandboxie::PrepareBoxRequest {
             apply_chrome: cli.apply_chrome,
@@ -344,81 +315,6 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
             theme_vbs: cli.theme_vbs,
         };
         return ExitCode::from(sandboxie::prepare_box_in_current_process(&req));
-    }
-
-    // In-sandbox native Win32 Chrome Profile writer (zero reg.exe / temp files / UAC / space-splitting)
-    if action == "apply-chrome-profile-in-box" {
-        let progids: Vec<String> = cli
-            .progids
-            .as_deref()
-            .unwrap_or("")
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let explicit_chrome = match cli.chrome_b64.as_deref() {
-            Some(b64) => match sandboxie::decode_base64_utf8(b64) {
-                Some(raw) => {
-                    let trimmed = raw.trim().to_string();
-                    if trimmed.is_empty() {
-                        return ExitCode::from(1);
-                    }
-                    Some(trimmed)
-                }
-                None => return ExitCode::from(1),
-            },
-            None => match cli.chrome {
-                Some(raw) => {
-                    let trimmed = raw.trim().to_string();
-                    if trimmed.is_empty() {
-                        return ExitCode::from(1);
-                    }
-                    Some(trimmed)
-                }
-                None => None,
-            },
-        };
-        let explicit_profile = if cli.clear_profile {
-            Some(String::new())
-        } else {
-            match cli.profile_b64.as_deref() {
-                Some(b64) => match sandboxie::decode_base64_utf8(b64) {
-                    Some(raw) => {
-                        let trimmed = raw.trim().to_string();
-                        if trimmed.is_empty() {
-                            return ExitCode::from(1);
-                        }
-                        Some(trimmed)
-                    }
-                    None => return ExitCode::from(1),
-                },
-                None => cli.profile,
-            }
-        };
-        if let (Some(chrome), Some(raw_profile)) = (&explicit_chrome, &explicit_profile) {
-            let profile = Some(raw_profile.trim()).filter(|s| !s.is_empty());
-            return match sandboxie::apply_chrome_profile_in_current_process(
-                chrome, profile, &progids,
-            ) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(_) => ExitCode::from(1),
-            };
-        }
-
-        let cfg = AppConfig::load_with_backup(&cfg_path, cli.user_home.as_deref(), false);
-        if cfg.load_error.is_some() {
-            return ExitCode::from(2);
-        }
-        let box_name = cli.box_name.as_deref().unwrap_or("");
-        let chrome = explicit_chrome.as_deref().unwrap_or(&cfg.chrome_exe);
-        let profile = match explicit_profile.as_deref() {
-            Some(p) => Some(p.trim()).filter(|s| !s.is_empty()),
-            None => cfg.get_box_chrome_profile(box_name),
-        };
-        return match sandboxie::apply_chrome_profile_in_current_process(chrome, profile, &progids) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::from(1),
-        };
     }
 
     if winapi::is_in_sandbox() {

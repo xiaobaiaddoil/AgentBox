@@ -1,5 +1,4 @@
 use super::*;
-use serde_json::json;
 use std::cell::{Cell, RefCell};
 
 fn local(id: &str) -> LocalInstall {
@@ -13,11 +12,7 @@ fn local(id: &str) -> LocalInstall {
     }
 }
 fn target(id: &str) -> Target {
-    Target {
-        id: id.into(),
-        custom: None,
-        trusted: true,
-    }
+    Target { id: id.into() }
 }
 fn release() -> Release {
     Release {
@@ -47,6 +42,10 @@ fn independent_nine_item_catalog() {
         c.targets.iter().map(Target::id).collect::<Vec<_>>(),
         BUILTINS
     );
+    for target in &c.targets {
+        assert_ne!(target.display_name(), target.id());
+        assert!(!target.source_label().is_empty());
+    }
     assert_eq!(
         crate::agents::BUILTIN_PRESETS
             .iter()
@@ -55,30 +54,6 @@ fn independent_nine_item_catalog() {
         8
     );
     assert!(crate::agents::get_target_spec("agy_cli").is_none());
-}
-#[test]
-fn editor_validates_specs_and_catalog_exposes_product_labels() {
-    use crate::config::CustomUpdaterItem;
-    let mut cfg = AppConfig::default();
-    let mut spec = CustomSpec::parse(&json!({"id":"sample","package":"@test/tool"})).unwrap();
-    let item = CustomUpdaterItem::from_spec(spec.clone()).unwrap();
-    assert_eq!(item.raw()["package"], "@test/tool");
-    spec.id = "cursor".into();
-    assert!(CustomUpdaterItem::from_spec(spec).is_err());
-    cfg.custom_updater_items.push(item);
-    let catalog = UpdateCatalog::new(&cfg);
-    for target in &catalog.targets[..9] {
-        assert!(target.is_builtin());
-        assert!(target.custom_spec().is_none());
-        assert_ne!(target.display_name(), target.id());
-        assert!(!target.source_label().is_empty());
-    }
-    let custom = &catalog.targets[9];
-    assert_eq!(custom.display_name(), "sample");
-    assert_eq!(custom.source_label(), "npm");
-    assert!(!custom.is_builtin());
-    assert_eq!(custom.custom_spec().unwrap().id, custom.id());
-    assert!(custom.needs_trust());
 }
 #[test]
 fn numeric_versions_and_prereleases() {
@@ -100,47 +75,6 @@ fn numeric_versions_and_prereleases() {
         "4294967296",
     ] {
         assert!(Version::parse(bad).is_err(), "{bad}")
-    }
-}
-#[test]
-fn custom_item_validation() {
-    let ok = json!({"id":"my_editor","repo":"vendor/tool","assetPattern":"setup-*.exe","exePath":r"D:\Apps\Tool\Tool.exe","installer":"inno","publisher":"Vendor","sha256":"ab".repeat(32)});
-    assert!(CustomSpec::parse(&ok).is_ok());
-    for (k, v) in [
-        ("id", "cursor"),
-        ("id", "nul"),
-        ("id", "../foo"),
-        ("repo", "a/b/c"),
-        ("repo", "a/.."),
-        ("assetPattern", "*/*.exe"),
-        ("assetPattern", "**.exe"),
-        ("exePath", r"C:\WindowsApps\foo.exe"),
-        ("exePath", r"C:\App\cmd.exe"),
-        ("installer", "shell"),
-        ("sha256", "123"),
-        ("publisher", "*"),
-        ("publisher", "bad\n"),
-        ("url", "https://example.org/tool.exe"),
-    ] {
-        let mut bad = ok.clone();
-        bad[k] = json!(v);
-        assert!(CustomSpec::parse(&bad).is_err(), "{k}={v}");
-    }
-    for name in [
-        "--global",
-        "pkg@latest",
-        "../foo",
-        "@a/b/c",
-        "https://test.com/a",
-        "A;cmd",
-    ] {
-        assert!(CustomSpec::parse(&json!({"id":"x","package":name})).is_err());
-    }
-    for name in ["--source", "vendor.*", "test.pkg -e", "../tool"] {
-        assert!(
-            CustomSpec::parse(&json!({"id":"x","packageId":name,"exePath":r"D:\Apps\Tool.exe"}))
-                .is_err()
-        );
     }
 }
 #[test]
@@ -293,7 +227,7 @@ fn machine_scope_requires_builtin_publisher_and_checks_optional_hash() {
     let mut l = local("cursor");
     l.scope = InstallScope::Machine;
     let mut r = release();
-    let mut t = target("cursor");
+    let t = target("cursor");
     assert!(engine::permitted(&t, &l, &r));
     r.digest = None;
     r.publisher = Some("Anysphere, Inc.".into());
@@ -306,8 +240,6 @@ fn machine_scope_requires_builtin_publisher_and_checks_optional_hash() {
     r = release();
     r.publisher = None;
     assert!(!engine::permitted(&t, &l, &r));
-    t.custom = Some(CustomSpec::parse(&json!({"id":"test","package":"pkg"})).unwrap());
-    assert!(!engine::permitted(&t, &l, &release()));
 }
 #[test]
 fn no_shared_host_or_basename_match() {
@@ -396,12 +328,14 @@ impl UpdateOps for Fake {
     fn conflicts(&self, _: &LocalInstall) -> Result<Vec<Conflict>> {
         Ok(self.conflicts.borrow().clone())
     }
-    fn close(&self, _: &Conflict, force: bool) -> Result<bool> {
+    fn close_batch(&self, conflicts: &[Conflict], force: bool) -> Result<Vec<Conflict>> {
         self.closes.borrow_mut().push(force);
         if force {
-            self.conflicts.borrow_mut().clear()
+            self.conflicts.borrow_mut().clear();
+            Ok(vec![])
+        } else {
+            Ok(conflicts.to_vec())
         }
-        Ok(force)
     }
     fn deploy(
         &self,
@@ -429,22 +363,13 @@ fn batch(f: &Fake) -> Batch {
 }
 #[test]
 fn missing_builtins_can_check_and_download_but_never_deploy() {
-    let tmp = winapi::unique_temp_path(&std::env::temp_dir().join("agentbox-missing-builtins"));
-    std::fs::create_dir_all(&tmp).unwrap();
-    let cfg: AppConfig = serde_json::from_value(json!({
-        "userHome": tmp.to_string_lossy(),
-        "customUpdaterItems":[{"id":"sample","package":"test"}]
-    }))
-    .unwrap();
-    cfg.confirm_custom_updater_trust_with_guard(false, 0)
-        .unwrap();
+    let cfg = AppConfig::default();
     let mut b = Batch::freeze(
         &cfg,
         &[
             ("cursor", Action::Check),
             ("ag_ide", Action::Download),
             ("ag_agent", Action::Deploy),
-            ("sample", Action::Download),
         ],
     )
     .unwrap();
@@ -468,11 +393,8 @@ fn missing_builtins_can_check_and_download_but_never_deploy() {
     assert!(check.artifact().is_none());
     assert_eq!(entries[1].status(), &Status::Downloaded);
     assert!(entries[1].artifact().is_some());
-    for e in &entries[2..] {
-        assert_eq!(e.status(), &Status::Missing);
-        assert!(e.release().is_none() && e.artifact().is_none());
-    }
-    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(entries[2].status(), &Status::Missing);
+    assert!(entries[2].release().is_none() && entries[2].artifact().is_none());
 }
 #[test]
 fn partial_failure_serial_install_and_rule_history() {
@@ -655,17 +577,11 @@ fn node_requires_exact_package_script() {
 }
 
 #[test]
-fn check_download_and_untrusted_never_deploy() {
-    let cfg: AppConfig =
-        serde_json::from_value(json!({"customUpdaterItems":[{"id":"new","package":"pkg"}]}))
-            .unwrap();
+fn check_and_download_never_deploy() {
+    let cfg = AppConfig::default();
     let mut b = Batch::freeze(
         &cfg,
-        &[
-            ("cursor", Action::Check),
-            ("ag_ide", Action::Download),
-            ("new", Action::Deploy),
-        ],
+        &[("cursor", Action::Check), ("ag_ide", Action::Download)],
     )
     .unwrap();
     let f = Fake::default();
@@ -674,7 +590,6 @@ fn check_download_and_untrusted_never_deploy() {
     b.deploy_with(&f, &c);
     assert_eq!(b.entries[0].status, Status::Available);
     assert_eq!(b.entries[1].status, Status::Downloaded);
-    assert_eq!(b.entries[2].status, Status::NeedsTrust);
     assert!(f.installed.borrow().is_empty());
     assert!(
         Batch::freeze(
@@ -696,187 +611,4 @@ fn cancellation_during_preparation_skips_conflict_resolution() {
     b.prepare_with(&f, &c, &mut |_, _| c.store(true, Ordering::Relaxed));
     assert!(b.entries.iter().all(|e| e.status == Status::Cancelled));
     assert!(f.closes.borrow().is_empty());
-}
-
-#[test]
-fn clean_duplicate_copies_enforces_official_keep_running_guard_and_reprobe() {
-    let cfg = AppConfig {
-        user_home: r"C:\Users\cc".into(),
-        ..Default::default()
-    };
-    let official = LocalInstall {
-        exe_path: PathBuf::from(r"C:\Users\cc\AppData\Local\agy\bin\agy.exe"),
-        install_dir: PathBuf::from(r"C:\Users\cc\AppData\Local\agy\bin"),
-        version: "1.5.31".into(),
-        kind: InstallKind::Portable,
-        scope: InstallScope::User,
-    };
-    let legacy = LocalInstall {
-        exe_path: PathBuf::from(r"C:\Users\cc\.gemini\bin\agy.exe"),
-        install_dir: PathBuf::from(r"C:\Users\cc\.gemini\bin"),
-        version: "1.5.24".into(),
-        kind: InstallKind::Portable,
-        scope: InstallScope::User,
-    };
-    let path_dirs = vec![r"c:\users\cc\appdata\local\agy\bin".to_string()];
-    let diag_fn = |c: &AppConfig, t: &Target, copies: &[LocalInstall]| {
-        detect::diagnose_conflict_with(c, t, copies, &path_dirs, |_| false)
-    };
-    let cancel = AtomicBool::new(false);
-
-    // 1. Refuses deleting official canonical copy.
-    let freeze = |copy: &LocalInstall, keep: Vec<LocalInstall>| CleanPlan {
-        remove: vec![FrozenCleanCopy {
-            exe_path: copy.exe_path.clone(),
-            install_dir: copy.install_dir.clone(),
-            version: copy.version.clone(),
-            kind: copy.kind.clone(),
-            scope: copy.scope,
-            method: CleanupMethod::DeletePortableFile,
-        }],
-        keep,
-    };
-    let err = clean_duplicate_copies_with(
-        &cfg,
-        "agy_cli",
-        &freeze(&official, vec![legacy.clone()]),
-        &cancel,
-        |_| Ok(Detection::Conflict(vec![official.clone(), legacy.clone()])),
-        diag_fn,
-        |_| Ok(vec![]),
-        |_, _, _, _| unreachable!(),
-    )
-    .unwrap_err();
-    assert!(err.contains("官方标准保留副本"), "{err}");
-
-    // 2. Refuses deleting all copies (empty keep or ManualReview).
-    let extra_a = LocalInstall {
-        exe_path: PathBuf::from(r"C:\Temp\a\agy.exe"),
-        install_dir: PathBuf::from(r"C:\Temp\a"),
-        version: "1.5.20".into(),
-        kind: InstallKind::Portable,
-        scope: InstallScope::User,
-    };
-    let extra_b = LocalInstall {
-        exe_path: PathBuf::from(r"C:\Temp\b\agy.exe"),
-        install_dir: PathBuf::from(r"C:\Temp\b"),
-        version: "1.5.21".into(),
-        kind: InstallKind::Portable,
-        scope: InstallScope::User,
-    };
-    let all_plan = CleanPlan {
-        remove: vec![
-            FrozenCleanCopy {
-                exe_path: extra_a.exe_path.clone(),
-                install_dir: extra_a.install_dir.clone(),
-                version: extra_a.version.clone(),
-                kind: extra_a.kind.clone(),
-                scope: extra_a.scope,
-                method: CleanupMethod::DeletePortableFile,
-            },
-            FrozenCleanCopy {
-                exe_path: extra_b.exe_path.clone(),
-                install_dir: extra_b.install_dir.clone(),
-                version: extra_b.version.clone(),
-                kind: extra_b.kind.clone(),
-                scope: extra_b.scope,
-                method: CleanupMethod::DeletePortableFile,
-            },
-        ],
-        keep: vec![],
-    };
-    let err = clean_duplicate_copies_with(
-        &cfg,
-        "agy_cli",
-        &all_plan,
-        &cancel,
-        |_| Ok(Detection::Conflict(vec![extra_a.clone(), extra_b.clone()])),
-        diag_fn,
-        |_| Ok(vec![]),
-        |_, _, _, _| unreachable!(),
-    )
-    .unwrap_err();
-    assert!(err.contains("至少必须保留 1 份"), "{err}");
-
-    // 2b. Refuses ManualReview copy (when no official canonical copy exists) AND aborts on version drift.
-    let err = clean_duplicate_copies_with(
-        &cfg,
-        "agy_cli",
-        &freeze(&extra_a, vec![extra_b.clone()]),
-        &cancel,
-        |_| Ok(Detection::Conflict(vec![extra_a.clone(), extra_b.clone()])),
-        diag_fn,
-        |_| Ok(vec![]),
-        |_, _, _, _| unreachable!(),
-    )
-    .unwrap_err();
-    assert!(err.contains("需人工核对"), "{err}");
-
-    let drifted_legacy = LocalInstall {
-        version: "1.5.25".into(),
-        ..legacy.clone()
-    };
-    let err = clean_duplicate_copies_with(
-        &cfg,
-        "agy_cli",
-        &freeze(&legacy, vec![official.clone()]),
-        &cancel,
-        |_| Ok(Detection::Conflict(vec![official.clone(), drifted_legacy.clone()])),
-        diag_fn,
-        |_| Ok(vec![]),
-        |_, _, _, _| unreachable!(),
-    )
-    .unwrap_err();
-    assert!(err.contains("已变化"), "{err}");
-
-    // 3. Refuses when target duplicate is currently running.
-    let running_conflict = Conflict {
-        process: ProcessIdentity {
-            pid: 999,
-            creation_time: 1,
-            image_path: legacy.exe_path.clone(),
-        },
-        owner: ProcessOwner::Host,
-    };
-    let err = clean_duplicate_copies_with(
-        &cfg,
-        "agy_cli",
-        &freeze(&legacy, vec![official.clone()]),
-        &cancel,
-        |_| Ok(Detection::Conflict(vec![official.clone(), legacy.clone()])),
-        diag_fn,
-        |_| Ok(vec![running_conflict.clone()]),
-        |_, _, _, _| unreachable!(),
-    )
-    .unwrap_err();
-    assert!(err.contains("正在运行中") && err.contains("999"), "{err}");
-
-    // 4. Succeeds cleanly on legacy copy and returns re-probed Single official copy.
-    let mut cleaned = Vec::new();
-    let mut calls = 0usize;
-    let outcome = clean_duplicate_copies_with(
-        &cfg,
-        "agy_cli",
-        &freeze(&legacy, vec![official.clone()]),
-        &cancel,
-        |_| {
-            calls += 1;
-            if calls == 1 {
-                Ok(Detection::Conflict(vec![official.clone(), legacy.clone()]))
-            } else {
-                Ok(Detection::Single(official.clone()))
-            }
-        },
-        diag_fn,
-        |_| Ok(vec![]),
-        |_, copy, method, _| {
-            assert_eq!(*method, CleanupMethod::DeletePortableFile);
-            cleaned.push(copy.exe_path.clone());
-            Ok(())
-        },
-    )
-    .unwrap();
-    assert_eq!(cleaned, vec![legacy.exe_path.clone()]);
-    assert_eq!(outcome.removed, vec![legacy.exe_path]);
-    assert_eq!(outcome.after, Detection::Single(official));
 }

@@ -12,7 +12,6 @@ mod trust;
 use crate::{config::AppConfig, sandboxie, winapi};
 use sandboxie::ProcessOwner;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -129,22 +128,6 @@ pub enum Installer {
     Inno,
     Portable,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CustomSpec {
-    pub id: String,
-    pub package: Option<String>,
-    pub package_id: Option<String>,
-    pub repo: Option<String>,
-    pub asset_pattern: Option<String>,
-    pub url: Option<String>,
-    pub exe_path: Option<String>,
-    pub installer: Option<Installer>,
-    pub sha256: Option<String>,
-    pub publisher: Option<String>,
-    pub version: Option<String>,
-    pub trusted_fingerprint: Option<String>,
-}
 
 fn atom(s: &str) -> bool {
     s.len() <= 128
@@ -154,104 +137,14 @@ fn atom(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
-fn pair(s: &str) -> bool {
-    s.split_once('/').is_some_and(|(a, b)| atom(a) && atom(b))
-}
-fn npm_name(s: &str) -> bool {
-    s.len() <= 214
-        && s == s.to_ascii_lowercase()
-        && (atom(s) || s.strip_prefix('@').is_some_and(pair))
-}
-impl CustomSpec {
-    pub fn parse(raw: &Value) -> Result<Self> {
-        let s: Self = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
-        let id = &s.id;
-        if !atom(id)
-            || id.len() > 48
-            || id.contains('.')
-            || id != &id.to_ascii_lowercase()
-            || BUILTINS.contains(&id.as_str())
-            || !engine::component(id)
-        {
-            return Err("更新 ID 无效或与内置项冲突".into());
-        }
-        let binary = s.url.is_some() || s.repo.is_some();
-        if [
-            s.package.is_some(),
-            s.package_id.is_some(),
-            s.url.is_some(),
-            s.repo.is_some(),
-        ]
-        .into_iter()
-        .filter(|x| *x)
-        .count()
-            != 1
-            || s.package.as_deref().is_some_and(|p| !npm_name(p))
-            || s.package_id
-                .as_deref()
-                .is_some_and(|p| !atom(p) || !p.contains('.'))
-            || s.repo.as_deref().is_some_and(|p| !pair(p))
-            || s.repo.is_some() != s.asset_pattern.is_some()
-            || s.asset_pattern.as_ref().is_some_and(|p| {
-                p.len() > 128
-                    || !p.ends_with(".exe")
-                    || p.matches('*').count() > 1
-                    || !atom(&p.replace('*', "x"))
-            })
-            || binary != s.installer.is_some()
-            || (s.package.is_none() && s.exe_path.is_none())
-            || (!binary && (s.publisher.is_some() || s.sha256.is_some()))
-            || (s.version.is_some() && s.url.is_none())
-        {
-            return Err("来源、安装方式或包标识不匹配".into());
-        }
-        if let Some(p) = &s.exe_path {
-            engine::safe_path(Path::new(p))?;
-            if !p.to_ascii_lowercase().ends_with(".exe") || engine::shared_host(Path::new(p)) {
-                return Err("非法应用路径".into());
-            }
-        }
-        if let Some(url) = &s.url {
-            transport::parse(url)?;
-        }
-        if let Some(v) = &s.version {
-            Version::parse(v)?;
-        }
-        for hash in [&s.sha256, &s.trusted_fingerprint].into_iter().flatten() {
-            trust::hex(hash, 32)?;
-        }
-        if s.publisher.as_ref().is_some_and(|p| {
-            p.trim() != p
-                || p.is_empty()
-                || p.len() > 200
-                || p.chars().any(|c| c.is_control() || "*?<>".contains(c))
-        }) {
-            return Err("发布者无效".into());
-        }
-        Ok(s)
-    }
-    pub fn fingerprint(&self) -> Result<String> {
-        let mut spec = self.clone();
-        spec.trusted_fingerprint = None;
-        let bytes = serde_json::to_vec(&spec).map_err(|e| e.to_string())?;
-        let mut hash = trust::Hash::new(false)?;
-        hash.add(&bytes)?;
-        Ok(hash.finish()?.iter().map(|b| format!("{b:02x}")).collect())
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct Target {
     id: String,
-    custom: Option<CustomSpec>,
-    trusted: bool,
 }
 impl Target {
     pub fn id(&self) -> &str {
         &self.id
-    }
-    pub fn needs_trust(&self) -> bool {
-        !self.trusted
     }
     pub fn detect(&self, cfg: &AppConfig) -> Result<Detection> {
         detect::probe(cfg, self)
@@ -261,7 +154,7 @@ impl Target {
             "codex_cli" => Some("@openai/codex"),
             "claude_cli" => Some("@anthropic-ai/claude-code"),
             "gemini_cli" => Some("@google/gemini-cli"),
-            _ => self.custom.as_ref()?.package.as_deref(),
+            _ => None,
         }
     }
 }
@@ -275,24 +168,7 @@ impl Target {
             .map_or(self.id(), |s| s.label)
             .into()
     }
-    pub fn is_builtin(&self) -> bool {
-        self.custom.is_none()
-    }
-    pub fn custom_spec(&self) -> Option<&CustomSpec> {
-        self.custom.as_ref()
-    }
     pub fn source_label(&self) -> &'static str {
-        if let Some(spec) = self.custom_spec() {
-            return if spec.package.is_some() {
-                "npm"
-            } else if spec.package_id.is_some() {
-                "WinGet"
-            } else if spec.repo.is_some() {
-                "GitHub"
-            } else {
-                "HTTPS 直链"
-            };
-        }
         match self.id() {
             "agy_cli" => "官方 CLI",
             "codex_cli" | "claude_cli" => "npm / 原生",
@@ -318,38 +194,14 @@ pub fn probe_catalog(cfg: &AppConfig) -> Vec<(Target, Result<Detection>)> {
 #[derive(Debug)]
 pub struct UpdateCatalog {
     pub targets: Vec<Target>,
-    pub disabled: Vec<(usize, String)>,
 }
 impl UpdateCatalog {
-    pub fn new(cfg: &AppConfig) -> Self {
-        let host_trust = cfg.load_updater_trust_map();
-        let mut targets: Vec<_> = BUILTINS
+    pub fn new(_cfg: &AppConfig) -> Self {
+        let targets = BUILTINS
             .iter()
-            .map(|id| Target {
-                id: id.to_string(),
-                custom: None,
-                trusted: true,
-            })
+            .map(|id| Target { id: id.to_string() })
             .collect();
-        let mut disabled = vec![];
-        for (i, item) in cfg.custom_updater_items.iter().enumerate() {
-            match &item.parsed {
-                Err(e) => disabled.push((i, e.clone())),
-                Ok(s) if targets.iter().any(|t| t.id == s.id) => {
-                    disabled.push((i, "重复 ID".into()))
-                }
-                Ok(s) => targets.push(Target {
-                    id: s.id.clone(),
-                    trusted: s.fingerprint().ok().is_some_and(|fp| {
-                        host_trust
-                            .get(&s.id)
-                            .is_some_and(|stored| stored.eq_ignore_ascii_case(&fp))
-                    }),
-                    custom: Some(s.clone()),
-                }),
-            }
-        }
-        Self { targets, disabled }
+        Self { targets }
     }
 }
 
@@ -384,7 +236,6 @@ pub enum Status {
     Pending,
     Missing,
     InstallConflict,
-    NeedsTrust,
     Current,
     ChannelManaged,
     Available,
@@ -400,86 +251,10 @@ pub enum Status {
     Failed(String),
 }
 
-pub use detect::{CleanupMethod, ConflictDiagnosis, CopyDiagnosis, CopyRole, diagnose_conflict};
 pub use engine::{Artifact, cache_root, clear_cache};
 pub use source::{Method, Release};
 
 static DEPLOYMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FrozenCleanCopy {
-    pub exe_path: PathBuf,
-    pub install_dir: PathBuf,
-    pub version: String,
-    pub kind: InstallKind,
-    pub scope: InstallScope,
-    pub method: CleanupMethod,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CleanPlan {
-    pub remove: Vec<FrozenCleanCopy>,
-    pub keep: Vec<LocalInstall>,
-}
-
-impl CleanPlan {
-    pub fn from_diagnosis(diag: &ConflictDiagnosis, selected_exes: &[PathBuf]) -> Result<Self> {
-        let mut remove = Vec::new();
-        let mut selected_keys = HashSet::new();
-        for raw in selected_exes {
-            let key = canonical_lex_norm(raw);
-            if !selected_keys.insert(key.clone()) {
-                continue;
-            }
-            let Some(copy_diag) = diag
-                .copies
-                .iter()
-                .find(|c| canonical_lex_norm(&c.install.exe_path) == key)
-            else {
-                return Err(format!("待清理副本已不存在或路径不匹配：{}", raw.display()));
-            };
-            if copy_diag.role != CopyRole::RemovableDuplicate {
-                return Err(format!(
-                    "安全保护：仅允许自动清理已确认的冗余副本，拒绝清理 {}",
-                    copy_diag.install.exe_path.display()
-                ));
-            }
-            let Some(method) = copy_diag.cleanup.clone().filter(CleanupMethod::is_automated) else {
-                return Err(format!(
-                    "该副本不支持自动删除，请手动卸载或打开目录移除：{}",
-                    copy_diag.install.exe_path.display()
-                ));
-            };
-            remove.push(FrozenCleanCopy {
-                exe_path: copy_diag.install.exe_path.clone(),
-                install_dir: copy_diag.install.install_dir.clone(),
-                version: copy_diag.install.version.clone(),
-                kind: copy_diag.install.kind.clone(),
-                scope: copy_diag.install.scope,
-                method,
-            });
-        }
-        if remove.is_empty() {
-            return Err("未选择需要清理的副本。".into());
-        }
-        let keep: Vec<LocalInstall> = diag
-            .copies
-            .iter()
-            .filter(|c| !selected_keys.contains(&canonical_lex_norm(&c.install.exe_path)))
-            .map(|c| c.install.clone())
-            .collect();
-        if keep.is_empty() {
-            return Err("安全保护：至少必须保留 1 份有效副本，拒绝清理全部副本。".into());
-        }
-        Ok(Self { remove, keep })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CleanOutcome {
-    pub removed: Vec<PathBuf>,
-    pub after: Detection,
-}
 
 fn canonical_lex_norm(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('/', r"\");
@@ -497,167 +272,6 @@ fn canonical_lex_norm(path: &Path) -> String {
         }
     }
     collapsed.trim_end_matches('\\').to_ascii_lowercase()
-}
-
-fn install_identity_matches(a: &LocalInstall, b: &LocalInstall) -> bool {
-    canonical_lex_norm(&a.exe_path) == canonical_lex_norm(&b.exe_path)
-        && canonical_lex_norm(&a.install_dir) == canonical_lex_norm(&b.install_dir)
-        && a.version == b.version
-        && a.kind == b.kind
-        && a.scope == b.scope
-}
-
-#[allow(clippy::too_many_arguments)]
-fn clean_duplicate_copies_with(
-    cfg: &AppConfig,
-    target_id: &str,
-    plan: &CleanPlan,
-    cancel: &AtomicBool,
-    mut detect_fn: impl FnMut(&Target) -> Result<Detection>,
-    diagnose_fn: impl Fn(&AppConfig, &Target, &[LocalInstall]) -> ConflictDiagnosis,
-    mut conflicts_fn: impl FnMut(&LocalInstall) -> Result<Vec<Conflict>>,
-    mut clean_fn: impl FnMut(&Target, &LocalInstall, &CleanupMethod, &AtomicBool) -> Result<()>,
-) -> Result<CleanOutcome> {
-    let target = UpdateCatalog::new(cfg)
-        .targets
-        .into_iter()
-        .find(|t| t.id() == target_id)
-        .ok_or_else(|| format!("未知或已禁用的目标：{target_id}"))?;
-    if target.needs_trust() {
-        return Err("自定义条目尚未确认信任，拒绝清理副本。".into());
-    }
-    if plan.keep.is_empty() {
-        return Err("安全保护：至少必须保留 1 份有效副本，拒绝清理全部副本。".into());
-    }
-    let Detection::Conflict(copies) = detect_fn(&target)? else {
-        return Err("当前未检测到多副本冲突，无需清理。".into());
-    };
-    let distinct_copy_keys: HashSet<String> = copies
-        .iter()
-        .map(|c| canonical_lex_norm(&c.exe_path))
-        .collect();
-    if distinct_copy_keys.len() < 2 {
-        return Err("当前仅存在单个有效副本，拒绝清理。".into());
-    }
-    let diag = diagnose_fn(cfg, &target, &copies);
-    // Verify every preserved copy confirmed by the user is still present and unchanged.
-    for kept in &plan.keep {
-        let Some(fresh_kept) = copies
-            .iter()
-            .find(|c| canonical_lex_norm(&c.exe_path) == canonical_lex_norm(&kept.exe_path))
-        else {
-            return Err(format!(
-                "安全中止：原定保留的副本在确认后已消失（{}），请重新检查。",
-                kept.exe_path.display()
-            ));
-        };
-        if !install_identity_matches(fresh_kept, kept) {
-            return Err(format!(
-                "安全中止：原定保留的副本在确认后发生变更（{}），请重新检查并确认。",
-                kept.exe_path.display()
-            ));
-        }
-    }
-
-    let mut selected = Vec::new();
-    let mut seen = HashSet::new();
-    for frozen in &plan.remove {
-        let key = canonical_lex_norm(&frozen.exe_path);
-        if !seen.insert(key.clone()) {
-            continue;
-        }
-        let Some(copy_diag) = diag
-            .copies
-            .iter()
-            .find(|c| canonical_lex_norm(&c.install.exe_path) == key)
-        else {
-            return Err(format!(
-                "待清理副本已不存在或路径不匹配：{}",
-                frozen.exe_path.display()
-            ));
-        };
-        if copy_diag.role == CopyRole::OfficialCanonical {
-            return Err(format!(
-                "安全保护：拒绝删除官方标准保留副本 {}",
-                copy_diag.install.exe_path.display()
-            ));
-        }
-        if copy_diag.role != CopyRole::RemovableDuplicate {
-            return Err(format!(
-                "安全保护：副本状态已变为需人工核对，拒绝自动清理 {}",
-                copy_diag.install.exe_path.display()
-            ));
-        }
-        let expected_local = LocalInstall {
-            exe_path: frozen.exe_path.clone(),
-            install_dir: frozen.install_dir.clone(),
-            version: frozen.version.clone(),
-            kind: frozen.kind.clone(),
-            scope: frozen.scope,
-        };
-        if !install_identity_matches(&copy_diag.install, &expected_local) {
-            return Err(format!(
-                "安全中止：副本 {} 的版本、路径或安装方式在确认后已变化，请重新检查并确认。",
-                frozen.exe_path.display()
-            ));
-        }
-        let method = copy_diag
-            .cleanup
-            .clone()
-            .unwrap_or_else(|| detect::cleanup_method_for(&target, &copy_diag.install));
-        if method != frozen.method || !method.is_automated() {
-            return Err(format!(
-                "安全中止：副本 {} 的清理方式已变化或不支持自动清理，请重新检查。",
-                copy_diag.install.exe_path.display()
-            ));
-        }
-        selected.push((copy_diag.install.clone(), method));
-    }
-    if selected.is_empty() {
-        return Err("未选择需要清理的副本。".into());
-    }
-    if selected.len() >= distinct_copy_keys.len() {
-        return Err("安全保护：至少必须保留 1 份有效副本，拒绝清理全部副本。".into());
-    }
-    for (copy, _) in &selected {
-        let running = conflicts_fn(copy)?;
-        if !running.is_empty() {
-            let pids: Vec<String> = running
-                .iter()
-                .map(|c| {
-                    let owner = match &c.owner {
-                        ProcessOwner::Host => "宿主机".to_string(),
-                        ProcessOwner::ManagedBox(name) => format!("沙盒 {name}"),
-                        ProcessOwner::UnmanagedBox(name) => format!("未托管沙盒 {name}"),
-                        ProcessOwner::Unknown => "未知来源".to_string(),
-                    };
-                    format!("PID {} ({owner})", c.process.pid)
-                })
-                .collect();
-            return Err(format!(
-                "待清理副本正在运行中（{}），请先关闭对应程序后再清理：{}",
-                pids.join("、"),
-                copy.exe_path.display()
-            ));
-        }
-    }
-    let mut removed = Vec::with_capacity(selected.len());
-    for (copy, method) in &selected {
-        if let Err(err) = clean_fn(&target, copy, method, cancel) {
-            if removed.is_empty() {
-                return Err(err);
-            }
-            let _ = detect_fn(&target);
-            return Err(format!(
-                "已清理 {} 份副本，但继续清理 {} 时失败：{err}（请检查刷新后的剩余副本状态）",
-                removed.len(),
-                copy.exe_path.display()
-            ));
-        }
-        removed.push(copy.exe_path.clone());
-    }
-    let after = detect_fn(&target)?;
-    Ok(CleanOutcome { removed, after })
 }
 
 /// Checks whether any detected local installation of `target_id` currently has running processes.
@@ -683,31 +297,6 @@ pub fn target_has_running_conflicts(cfg: &AppConfig, target_id: &str) -> bool {
             Ok(list) => !list.is_empty(),
             Err(_) => true,
         })
-}
-
-/// Safely removes/uninstalls verified duplicate non-official copies of `target_id`.
-/// Guarantees at least 1 valid copy stays untouched and checks running process locks first.
-pub fn clean_duplicate_copies(
-    cfg: &AppConfig,
-    target_id: &str,
-    plan: &CleanPlan,
-    cancel: &AtomicBool,
-) -> Result<CleanOutcome> {
-    if winapi::is_in_sandbox() || winapi::is_admin() || cfg.load_error.is_some() {
-        return Err("请在普通权限宿主机中检查配置后再清理冲突副本。".into());
-    }
-    let _guard = DEPLOYMENT.lock().unwrap_or_else(|e| e.into_inner());
-    let win = Windows(cfg);
-    clean_duplicate_copies_with(
-        cfg,
-        target_id,
-        plan,
-        cancel,
-        |t| t.detect(cfg),
-        diagnose_conflict,
-        |l| win.conflicts(l),
-        engine::clean_copy,
-    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -774,16 +363,7 @@ trait UpdateOps {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Artifact>;
     fn conflicts(&self, l: &LocalInstall) -> Result<Vec<Conflict>>;
-    fn close(&self, c: &Conflict, force: bool) -> Result<bool>;
-    fn close_batch(&self, conflicts: &[Conflict], force: bool) -> Result<Vec<Conflict>> {
-        let mut remaining = Vec::new();
-        for c in conflicts {
-            if !self.close(c, force)? {
-                remaining.push(c.clone());
-            }
-        }
-        Ok(remaining)
-    }
+    fn close_batch(&self, conflicts: &[Conflict], force: bool) -> Result<Vec<Conflict>>;
     fn deploy(
         &self,
         t: &Target,
@@ -881,9 +461,6 @@ impl UpdateOps for Windows<'_> {
             .map(|(process, owner)| Conflict { process, owner })
             .collect())
     }
-    fn close(&self, c: &Conflict, force: bool) -> Result<bool> {
-        winapi::close_update_process(&c.process, force)
-    }
     fn close_batch(&self, conflicts: &[Conflict], force: bool) -> Result<Vec<Conflict>> {
         let ids: Vec<ProcessIdentity> = conflicts.iter().map(|c| c.process.clone()).collect();
         let remaining_indices = winapi::close_update_processes_batch(&ids, force)?;
@@ -928,12 +505,9 @@ fn stage(
     progress: &mut dyn FnMut(&str, Progress),
 ) -> Result<Status> {
     transport::check(cancel)?;
-    if e.target.needs_trust() {
-        return Ok(Status::NeedsTrust);
-    }
     e.detection = ops.detect(&e.target)?;
     let l = match &e.detection {
-        Detection::Missing if e.target.is_builtin() && e.action != Action::Deploy => None,
+        Detection::Missing if e.action != Action::Deploy => None,
         Detection::Missing => return Ok(Status::Missing),
         Detection::Conflict(_) => return Ok(Status::InstallConflict),
         Detection::Single(l) => Some(l),
@@ -1009,12 +583,7 @@ impl Batch {
                 .targets
                 .iter()
                 .position(|t| t.id() == id)
-                .ok_or_else(|| {
-                    format!(
-                        "未知、禁用或重复目标 {id}，已禁用 {} 项",
-                        catalog.disabled.len()
-                    )
-                })?;
+                .ok_or_else(|| format!("未知目标 {id}"))?;
             entries.push(Entry {
                 target: catalog.targets.remove(i),
                 action,
@@ -1036,18 +605,6 @@ impl Batch {
     }
     pub fn entries(&self) -> &[Entry] {
         &self.entries
-    }
-    /// Return the completed batch to the UI without sharing any native handles.
-    #[expect(dead_code, reason = "UI worker calls prepare directly under its own panic guard")]
-    pub fn prepare_background(
-        mut self,
-        cancel: std::sync::Arc<AtomicBool>,
-        mut progress: impl FnMut(&str, Progress) + Send + 'static,
-    ) -> std::thread::JoinHandle<Result<Self>> {
-        std::thread::spawn(move || {
-            self.prepare(&cancel, &mut progress)?;
-            Ok(self)
-        })
     }
     pub fn prepare(
         &mut self,

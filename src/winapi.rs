@@ -496,7 +496,7 @@ pub fn open_http_url_via_shell(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn path_has_reparse_point_from_root(path: &Path) -> bool {
+pub(crate) fn path_has_reparse_point_from_root_ex(path: &Path, require_exists: bool) -> bool {
     if !path.is_absolute() {
         return true;
     }
@@ -523,10 +523,15 @@ fn path_has_reparse_point_from_root(path: &Path) -> bool {
                     return true;
                 }
             }
+            Err(e) if !require_exists && e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return true,
         }
     }
     false
+}
+
+fn path_has_reparse_point_from_root(path: &Path) -> bool {
+    path_has_reparse_point_from_root_ex(path, true)
 }
 
 /// Parses a Windows service `ImagePath` string into the executable path.
@@ -1041,37 +1046,6 @@ pub fn set_sandbox_classes_default_str(subkey: &str, value: &str) -> Result<(), 
                 .map_err(|hkcu_err| format!("{hkcr_err}；回退 HKCU 失败: {hkcu_err}"))
         }
     }
-}
-
-/// Explicitly writes HKCU http/https open commands to Chrome.
-/// Only invoked when the user clicks the manual repair button (never during sync or tests).
-pub fn ensure_chrome_url_handlers(chrome_exe: &str) -> Result<(), String> {
-    if is_in_sandbox() {
-        return Err(
-            "安全保护：当前运行在沙盒内，拒绝修改宿主机浏览器注册表。请从宿主机运行 AgentBox.exe。"
-                .to_string(),
-        );
-    }
-    let chrome = chrome_exe.trim();
-    if chrome.is_empty()
-        || chrome.contains('"')
-        || chrome.chars().any(|c| c.is_control())
-        || !Path::new(chrome).is_file()
-    {
-        return Err(format!("无效或找不到 Chrome 可执行文件: {chrome}"));
-    }
-    let cmd = format!("\"{chrome}\" -- \"%1\"");
-    set_reg_default_str(
-        HKEY_CURRENT_USER,
-        r"Software\Classes\http\shell\open\command",
-        &cmd,
-    )?;
-    set_reg_default_str(
-        HKEY_CURRENT_USER,
-        r"Software\Classes\https\shell\open\command",
-        &cmd,
-    )?;
-    Ok(())
 }
 
 pub fn read_hkcu_named_str(subkey: &str, name: &str) -> Option<String> {
@@ -2150,11 +2124,6 @@ pub fn close_update_processes_batch(
     }
 }
 
-pub fn close_update_process(expected: &ProcessIdentity, force_confirmed: bool) -> Result<bool, String> {
-    let remaining = close_update_processes_batch(std::slice::from_ref(expected), force_confirmed)?;
-    Ok(remaining.is_empty())
-}
-
 pub fn pe_version(path: &Path) -> Option<String> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
@@ -2260,127 +2229,6 @@ pub fn winget_identity(dir: &Path) -> Option<String> {
     None
 }
 
-fn uninstall_string_dir(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    let exe = if let Some(rest) = trimmed.strip_prefix('"') {
-        rest.split('"').next()?
-    } else {
-        let lower = trimmed.to_ascii_lowercase();
-        let mut search = 0;
-        let mut found = None;
-        while let Some(rel) = lower[search..].find(".exe") {
-            let end = search + rel + 4;
-            if trimmed[end..]
-                .chars()
-                .next()
-                .is_none_or(|c| c.is_whitespace())
-            {
-                found = Some(&trimmed[..end]);
-                break;
-            }
-            search = end;
-        }
-        found?
-    };
-    Path::new(exe.trim()).parent().map(Path::to_path_buf)
-}
-
-fn uninstall_entry_matches_dir(
-    install_location: Option<&str>,
-    uninstall_string: Option<&str>,
-    dir: &Path,
-) -> bool {
-    let target = dir.to_string_lossy();
-    let target = target.trim().trim_end_matches('\\');
-    if target.is_empty() {
-        return false;
-    }
-    if install_location
-        .is_some_and(|s| s.trim().trim_matches('"').trim_end_matches('\\').eq_ignore_ascii_case(target))
-    {
-        return true;
-    }
-    uninstall_string
-        .and_then(uninstall_string_dir)
-        .is_some_and(|parent| {
-            parent
-                .to_string_lossy()
-                .trim_end_matches('\\')
-                .eq_ignore_ascii_case(target)
-        })
-}
-
-/// Checks whether `dir` is registered as an official installation directory under Windows
-/// Uninstall registry keys (`InstallLocation` or `UninstallString` executable parent),
-/// scanning HKCU, HKLM (64-bit), and HKLM WOW6432Node (32-bit).
-pub fn is_registered_uninstall_dir(dir: &Path) -> bool {
-    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS};
-    use windows_sys::Win32::System::Registry::KEY_WOW64_32KEY;
-    let base = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
-    let wide = to_wide(base);
-    for (root, sam_extra) in [
-        (HKEY_CURRENT_USER, 0u32),
-        (HKEY_LOCAL_MACHINE, 0u32),
-        (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY),
-    ] {
-        unsafe {
-            let mut key = ptr::null_mut();
-            if RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ | sam_extra, &mut key) != 0 {
-                continue;
-            }
-            let mut matched = false;
-            for i in 0.. {
-                let mut buf = [0u16; 512];
-                let mut len = buf.len() as u32;
-                let rc = RegEnumKeyExW(
-                    key,
-                    i,
-                    buf.as_mut_ptr(),
-                    &mut len,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                );
-                if rc == ERROR_NO_MORE_ITEMS {
-                    break;
-                }
-                if rc == ERROR_MORE_DATA {
-                    continue;
-                }
-                if rc != 0 {
-                    break;
-                }
-                let Ok(sub_name) = String::from_utf16(&buf[..len as usize]) else {
-                    continue;
-                };
-                let sub = format!(r"{base}\{sub_name}");
-                let loc = read_reg_named_str_expanded_sam(
-                    root,
-                    &sub,
-                    Some("InstallLocation"),
-                    sam_extra,
-                );
-                let unins = read_reg_named_str_expanded_sam(
-                    root,
-                    &sub,
-                    Some("UninstallString"),
-                    sam_extra,
-                );
-                if uninstall_entry_matches_dir(loc.as_deref(), unins.as_deref(), dir) {
-                    matched = true;
-                    break;
-                }
-            }
-            RegCloseKey(key);
-            if matched {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2401,30 +2249,6 @@ mod tests {
         assert_ne!(original, ProcessIdentity { creation_time: 6, ..original.clone() });
         assert_ne!(original, ProcessIdentity { image_path: r"D:\two\a.exe".into(), ..original.clone() });
         assert_ne!(original, ProcessIdentity { pid: 43, ..original.clone() });
-    }
-
-    #[test]
-    fn uninstall_entry_matches_install_location_and_nsis_uninstall_string() {
-        assert!(uninstall_entry_matches_dir(
-            Some(r"D:\Program Files\Antigravity IDE\"),
-            None,
-            Path::new(r"d:\program files\antigravity ide"),
-        ));
-        assert!(uninstall_entry_matches_dir(
-            None,
-            Some(r#""C:\Users\cc\AppData\Local\Programs\antigravity\Uninstall Antigravity.exe" /currentuser"#),
-            Path::new(r"C:\Users\cc\AppData\Local\Programs\antigravity"),
-        ));
-        assert!(uninstall_entry_matches_dir(
-            None,
-            Some(r"D:\Apps\My.App\unins000.exe /SILENT"),
-            Path::new(r"D:\Apps\My.App"),
-        ));
-        assert!(!uninstall_entry_matches_dir(
-            None,
-            Some("winget uninstall --product-code Anthropic.ClaudeCode"),
-            Path::new(r"C:\Users\cc\AppData\Local\Programs\antigravity"),
-        ));
     }
 
     #[test]

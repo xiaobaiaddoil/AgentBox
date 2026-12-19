@@ -8,45 +8,6 @@ use serde::{Deserialize, Serialize};
 use crate::agents::{self, BUILTIN_PRESETS};
 use crate::winapi;
 
-/// Keep even unrecognized records intact when unrelated settings are saved.
-#[derive(Debug, Clone, Serialize)]
-#[serde(transparent)]
-pub struct CustomUpdaterItem {
-    raw: serde_json::Value,
-    #[serde(skip)]
-    pub(crate) parsed: Result<crate::updater::CustomSpec, String>,
-}
-
-impl<'de> Deserialize<'de> for CustomUpdaterItem {
-    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        let raw = serde_json::Value::deserialize(input)?;
-        let parsed = crate::updater::CustomSpec::parse(&raw);
-        Ok(Self { raw, parsed })
-    }
-}
-
-impl CustomUpdaterItem {
-    pub fn from_spec(spec: crate::updater::CustomSpec) -> Result<Self, String> {
-        let raw = serde_json::to_value(spec).map_err(|e| e.to_string())?;
-        let parsed = crate::updater::CustomSpec::parse(&raw)?;
-        Ok(Self {
-            raw,
-            parsed: Ok(parsed),
-        })
-    }
-
-    pub fn raw(&self) -> &serde_json::Value {
-        &self.raw
-    }
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdaterTrustStore {
-    #[serde(default)]
-    trusted_fingerprints: HashMap<String, String>,
-}
-
 fn normalize_abs_config_path(path: &Path) -> Option<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -134,26 +95,29 @@ pub struct AppConfig {
     pub sandboxie_dir: String,
     #[serde(default = "default_sandbox_root_dir")]
     pub sandbox_root_dir: String,
-    #[serde(default = "default_ide_exe")]
-    pub ide_exe: String,
-    #[serde(default = "default_agent_candidates")]
-    pub agent_candidates: Vec<String>,
-    #[serde(default)]
-    pub project_dirs: Vec<String>,
-    #[serde(default)]
-    pub removed_project_dirs: Vec<String>,
+
+    /// Legacy v1 fields: deserialized once for lossless migration into `custom_tool_paths`, never written back.
+    #[serde(default, skip_serializing, rename = "ideExe")]
+    pub(crate) legacy_ide_exe: String,
+    #[serde(default, skip_serializing, rename = "agentCandidates")]
+    pub(crate) legacy_agent_candidates: Vec<String>,
+
+    /// Legacy directory rule fields: deserialized once and moved into `removed_*` queues so the next
+    /// sync strips orphaned rules from `Sandboxie.ini`, then omitted from `config.json` once cleared.
+    #[serde(default, skip_serializing, rename = "projectDirs")]
+    pub(crate) legacy_project_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) removed_project_dirs: Vec<String>,
 
     /// Explicit allowlist of managed sandboxes.
     /// `None` means legacy config before allowlist migration (will migrate existing non-system boxes once).
     #[serde(default)]
     pub managed_boxes: Option<Vec<String>>,
 
-    /// Conflict DLL directories blocked inside managed sandboxes via ClosedFilePath=<dir>\*
-    #[serde(default = "default_conflict_dll_dirs")]
-    pub conflict_dll_dirs: Vec<String>,
-
-    #[serde(default)]
-    pub removed_conflict_dll_dirs: Vec<String>,
+    #[serde(default, skip_serializing, rename = "conflictDllDirs")]
+    pub(crate) legacy_conflict_dll_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) removed_conflict_dll_dirs: Vec<String>,
 
     /// Detected/configured Chrome executable path
     #[serde(default = "default_chrome_exe")]
@@ -162,17 +126,6 @@ pub struct AppConfig {
     /// Optional toggle for launching Antigravity Agent with `--remote-debugging-port=0` + theme daemon
     #[serde(default = "default_false")]
     pub enable_cdp_theme_daemon: bool,
-
-    /// Mark GUI Agent/IDE install directories as ReadFilePath to prevent sandbox-private auto-update copies
-    #[serde(default = "default_true")]
-    pub protect_install_dirs: bool,
-
-    /// Grant sandboxed agents unobstructed full read/write access to all host drives and UNC/WSL paths
-    /// with native user token (`OpenPipePath=A:\..Z:\`, `OpenPipePath=\Device\Mup\*`,
-    /// `DontOpenForBoxed=n`, `BlockNetworkFiles=n`, `OriginalToken=y`), while keeping account/credential
-    /// `WriteFilePath`, cross-sandbox `ClosedFilePath`, and registry isolation intact.
-    #[serde(default = "default_true")]
-    pub full_host_access: bool,
 
     /// Per-box Chrome profile directory name (e.g., "Default", "Profile 14")
     #[serde(default)]
@@ -199,12 +152,10 @@ pub struct AppConfig {
     #[serde(default = "default_legacy_enabled_agents")]
     pub enabled_agents: Vec<String>,
 
-    /// v2: Optional custom executable path overrides keyed by target_id (`cursor`, `windsurf`, `claude_cli`, `codex_cli`, `gemini_cli`, etc.)
+    /// v2: Optional custom executable path overrides keyed by target_id (`ag_agent`, `ag_ide`, `cursor`, `windsurf`, `claude_cli`, `gpt_desktop`, `codex_cli`, `gemini_cli`, etc.)
     #[serde(default)]
     pub custom_tool_paths: HashMap<String, String>,
 
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub custom_updater_items: Vec<CustomUpdaterItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub managed_install_dir_history: Vec<String>,
 
@@ -219,10 +170,6 @@ pub struct AppConfig {
     /// Active config.json path used when generating exact host ReadFilePath protection rules.
     #[serde(skip)]
     pub config_file_path: Option<PathBuf>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_false() -> bool {
@@ -281,25 +228,7 @@ fn default_sandbox_root_dir() -> String {
     r"C:\Sandbox".to_string()
 }
 
-fn default_ide_exe() -> String {
-    let home = default_user_home();
-    agents::auto_detect_target_path("ag_ide", &home)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-fn default_agent_candidates() -> Vec<String> {
-    let mut out = Vec::new();
-    let home = default_user_home();
-    if !home.is_empty() {
-        out.push(format!(
-            r"{home}\AppData\Local\Programs\antigravity\Antigravity.exe"
-        ));
-    }
-    out
-}
-
-fn default_conflict_dll_dirs() -> Vec<String> {
+pub(crate) fn detect_mactype_dll_dirs() -> Vec<String> {
     let candidates = [
         r"D:\OS\MacType",
         r"C:\Program Files\MacType",
@@ -326,17 +255,15 @@ impl Default for AppConfig {
             user_home,
             sandboxie_dir: default_sandboxie_dir(),
             sandbox_root_dir: default_sandbox_root_dir(),
-            ide_exe: default_ide_exe(),
-            agent_candidates: default_agent_candidates(),
-            project_dirs: Vec::new(),
+            legacy_ide_exe: String::new(),
+            legacy_agent_candidates: Vec::new(),
+            legacy_project_dirs: Vec::new(),
             removed_project_dirs: Vec::new(),
             managed_boxes: None,
-            conflict_dll_dirs: default_conflict_dll_dirs(),
+            legacy_conflict_dll_dirs: Vec::new(),
             removed_conflict_dll_dirs: Vec::new(),
             chrome_exe: default_chrome_exe(),
             enable_cdp_theme_daemon: false,
-            protect_install_dirs: true,
-            full_host_access: true,
             box_chrome_profiles: HashMap::new(),
             chrome_ext_source_profile: default_chrome_ext_source_profile(),
             chrome_shared_extension_ids: Vec::new(),
@@ -344,7 +271,6 @@ impl Default for AppConfig {
             host_codex_auth_profile: None,
             enabled_agents,
             custom_tool_paths: HashMap::new(),
-            custom_updater_items: Vec::new(),
             managed_install_dir_history: Vec::new(),
             load_error: None,
             load_backup_path: None,
@@ -437,8 +363,59 @@ impl AppConfig {
         if cfg.enabled_agents.is_empty() {
             cfg.enabled_agents.push("antigravity".to_string());
         }
+        cfg.migrate_legacy_fields();
         cfg.config_file_path = normalize_abs_config_path(path);
         cfg
+    }
+
+    pub(crate) fn migrate_legacy_fields(&mut self) {
+        let push_unique = |dst: &mut Vec<String>, raw: String| {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !dst.iter().any(|d| d.eq_ignore_ascii_case(trimmed)) {
+                dst.push(trimmed.to_string());
+            }
+        };
+        for dir in std::mem::take(&mut self.legacy_project_dirs) {
+            push_unique(&mut self.removed_project_dirs, dir);
+        }
+        for dir in std::mem::take(&mut self.legacy_conflict_dll_dirs) {
+            push_unique(&mut self.removed_conflict_dll_dirs, dir);
+        }
+
+        let norm = |p: &Path| {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim()
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
+
+        let legacy_ide = std::mem::take(&mut self.legacy_ide_exe);
+        let ide_trimmed = legacy_ide.trim();
+        if !self.custom_tool_paths.contains_key("ag_ide")
+            && !ide_trimmed.is_empty()
+            && Path::new(ide_trimmed).is_file()
+        {
+            let auto = agents::auto_detect_target_path("ag_ide", &self.user_home);
+            if auto.as_deref().map(&norm) != Some(norm(Path::new(ide_trimmed))) {
+                self.custom_tool_paths
+                    .insert("ag_ide".to_string(), ide_trimmed.to_string());
+            }
+        }
+
+        let legacy_agents = std::mem::take(&mut self.legacy_agent_candidates);
+        if !self.custom_tool_paths.contains_key("ag_agent") {
+            if let Some(found) = legacy_agents
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .find(|s| !s.is_empty() && Path::new(s).is_file())
+            {
+                let auto = agents::auto_detect_target_path("ag_agent", &self.user_home);
+                if auto.as_deref().map(&norm) != Some(norm(Path::new(&found))) {
+                    self.custom_tool_paths.insert("ag_agent".to_string(), found);
+                }
+            }
+        }
     }
 
     /// Safely resets a corrupt config.json: guarantees a verified backup of the existing file
@@ -619,133 +596,6 @@ impl AppConfig {
         Path::new(&self.user_home).join(r"AppData\Local\AgentBox\codex_auth_profiles")
     }
 
-    /// Host-only trust store for user-confirmed custom updater fingerprints.
-    /// Protected from sandbox access via `ClosedFilePath=%LocalAppData%\AgentBox\updater_trust.json*`.
-    pub fn updater_trust_path(&self) -> PathBuf {
-        Path::new(&self.user_home).join(r"AppData\Local\AgentBox\updater_trust.json")
-    }
-
-    pub fn load_updater_trust_map(&self) -> HashMap<String, String> {
-        if self.user_home.trim().is_empty() {
-            return HashMap::new();
-        }
-        let path = self.updater_trust_path();
-        if crate::sandboxie::path_has_any_reparse_point_from_root(&path) {
-            return HashMap::new();
-        }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return HashMap::new();
-        };
-        let Ok(store) = serde_json::from_str::<UpdaterTrustStore>(raw.trim_start_matches('\u{feff}'))
-        else {
-            return HashMap::new();
-        };
-        store
-            .trusted_fingerprints
-            .into_iter()
-            .filter(|(id, fp)| {
-                !id.trim().is_empty()
-                    && fp.len() == 64
-                    && fp.bytes().all(|b| b.is_ascii_hexdigit())
-            })
-            .collect()
-    }
-
-    fn save_updater_trust_map(&self, map: &HashMap<String, String>) -> Result<(), String> {
-        if self.user_home.trim().is_empty() {
-            return Err("用户目录为空，无法保存更新器信任记录。".into());
-        }
-        let path = self.updater_trust_path();
-        if crate::sandboxie::path_has_any_reparse_point_from_root(&path) {
-            return Err(format!(
-                "安全拦截：更新器信任文件路径含重解析点 ({})",
-                path.display()
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("创建更新器信任目录失败 ({}): {e}", parent.display()))?;
-        }
-        if crate::sandboxie::path_has_any_reparse_point_from_root(&path) {
-            return Err(format!(
-                "安全拦截：更新器信任目录含重解析点 ({})",
-                path.display()
-            ));
-        }
-        let store = UpdaterTrustStore {
-            trusted_fingerprints: map.clone(),
-        };
-        let json = serde_json::to_string_pretty(&store)
-            .map_err(|e| format!("序列化 updater_trust.json 失败: {e}"))?;
-        let (tmp_path, mut f) = winapi::create_unique_temp_file(&path)
-            .map_err(|e| format!("创建临时信任文件失败: {e}"))?;
-        if let Err(e) = f.write_all(json.as_bytes()) {
-            drop(f);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("写入临时信任文件失败: {e}"));
-        }
-        let _ = f.sync_all();
-        drop(f);
-        if let Err(e) = winapi::atomic_replace_file(&tmp_path, &path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("保存 updater_trust.json 失败: {e}"));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn confirm_custom_updater_trust_with_guard(
-        &self,
-        in_sandbox: bool,
-        index: usize,
-    ) -> Result<(), String> {
-        if in_sandbox {
-            return Err("安全保护：沙盒内禁止写入更新器信任记录，请在宿主机确认。".into());
-        }
-        let item = self
-            .custom_updater_items
-            .get(index)
-            .ok_or_else(|| "自定义条目索引无效。".to_string())?;
-        let spec = item.parsed.as_ref().map_err(|e| e.clone())?;
-        let fp = spec.fingerprint()?;
-        let path = self.updater_trust_path();
-        if crate::sandboxie::path_has_any_reparse_point_from_root(&path) {
-            return Err(format!(
-                "安全拦截：更新器信任文件路径含重解析点 ({})",
-                path.display()
-            ));
-        }
-        let mut map = match fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str::<UpdaterTrustStore>(raw.trim_start_matches('\u{feff}'))
-                .map_err(|e| format!("updater_trust.json 已损坏，拒绝覆盖：{e}"))?
-                .trusted_fingerprints,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-            Err(e) => return Err(format!("读取 updater_trust.json 失败：{e}")),
-        };
-        map.insert(spec.id.clone(), fp);
-        self.save_updater_trust_map(&map)
-    }
-
-    pub(crate) fn revoke_custom_updater_trust_with_guard(&self, in_sandbox: bool, id: &str) {
-        if in_sandbox || self.user_home.trim().is_empty() {
-            return;
-        }
-        let path = self.updater_trust_path();
-        if crate::sandboxie::path_has_any_reparse_point_from_root(&path) {
-            return;
-        }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return;
-        };
-        let Ok(mut store) =
-            serde_json::from_str::<UpdaterTrustStore>(raw.trim_start_matches('\u{feff}'))
-        else {
-            return;
-        };
-        if store.trusted_fingerprints.remove(id).is_some() {
-            let _ = self.save_updater_trust_map(&store.trusted_fingerprints);
-        }
-    }
-
     pub fn get_box_codex_auth_profile(&self, box_name: &str) -> Option<&str> {
         self.box_codex_auth_profiles
             .iter()
@@ -797,26 +647,6 @@ impl AppConfig {
         Path::new(&self.sandboxie_dir).join("SandMan.exe")
     }
 
-    pub fn resolve_agent_exe(&self) -> PathBuf {
-        for cand in &self.agent_candidates {
-            let trimmed = cand.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).exists() {
-                return PathBuf::from(trimmed);
-            }
-        }
-        let fallback = Path::new(&self.user_home)
-            .join(r"AppData\Local\Programs\antigravity\Antigravity.exe");
-        if fallback.exists() {
-            return fallback;
-        }
-        if let Some(first) = self.agent_candidates.first() {
-            if !first.trim().is_empty() {
-                return PathBuf::from(first.trim());
-            }
-        }
-        fallback
-    }
-
     /// Resolves the executable/wrapper path for any `LaunchTargetSpec` (`ag_agent`, `ag_ide`, `cursor`, `windsurf`, `claude_cli`, `gpt_desktop`, `codex_cli`, `gemini_cli`).
     pub fn resolve_target_exe(&self, target_id: &str) -> Option<PathBuf> {
         if let Some(custom) = self.custom_tool_paths.get(target_id) {
@@ -825,31 +655,10 @@ impl AppConfig {
                 return Some(PathBuf::from(trimmed));
             }
         }
-        match target_id {
-            "ag_agent" => {
-                let p = self.resolve_agent_exe();
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-            "ag_ide" => {
-                let trimmed = self.ide_exe.trim();
-                if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-                    return Some(PathBuf::from(trimmed));
-                }
-            }
-            _ => {}
-        }
         agents::auto_detect_target_path(target_id, &self.user_home)
     }
 
     pub fn default_cli_workdir(&self) -> PathBuf {
-        for d in &self.project_dirs {
-            let trimmed = d.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
-                return PathBuf::from(trimmed);
-            }
-        }
         if !self.user_home.trim().is_empty() && Path::new(&self.user_home).is_dir() {
             return PathBuf::from(&self.user_home);
         }
@@ -1072,73 +881,85 @@ pub fn list_chrome_extensions(user_home: &str, profile_dir: &str) -> Vec<ChromeE
 }
 
 #[cfg(test)]
-mod updater_tests {
+mod config_tests {
     use super::*;
     use crate::updater::UpdateCatalog;
     use serde_json::json;
 
     #[test]
-    fn legacy_roundtrip_omits_empty_update_settings() {
-        let legacy = json!({"enabledAgents":["cursor"],"customToolPaths":{"cursor":"D:\\Tools\\Cursor.exe"},
-            "managedBoxes":["one"],"boxCodexAuthProfiles":{"one":"work"}});
-        let cfg: AppConfig = serde_json::from_value(legacy.clone()).unwrap();
-        let saved = serde_json::to_value(cfg).unwrap();
+    fn legacy_roundtrip_omits_removed_and_empty_settings() {
+        let legacy = json!({
+            "enabledAgents": ["cursor"],
+            "customToolPaths": {"cursor": "D:\\Tools\\Cursor.exe"},
+            "managedBoxes": ["one"],
+            "boxCodexAuthProfiles": {"one": "work"},
+            "fullHostAccess": false,
+            "protectInstallDirs": false,
+            "customUpdaterItems": [{"id": "sample", "package": "@test/tool"}]
+        });
+        let mut cfg: AppConfig = serde_json::from_value(legacy.clone()).unwrap();
+        cfg.migrate_legacy_fields();
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert!(saved.get("projectDirs").is_none());
+        assert!(saved.get("removedProjectDirs").is_none());
+        assert!(saved.get("conflictDllDirs").is_none());
+        assert!(saved.get("removedConflictDllDirs").is_none());
+        assert!(saved.get("fullHostAccess").is_none());
+        assert!(saved.get("protectInstallDirs").is_none());
         assert!(saved.get("customUpdaterItems").is_none());
         assert!(saved.get("managedInstallDirHistory").is_none());
-        for (key, value) in legacy.as_object().unwrap() {
-            assert_eq!(&saved[key], value);
+        assert!(saved.get("ideExe").is_none());
+        assert!(saved.get("agentCandidates").is_none());
+        assert_eq!(UpdateCatalog::new(&cfg).targets.len(), 9);
+        for key in ["enabledAgents", "customToolPaths", "managedBoxes", "boxCodexAuthProfiles"] {
+            assert_eq!(&saved[key], &legacy[key]);
         }
     }
 
     #[test]
-    fn malformed_records_roundtrip_without_poisoning_siblings() {
-        let items = json!([null,42,{"id":"future","unknown":true},{"package":false},
-            {"id":"sample","package":"@test/tool"},{"id":"sample","package":"duplicate"}]);
-        let cfg: AppConfig = serde_json::from_value(json!({"customUpdaterItems":items})).unwrap();
-        assert!(cfg.load_error.is_none());
-        let catalog = UpdateCatalog::new(&cfg);
-        assert_eq!(catalog.targets.len(), 10);
-        assert_eq!(catalog.disabled.len(), 5);
-        assert!(catalog.disabled.iter().all(|(_, err)| !err.is_empty()));
-        assert_eq!(cfg.custom_updater_items[2].raw(), &items[2]);
-        assert_eq!(serde_json::to_value(cfg).unwrap()["customUpdaterItems"], items);
-    }
-
-    #[test]
-    fn trust_is_bound_to_item_contents() {
-        let tmp = winapi::unique_temp_path(&std::env::temp_dir().join("agentbox-trust-test"));
+    fn legacy_dirs_and_custom_exes_migrate_cleanly_on_load() {
+        let tmp = winapi::unique_temp_path(&std::env::temp_dir().join("agentbox-cfg-migrate"));
         fs::create_dir_all(&tmp).unwrap();
-        let cfg: AppConfig = serde_json::from_value(json!({
+        let custom_ag = tmp.join("CustomAntigravity.exe");
+        let custom_ide = tmp.join("CustomIDE.exe");
+        fs::write(&custom_ag, b"stub").unwrap();
+        fs::write(&custom_ide, b"stub").unwrap();
+        let cfg_path = tmp.join("config.json");
+        let raw = json!({
             "userHome": tmp.to_string_lossy(),
-            "customUpdaterItems":[{"id":"sample","package":"@test/tool"}]
-        }))
-        .unwrap();
-        let pending = |cfg: &AppConfig| UpdateCatalog::new(cfg).targets[9].needs_trust();
-        assert!(pending(&cfg));
+            "ideExe": custom_ide.to_string_lossy(),
+            "agentCandidates": [custom_ag.to_string_lossy()],
+            "projectDirs": ["E:\\OldProj"],
+            "removedProjectDirs": ["E:\\AlreadyRemoved"],
+            "conflictDllDirs": ["D:\\OS\\OldHook"],
+            "removedConflictDllDirs": ["D:\\OS\\OldHook2"]
+        });
+        fs::write(&cfg_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
 
-        // Legacy/planted trustedFingerprint in config.json alone must NEVER grant trust!
-        let fp = cfg.custom_updater_items[0]
-            .parsed
-            .as_ref()
-            .unwrap()
-            .fingerprint()
-            .unwrap();
-        let planted: AppConfig = serde_json::from_value(json!({
-            "userHome": tmp.to_string_lossy(),
-            "customUpdaterItems":[{"id":"sample","package":"@test/tool","trustedFingerprint": fp}]
-        }))
-        .unwrap();
-        assert!(pending(&planted));
-
-        // In-sandbox trust writes are blocked; host trust write binds strictly to item contents.
-        assert!(cfg.confirm_custom_updater_trust_with_guard(true, 0).is_err());
-        cfg.confirm_custom_updater_trust_with_guard(false, 0)
-            .unwrap();
-        assert!(!pending(&cfg));
-        let mut saved = serde_json::to_value(&cfg).unwrap();
-        assert!(!pending(&serde_json::from_value(saved.clone()).unwrap()));
-        saved["customUpdaterItems"][0]["package"] = json!("@test/changed");
-        assert!(pending(&serde_json::from_value(saved).unwrap()));
+        let cfg = AppConfig::load_with_backup(&cfg_path, None, false);
+        assert!(cfg.load_error.is_none());
+        assert_eq!(
+            cfg.custom_tool_paths.get("ag_ide").map(String::as_str),
+            Some(custom_ide.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            cfg.custom_tool_paths.get("ag_agent").map(String::as_str),
+            Some(custom_ag.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            cfg.removed_project_dirs,
+            vec!["E:\\AlreadyRemoved".to_string(), "E:\\OldProj".to_string()]
+        );
+        assert_eq!(
+            cfg.removed_conflict_dll_dirs,
+            vec!["D:\\OS\\OldHook2".to_string(), "D:\\OS\\OldHook".to_string()]
+        );
+        // Persisting unrelated settings before sync MUST keep the cleanup queues intact!
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert!(saved.get("projectDirs").is_none());
+        assert!(saved.get("conflictDllDirs").is_none());
+        assert_eq!(saved["removedProjectDirs"], json!(["E:\\AlreadyRemoved", "E:\\OldProj"]));
+        assert_eq!(saved["removedConflictDllDirs"], json!(["D:\\OS\\OldHook2", "D:\\OS\\OldHook"]));
         let _ = fs::remove_dir_all(&tmp);
     }
 }
