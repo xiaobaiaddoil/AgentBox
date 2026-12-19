@@ -1,1 +1,428 @@
-// Quota unit & integration tests (implemented by Codex swarm)
+use std::fs;
+use std::os::windows::process::ExitStatusExt;
+use std::process::{ExitStatus, Output};
+
+use super::*;
+use antigravity::parse_agy_usage_json;
+
+#[test]
+fn rfc3339_utc_fraction_offsets_and_leap_day() {
+    for timestamp in [
+        "1970-01-01T00:00:00Z",
+        "1970-01-01T00:00:00.528743Z",
+        "1970-01-01T08:00:00+08:00",
+        "1969-12-31T19:00:00-05:00",
+    ] {
+        assert_eq!(parse_rfc3339_unix(timestamp), Some(0), "{timestamp}");
+    }
+    assert_eq!(
+        parse_rfc3339_unix("2024-02-29T00:00:00Z"),
+        Some(1_709_164_800)
+    );
+    for invalid in [
+        "2026-02-29T00:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "2026-12-01T00:00:00+25:00",
+        "malformed",
+    ] {
+        assert_eq!(parse_rfc3339_unix(invalid), None, "{invalid}");
+    }
+}
+
+#[test]
+fn remaining_percent_rounds_and_clamps() {
+    for (fraction, expected) in [
+        (-0.5, "0%"),
+        (0.1583, "16%"),
+        (0.8387, "84%"),
+        (1.1, "100%"),
+    ] {
+        assert_eq!(format_remaining_percent(fraction), expected);
+    }
+}
+
+#[test]
+fn reset_countdown_rounds_up_to_minutes() {
+    for (seconds, expected) in [
+        (-1, "即将重置"),
+        (60, "即将重置"),
+        (61, "2m 后重置"),
+        (3600, "1h 后重置"),
+        (16_200, "4h 30m 后重置"),
+        (86_400, "1天 后重置"),
+        (118_800, "1天 9h 后重置"),
+    ] {
+        assert_eq!(format_reset_countdown(100 + seconds, 100), expected);
+    }
+}
+
+#[test]
+fn checked_age_handles_thresholds_and_clock_skew() {
+    assert_eq!(format_checked_age(101, 100), "刚刚");
+    for (age, expected) in [
+        (14, "刚刚"),
+        (15, "15秒前"),
+        (59, "59秒前"),
+        (60, "1分钟前"),
+        (3599, "59分钟前"),
+        (3600, "1小时前"),
+    ] {
+        assert_eq!(format_checked_age(100, 100 + age), expected);
+    }
+}
+
+fn config() -> AppConfig {
+    let root = crate::winapi::unique_temp_path(&std::env::temp_dir().join("agentbox-quota"));
+    AppConfig {
+        user_home: root.to_str().unwrap().into(),
+        sandboxie_dir: root.join("Sandboxie").to_str().unwrap().into(),
+        sandbox_root_dir: root.join("Boxes").to_str().unwrap().into(),
+        enabled_agents: Vec::new(),
+        ..Default::default()
+    }
+}
+
+fn sandbox(name: &str) -> SandboxInfo {
+    SandboxInfo {
+        name: name.into(),
+        border_color: String::new(),
+        account_summary: String::new(),
+        preset_accounts: HashMap::new(),
+        account_warning: None,
+        running_pids: 0,
+        probe_error: None,
+        target_states: HashMap::new(),
+        shadow_count: 0,
+        missing_count: 0,
+        trailing_slash_count: 0,
+        stale_removed_count: 0,
+        quarantine_dir: None,
+        chrome_profile: None,
+        codex_auth_profile: None,
+    }
+}
+
+#[test]
+fn discovers_antigravity_boxes_and_signed_in_host() {
+    let mut cfg = config();
+    cfg.enabled_agents.push("antigravity".into());
+    let mut boxes = [sandbox("Alpha"), sandbox("Beta")];
+    boxes[0]
+        .preset_accounts
+        .insert("antigravity".into(), "alice".into());
+    let host = HashMap::from([("antigravity".into(), "bob".into())]);
+    let items = discover_targets(&cfg, &boxes, &[], &host);
+    assert_eq!(items.len(), 3);
+    assert_eq!(
+        items[0].target,
+        AccountTarget::AntigravityBox("Alpha".into())
+    );
+    assert_eq!(items[0].subtitle, "alice");
+    assert_eq!(
+        items[1].target,
+        AccountTarget::AntigravityBox("Beta".into())
+    );
+    assert_eq!(items[2].target, AccountTarget::AntigravityHost);
+    assert_eq!(items[2].subtitle, "bob");
+    assert_eq!(
+        discover_targets(&cfg, &boxes, &[], &HashMap::new()).len(),
+        2
+    );
+}
+
+#[test]
+fn codex_vault_merges_direct_and_host_bindings_but_keeps_standalone_box() {
+    let mut cfg = config();
+    cfg.host_codex_auth_profile = Some("WORK".into());
+    cfg.set_box_codex_auth_profile("direct", Some("Work"));
+    cfg.set_box_codex_auth_profile("Linked", Some("@host"));
+    let mut boxes = [sandbox("Direct"), sandbox("Linked"), sandbox("Local")];
+    for sb in &mut boxes {
+        sb.preset_accounts.insert("codex".into(), sb.name.clone());
+    }
+    let profiles = [CodexAuthProfileInfo {
+        id: "work".into(),
+        account_display: "alice".into(),
+        file_path: Path::new(&cfg.user_home).join("work.json"),
+    }];
+    let host = HashMap::from([("codex".into(), "alice".into())]);
+    let items = discover_targets(&cfg, &boxes, &profiles, &host);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].target, AccountTarget::CodexProfile("work".into()));
+    assert_eq!(items[0].bound_scopes, ["宿主机", "Direct", "Linked"]);
+    assert_eq!(items[1].target, AccountTarget::CodexBox("Local".into()));
+    assert_eq!(items[1].bound_scopes, ["Local"]);
+
+    cfg.host_codex_auth_profile = None;
+    let items = discover_targets(&cfg, &boxes, &profiles, &host);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].bound_scopes, ["Direct"]);
+    assert_eq!(items[1].target, AccountTarget::CodexHost);
+    assert_eq!(items[1].bound_scopes, ["宿主机", "Linked"]);
+    assert_eq!(items[2].target, AccountTarget::CodexBox("Local".into()));
+}
+
+#[test]
+fn claude_discovery_respects_preset_and_existing_credentials() {
+    let mut cfg = config();
+    let boxes = [sandbox("Alpha"), sandbox("Empty")];
+    let discover = |cfg: &AppConfig| {
+        discover_targets(cfg, &boxes, &[], &HashMap::new())
+            .into_iter()
+            .map(|item| item.target)
+            .collect::<Vec<_>>()
+    };
+    assert!(discover(&cfg).is_empty());
+    cfg.enabled_agents.push("claude_code".into());
+    assert_eq!(
+        discover(&cfg),
+        [
+            AccountTarget::ClaudeHost,
+            AccountTarget::ClaudeBox("Alpha".into()),
+            AccountTarget::ClaudeBox("Empty".into())
+        ]
+    );
+    cfg.enabled_agents.clear();
+    let home = Path::new(&cfg.user_home);
+    fs::create_dir(home).unwrap();
+    for dir in [
+        home.join(".claude"),
+        Path::new(&cfg.sandbox_root_dir).join(r"Alpha\user\current\.claude"),
+    ] {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".credentials.json"), "{}").unwrap();
+    }
+    let found = discover(&cfg);
+    fs::remove_dir_all(home).unwrap();
+    assert_eq!(
+        found,
+        [
+            AccountTarget::ClaudeHost,
+            AccountTarget::ClaudeBox("Alpha".into())
+        ]
+    );
+}
+
+#[test]
+fn detects_current_agy_install_before_legacy_install() {
+    let cfg = config();
+    let home = Path::new(&cfg.user_home);
+    fs::create_dir(home).unwrap();
+    for rel in [r".gemini\bin\agy.exe", r"AppData\Local\agy\bin\agy.exe"] {
+        let exe = home.join(rel);
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"fixture").unwrap();
+        assert_eq!(antigravity::detect_agy_exe(&cfg), Some(exe));
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+const USAGE: &str = r#"{"conversation_id":"","status":"SUCCESS","response":"...","command":{"name":"usage","data":{"description":"...","groups":[{"name":"Gemini Models","description":"Models within this group: ...","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"You have used some of your weekly limit...","window":"weekly","remaining_fraction":0.15833474695682526,"reset_time":"2026-12-21T00:54:36Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.8387055993080139,"reset_time":"2026-12-19T20:30:48Z"}]},{"name":"Claude and GPT models","description":"...","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1}]}]}}}"#;
+
+#[test]
+fn parses_agy_usage_in_group_and_window_order() {
+    let report = parse_agy_usage_json(USAGE, 123).unwrap();
+    assert_eq!(report.checked_at_unix, 123);
+    let buckets = &report.buckets;
+    assert_eq!(buckets.len(), 4);
+    assert_eq!(
+        buckets[1].detail.as_deref(),
+        Some("You have used some of your weekly limit...")
+    );
+    let expected = [
+        (
+            "Gemini",
+            "5h 窗口",
+            0.8387055993080139_f64 as f32,
+            Some(1_797_712_248),
+        ),
+        (
+            "Gemini",
+            "周限额",
+            0.15833474695682526_f64 as f32,
+            Some(1_797_814_476),
+        ),
+        ("Claude & GPT", "5h 窗口", 1.0, None),
+        ("Claude & GPT", "周限额", 1.0, None),
+    ];
+    for (b, fields) in buckets.iter().zip(expected) {
+        assert_eq!(
+            (
+                b.group.as_str(),
+                b.label.as_str(),
+                b.remaining_fraction,
+                b.reset_at_unix
+            ),
+            fields
+        );
+    }
+}
+
+#[test]
+fn agy_usage_ignores_bom_and_log_lines() {
+    let noisy = format!("\u{feff}starting {{agy}}\r\n{USAGE}\r\nfinished\r\n");
+    assert_eq!(
+        parse_agy_usage_json(&noisy, 42).unwrap(),
+        parse_agy_usage_json(USAGE, 42).unwrap()
+    );
+}
+
+#[test]
+fn agy_usage_clamps_fractions_and_preserves_unknown_window_order() {
+    let data = r#"log
+    {"status":"success","command":{"data":{"groups":[
+        {"name":" Other ","buckets":[
+            {"name":" Day ","remaining_fraction":1.2,"description":"  "},
+            {"id":"custom","remaining_fraction":-1,"reset_time":"invalid"},
+            {"window":"5h","remaining_fraction":0.4}
+        ]}
+    ]}}}
+    end"#;
+    let b = parse_agy_usage_json(data, 0).unwrap().buckets;
+    assert_eq!(b[0].label, "5h 窗口");
+    assert_eq!(b[1].group, "Other");
+    assert_eq!(b[1].label, "Day");
+    assert_eq!(b[1].remaining_fraction, 1.0);
+    assert_eq!(b[1].detail, None);
+    assert_eq!(b[2].label, "custom");
+    assert_eq!(b[2].remaining_fraction, 0.0);
+    assert_eq!(b[2].reset_at_unix, None);
+}
+
+#[test]
+fn agy_failures_are_classified_without_echoing_sensitive_output() {
+    for (json, kind) in [
+        (
+            r#"{"status":"ERROR","error":"Not logged in"}"#,
+            QuotaErrorKind::NotLoggedIn,
+        ),
+        (
+            r#"{"status":"FAILED","message":"Token expired. Please log in again"}"#,
+            QuotaErrorKind::TokenExpired,
+        ),
+        (
+            r#"{"status":"ERROR","response":"429 Too Many Requests"}"#,
+            QuotaErrorKind::RateLimited,
+        ),
+        (
+            r#"{"status":"ERROR","error":{"message":"connection failed: Bearer SECRET"}}"#,
+            QuotaErrorKind::Network,
+        ),
+        (
+            r#"{"status":"SUCCESS","command":{"data":{"groups":[]}}}"#,
+            QuotaErrorKind::Network,
+        ),
+        ("malformed", QuotaErrorKind::Network),
+    ] {
+        let err = parse_agy_usage_json(json, 0).unwrap_err();
+        assert_eq!(err.kind, kind);
+        assert!(err.message.chars().count() <= 160);
+        assert!(!err.message.contains("SECRET"));
+    }
+}
+
+#[test]
+fn agy_command_errors_use_both_streams() {
+    for (code, stdout, stderr, kind) in [
+        (1, "", "not logged in", QuotaErrorKind::NotLoggedIn),
+        (1, "TOKEN_EXPIRED", "", QuotaErrorKind::TokenExpired),
+        (0, "  ", "rate limited", QuotaErrorKind::RateLimited),
+        (1, USAGE, "unavailable", QuotaErrorKind::Network),
+        (0, "", "", QuotaErrorKind::Network),
+    ] {
+        let output = Output {
+            status: ExitStatus::from_raw(code),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        assert_eq!(
+            antigravity::parse_agy_command_output(&output)
+                .unwrap_err()
+                .kind,
+            kind
+        );
+    }
+}
+
+fn context() -> QuotaQueryContext {
+    QuotaQueryContext {
+        cfg: config(),
+        in_sandbox: false,
+        ini_read_error: None,
+        last_reload_error: None,
+        active_login_box: None,
+    }
+}
+
+#[test]
+fn agy_cancellation_precedes_lookup_and_sandbox_guards() {
+    let mut ctx = context();
+    ctx.in_sandbox = true;
+    let cancel = AtomicBool::new(true);
+    let expected = QuotaError::new(QuotaErrorKind::Network, "查询已取消");
+    assert_eq!(
+        antigravity::query_host(&ctx, &cancel).unwrap_err(),
+        expected
+    );
+    assert_eq!(
+        antigravity::query_box(&ctx, "Box", &cancel).unwrap_err(),
+        expected
+    );
+}
+
+fn blocked(ctx: &QuotaQueryContext, name: &str) -> String {
+    let err = antigravity::query_box(ctx, name, &AtomicBool::new(false)).unwrap_err();
+    assert_eq!(err.kind, QuotaErrorKind::SandboxBlocked);
+    err.message
+}
+
+#[test]
+fn agy_blocks_unsafe_contexts_before_isolation_check() {
+    let mut ctx = context();
+    ctx.in_sandbox = true;
+    assert_eq!(
+        blocked(&ctx, "Box"),
+        "AgentBox 当前运行于沙盒内，无法跨沙盒查询其他账号额度"
+    );
+    ctx.in_sandbox = false;
+
+    let config_error = "Sandboxie 配置存在未修复异常，请先同步并重载后再查询";
+    ctx.ini_read_error = Some("read failed".into());
+    assert_eq!(blocked(&ctx, "Box"), config_error);
+    ctx.ini_read_error = None;
+    ctx.last_reload_error = Some("reload failed".into());
+    assert_eq!(blocked(&ctx, "Box"), config_error);
+    ctx.last_reload_error = None;
+
+    ctx.active_login_box = Some("bOX".into());
+    assert_eq!(
+        blocked(&ctx, "Box"),
+        "该沙盒正在执行登录流程，暂不可查询额度"
+    );
+    for invalid in ["", " ", "../Box", "Box /silent", "Box:Other"] {
+        assert_eq!(blocked(&ctx, invalid), "沙盒名称无效");
+    }
+}
+
+#[test]
+fn agy_blocks_missing_and_unsynced_ini_before_tool_lookup() {
+    let ctx = context();
+    let name = "Box_1-Test";
+    let missing = blocked(&ctx, name);
+    assert!(missing.starts_with("隔离预检未通过："));
+    assert!(missing.contains("Sandboxie.ini"));
+    let target = AccountTarget::AntigravityBox(name.into());
+    let error = query_target(&ctx, &target, &AtomicBool::new(false)).unwrap_err();
+    assert_eq!(
+        error,
+        QuotaError::new(QuotaErrorKind::SandboxBlocked, &missing)
+    );
+    let home = Path::new(&ctx.cfg.user_home);
+    fs::create_dir(home).unwrap();
+    fs::create_dir(&ctx.cfg.sandboxie_dir).unwrap();
+    fs::write(ctx.cfg.ini_path(), "[Box_1-Test]\r\nEnabled=y\r\n").unwrap();
+    let unsynced = blocked(&ctx, name);
+    fs::remove_dir_all(home).unwrap();
+    assert!(unsynced.starts_with("隔离预检未通过："));
+    assert_ne!(unsynced, missing);
+}

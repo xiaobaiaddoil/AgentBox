@@ -9,6 +9,50 @@ mod tests;
 mod transport;
 mod trust;
 
+/// Pins every ancestor directory without `FILE_SHARE_DELETE`, locks `exe` with
+/// `FILE_FLAG_OPEN_REPARSE_POINT`, and verifies its Authenticode publisher matches `expected`.
+/// Keep the returned handles alive until after launching `exe`.
+pub(crate) fn verify_locked_publisher(
+    exe: &Path,
+    expected: &str,
+) -> Result<(Vec<std::fs::File>, std::fs::File)> {
+    let parent = exe.parent().ok_or("无效可执行路径")?;
+    let dirs = engine::directories(parent, false)?;
+    let file = engine::lock_file(exe)?;
+    let got = trust::publisher(exe, &file).ok_or("未通过数字签名核验")?;
+    if !got.eq_ignore_ascii_case(expected) {
+        return Err(format!("签名发布者不匹配：{got}"));
+    }
+    Ok((dirs, file))
+}
+
+/// Pins every ancestor directory without `FILE_SHARE_DELETE` and opens `path` strictly as a
+/// non-reparse regular file (allowing concurrent writers so live CLI/desktop apps are unaffected).
+pub(crate) fn open_verified_readonly_file(
+    path: &Path,
+) -> Result<(Vec<std::fs::File>, std::fs::File)> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let parent = path.parent().ok_or("无效文件路径")?;
+    let dirs = engine::directories(parent, false)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err("拒绝重解析或非常规文件".into());
+    }
+    Ok((dirs, file))
+}
+
 use crate::{config::AppConfig, sandboxie, winapi};
 use sandboxie::ProcessOwner;
 use serde::{Deserialize, Serialize};

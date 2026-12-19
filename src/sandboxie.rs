@@ -67,6 +67,18 @@ pub(crate) fn run_command_output_with_timeout(
     timeout_ms: u64,
     label: &str,
 ) -> Result<Output, String> {
+    run_command_output_with_timeout_cancel(cmd, timeout_ms, label, None)
+}
+
+pub(crate) fn run_command_output_with_timeout_cancel(
+    cmd: &mut Command,
+    timeout_ms: u64,
+    label: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Output, String> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err("查询已取消".to_string());
+    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
@@ -97,6 +109,13 @@ pub(crate) fn run_command_output_with_timeout(
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(out_thread);
+                    drop(err_thread);
+                    return Err("查询已取消".to_string());
+                }
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -4032,7 +4051,7 @@ fn record_antigravity_isolation(box_user: &Path, scope: AntigravityIsolation) ->
     write_file_atomic_checked(box_user, &box_user.join(UNIFIED_MARKER), b"1")
 }
 
-fn antigravity_launch_isolation(
+pub(crate) fn antigravity_launch_isolation(
     cfg: &AppConfig,
     box_name: &str,
     target: &str,
@@ -4101,6 +4120,22 @@ pub fn resolve_box_data_dir_best_effort(cfg: &AppConfig, box_name: &str) -> Path
     } else {
         Path::new(&cfg.sandbox_root_dir).join(box_name)
     }
+}
+
+pub(crate) fn resolve_box_data_dir_authoritative(
+    cfg: &AppConfig,
+    box_name: &str,
+) -> Result<PathBuf, String> {
+    let lines = read_ini_lines_auto(&cfg.ini_path())?;
+    Ok(resolve_box_data_dir(cfg, &lines, box_name))
+}
+
+pub(crate) fn resolve_box_data_dir_with_lines(
+    cfg: &AppConfig,
+    lines: &[String],
+    box_name: &str,
+) -> PathBuf {
+    resolve_box_data_dir(cfg, lines, box_name)
 }
 
 /// Cleans Antigravity & Gemini CLI account state files strictly inside `<box_data_dir>\user\current`.

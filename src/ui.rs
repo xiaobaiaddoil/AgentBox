@@ -13,6 +13,10 @@ use crate::agents::{BUILTIN_PRESETS, TargetKind};
 use crate::config::{
     AppConfig, ChromeExtensionInfo, ChromeProfileInfo, CodexAuthProfileInfo,
 };
+use crate::quota::{
+    self, AccountTarget, Provider, QuotaBucket, QuotaErrorKind, QuotaItem, QuotaQueryContext,
+    QuotaState,
+};
 use crate::sandboxie::{self, SandboxInfo, SandboxSnapshot};
 use crate::updater::{
     self, Action, Batch, Confirmation, Detection, Progress, Release, Status, Target, Verification,
@@ -23,6 +27,7 @@ use crate::winapi;
 enum ActiveTab {
     Launch,
     AuthCenter,
+    Quotas,
     Updates,
     ManageBoxes,
 }
@@ -441,6 +446,11 @@ pub struct BoxManagerApp {
     path_chrome_exe: String,
     antigravity_protocol_blocked: bool,
 
+    quotas: Quotas,
+    quota_tx: Sender<(u64, QuotaEvent)>,
+    quota_rx: Receiver<(u64, QuotaEvent)>,
+    quota_job_id: u64,
+
     updates: Updates,
     update_tx: Sender<(u64, UpdateEvent)>,
     update_rx: Receiver<(u64, UpdateEvent)>,
@@ -504,7 +514,12 @@ impl BoxManagerApp {
     fn initial(cfg: AppConfig, cfg_path: PathBuf, in_sandbox: bool, is_admin: bool) -> Self {
         let (tx, rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
-        Self {
+        let (quota_tx, quota_rx) = mpsc::channel();
+        let mut app = Self {
+            quotas: Quotas::default(),
+            quota_tx,
+            quota_rx,
+            quota_job_id: 0,
             updates: Updates::default(),
             update_tx,
             update_rx,
@@ -561,7 +576,9 @@ impl BoxManagerApp {
             last_poll_at: Instant::now() - Duration::from_secs(10),
             status_text: "正在加载沙盒与 Agent 预设状态...".to_string(),
             modal: ModalState::None,
-        }
+        };
+        app.sync_quota_targets();
+        app
     }
 
     fn bump_config_epoch(&mut self) {
@@ -734,6 +751,7 @@ impl BoxManagerApp {
         self.codex_auth_profiles = payload.codex_auth_profiles;
         self.resolved_target_exes = payload.resolved_target_exes;
         self.antigravity_protocol_blocked = payload.antigravity_protocol_blocked;
+        self.sync_quota_targets();
 
         if self.host_codex_profile_sel.is_empty()
             || sync_path_fields
@@ -2341,6 +2359,7 @@ impl eframe::App for BoxManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events(ctx);
         self.drain_update_events(ctx);
+        self.drain_quota_events();
 
         if self.poll_due() {
             self.spawn_running_poll(ctx);
@@ -2416,6 +2435,7 @@ impl BoxManagerApp {
                         &[
                             (ActiveTab::Launch, "工作台"),
                             (ActiveTab::AuthCenter, "账号"),
+                            (ActiveTab::Quotas, "额度"),
                             (ActiveTab::Updates, "更新"),
                             (ActiveTab::ManageBoxes, "管理"),
                         ],
@@ -2507,6 +2527,7 @@ impl BoxManagerApp {
             .show(ctx, |ui| match self.active_tab {
                 ActiveTab::Launch => self.ui_tab_launch(ctx, ui),
                 ActiveTab::AuthCenter => self.ui_tab_auth_center(ctx, ui),
+                ActiveTab::Quotas => self.ui_tab_quotas(ctx, ui),
                 ActiveTab::Updates => self.ui_tab_updates(ctx, ui),
                 ActiveTab::ManageBoxes => self.ui_tab_manage(ctx, ui),
             });
@@ -4828,6 +4849,447 @@ fn setup_dark_style(ctx: &egui::Context) {
     });
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum QuotaFilter {
+    #[default]
+    All,
+    Antigravity,
+    Codex,
+    ClaudeCode,
+}
+
+impl QuotaFilter {
+    fn provider(self) -> Option<Provider> {
+        match self {
+            Self::All => None,
+            Self::Antigravity => Some(Provider::Antigravity),
+            Self::Codex => Some(Provider::Codex),
+            Self::ClaudeCode => Some(Provider::ClaudeCode),
+        }
+    }
+
+    fn matches(self, provider: Provider) -> bool {
+        self.provider().is_none_or(|p| p == provider)
+    }
+}
+
+enum QuotaEvent {
+    ItemStarted { key: String },
+    ItemFinished { key: String, state: QuotaState },
+    BatchFinished,
+}
+
+#[derive(Default)]
+struct Quotas {
+    items: Vec<QuotaItem>,
+    filter: QuotaFilter,
+    cancel: Arc<AtomicBool>,
+    coordinator: Option<thread::JoinHandle<()>>,
+    running: bool,
+    completed: usize,
+    total: usize,
+}
+
+impl Quotas {
+    fn sync_targets(&mut self, mut items: Vec<QuotaItem>) {
+        let mut states: HashMap<_, _> = self.items.drain(..).map(|i| (i.key, i.state)).collect();
+        for item in &mut items {
+            if let Some(state) = states.remove(&item.key) {
+                item.state = state;
+            }
+        }
+        self.items = items;
+    }
+
+    fn visible(&self) -> impl Iterator<Item = &QuotaItem> {
+        self.items
+            .iter()
+            .filter(|i| self.filter.matches(i.provider))
+    }
+}
+
+impl BoxManagerApp {
+    fn sync_quota_targets(&mut self) {
+        self.quotas.sync_targets(quota::discover_targets(
+            &self.cfg,
+            &self.sandboxes,
+            &self.codex_auth_profiles,
+            &self.host_accounts,
+        ));
+    }
+
+    fn drain_quota_events(&mut self) {
+        while let Ok((id, event)) = self.quota_rx.try_recv() {
+            if id != self.quota_job_id || !self.quotas.running {
+                continue;
+            }
+            let (key, state) = match event {
+                QuotaEvent::ItemStarted { key } => (key, QuotaState::Loading),
+                QuotaEvent::ItemFinished { key, state } => {
+                    self.quotas.completed += 1;
+                    (key, state)
+                }
+                QuotaEvent::BatchFinished => {
+                    self.quotas.running = false;
+                    continue;
+                }
+            };
+            if let Some(item) = self.quotas.items.iter_mut().find(|i| i.key == key) {
+                item.state = state;
+            }
+        }
+    }
+
+    fn cancel_quota_query(&mut self) {
+        self.quotas.cancel.store(true, Ordering::Relaxed);
+        self.quotas.running = false;
+        for item in &mut self.quotas.items {
+            if item.state == QuotaState::Loading {
+                item.state = QuotaState::Idle;
+            }
+        }
+    }
+
+    fn trigger_quota_query_all(&mut self, ctx: &egui::Context) {
+        if self.quotas.running {
+            self.cancel_quota_query();
+        }
+        let filter = self.quotas.filter;
+        self.start_quota_query(ctx, |item| filter.matches(item.provider));
+    }
+
+    fn trigger_quota_query_one(&mut self, ctx: &egui::Context, key: &str) {
+        if !self.quotas.running {
+            self.start_quota_query(ctx, |item| item.key == key);
+        }
+    }
+
+    fn start_quota_query(&mut self, ctx: &egui::Context, select: impl Fn(&QuotaItem) -> bool) {
+        let mut targets = Vec::new();
+        for item in &mut self.quotas.items {
+            if select(item) {
+                item.state = QuotaState::Loading;
+                targets.push((item.key.clone(), item.target.clone()));
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+
+        self.quota_job_id += 1;
+        let id = self.quota_job_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.quotas.cancel = cancel.clone();
+        self.quotas.running = true;
+        self.quotas.completed = 0;
+        self.quotas.total = targets.len();
+        let qctx = QuotaQueryContext {
+            cfg: self.cfg.clone(),
+            in_sandbox: self.in_sandbox,
+            ini_read_error: self.ini_read_error.clone(),
+            last_reload_error: self.last_reload_error.clone(),
+            active_login_box: self
+                .pending_vault_codex_login
+                .as_ref()
+                .map(|s| s.runner_box.clone()),
+        };
+        let tx = self.quota_tx.clone();
+        let ctx = ctx.clone();
+        let previous = self.quotas.coordinator.take();
+        self.quotas.coordinator = Some(thread::spawn(move || {
+            // Cancel is immediate in the UI. Keep the worker limits across restarts.
+            if let Some(previous) = previous {
+                let _ = previous.join();
+            }
+            let send = |event| {
+                let _ = tx.send((id, event));
+                ctx.request_repaint();
+            };
+            let query = |key: String, target: AccountTarget| {
+                send(QuotaEvent::ItemStarted { key: key.clone() });
+                let result =
+                    std::panic::catch_unwind(|| quota::query_target(&qctx, &target, &cancel))
+                        .unwrap_or_else(|_| {
+                            Err(quota::QuotaError::new(
+                                QuotaErrorKind::Unsupported,
+                                "额度查询异常退出，请重试。",
+                            ))
+                        });
+                let state = match result {
+                    Ok(report) => QuotaState::Ready(report),
+                    Err(err) => QuotaState::Error {
+                        kind: err.kind,
+                        message: err.message,
+                        checked_at_unix: quota::now_unix_secs(),
+                    },
+                };
+                send(QuotaEvent::ItemFinished { key, state });
+            };
+            let (ag, http): (Vec<_>, Vec<_>) = targets
+                .into_iter()
+                .partition(|(_, target)| target.provider() == Provider::Antigravity);
+            // Each pool takes the next account as soon as a worker is free.
+            let pools = [(ag, 2), (http, 4)].map(|(items, limit)| {
+                let workers = limit.min(items.len());
+                (std::sync::Mutex::new(items.into_iter()), workers)
+            });
+            thread::scope(|scope| {
+                for (queue, workers) in &pools {
+                    for _ in 0..*workers {
+                        scope.spawn(|| {
+                            loop {
+                                let Some((key, target)) = queue.lock().unwrap().next() else {
+                                    break;
+                                };
+                                if cancel.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                query(key, target);
+                            }
+                        });
+                    }
+                }
+            });
+            send(QuotaEvent::BatchFinished);
+        }));
+    }
+
+    fn ui_tab_quotas(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        use QuotaFilter::*;
+        let filters = [All, Antigravity, Codex, ClaudeCode].map(|filter| {
+            let label = filter.provider().map_or("全部", Provider::label);
+            let count = self
+                .quotas
+                .items
+                .iter()
+                .filter(|i| filter.matches(i.provider))
+                .count();
+            (filter, format!("{label} ({count})"))
+        });
+        let mut visible = 0;
+        ui.horizontal(|ui| {
+            segments(
+                ui,
+                &mut self.quotas.filter,
+                &filters.each_ref().map(|(f, s)| (*f, s.as_str())),
+            );
+            visible = self.quotas.visible().count();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let running = self.quotas.running;
+                if ui_btn_enabled(ui, "查询全部", BtnVariant::Primary, !running && visible > 0)
+                    .clicked()
+                {
+                    self.trigger_quota_query_all(ctx);
+                }
+                if running && ui_btn(ui, "取消", BtnVariant::Secondary).clicked() {
+                    self.cancel_quota_query();
+                }
+                let summary = if self.quotas.running {
+                    format!("查询中 {}/{}", self.quotas.completed, self.quotas.total)
+                } else {
+                    let checked = self
+                        .quotas
+                        .visible()
+                        .filter(|i| {
+                            matches!(i.state, QuotaState::Ready(_) | QuotaState::Error { .. })
+                        })
+                        .count();
+                    format!("已查 {checked}/{visible}")
+                };
+                ui.colored_label(TEXT_SECONDARY, summary);
+            });
+        });
+        if self.in_sandbox {
+            warning_banner(
+                ui,
+                WARNING,
+                "沙盒内无法跨沙盒查询 Antigravity 额度，仍可使用本地凭据查询 Codex 和 Claude Code。",
+            );
+        }
+        if visible == 0 {
+            card_frame(ui, |ui| {
+                ui.colored_label(TEXT_SECONDARY, "当前范围内尚未发现可查询额度的账号。");
+                if ui_btn(ui, "前往「账号」", BtnVariant::Secondary).clicked() {
+                    self.active_tab = ActiveTab::AuthCenter;
+                }
+            });
+            return;
+        }
+
+        let now = quota::now_unix_secs();
+        let mut refresh = None;
+        egui::ScrollArea::vertical()
+            .id_salt("account-quotas")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for provider in Provider::ALL {
+                    let mut group = self
+                        .quotas
+                        .visible()
+                        .filter(|i| i.provider == provider)
+                        .peekable();
+                    if self.quotas.filter == QuotaFilter::All && group.peek().is_some() {
+                        ui.colored_label(TEXT_MUTED, provider.label());
+                    }
+                    for item in group {
+                        if ui
+                            .push_id(&item.key, |ui| {
+                                quota_card(ui, item, now, !self.quotas.running)
+                            })
+                            .inner
+                        {
+                            refresh = Some(item.key.clone());
+                        }
+                    }
+                }
+            });
+        if let Some(key) = refresh {
+            self.trigger_quota_query_one(ctx, &key);
+        }
+    }
+}
+
+fn quota_card(ui: &mut egui::Ui, item: &QuotaItem, now: u64, enabled: bool) -> bool {
+    let mut refresh = false;
+    egui::Frame::NONE
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().interact_size.y = 26.0;
+            let (checked, plan) = match &item.state {
+                QuotaState::Ready(r) => (Some(r.checked_at_unix), r.plan.as_deref()),
+                QuotaState::Error {
+                    checked_at_unix, ..
+                } => (Some(*checked_at_unix), None),
+                _ => (None, None),
+            };
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    refresh = ui_btn_compact(ui, "刷新", BtnVariant::Secondary, enabled).clicked();
+                    if let Some(ts) = checked {
+                        ui.colored_label(TEXT_MUTED, quota::format_checked_age(ts, now));
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let width = ui.available_width();
+                        pill_badge(ui, item.provider.short_badge(), NEUTRAL);
+                        ui.scope(|ui| {
+                            ui.set_max_width(width * 0.25);
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&item.title).strong())
+                                    .truncate(),
+                            )
+                            .on_hover_text(&item.title);
+                        });
+                        ui.scope(|ui| {
+                            ui.set_max_width(width * 0.28);
+                            short_label(ui, &item.subtitle, TEXT_MUTED);
+                        });
+                        if let Some(plan) = plan {
+                            ui.scope(|ui| {
+                                ui.set_max_width(width * 0.15);
+                                pill_badge(ui, plan, RUNNING);
+                            });
+                        }
+                        if matches!(item.target, AccountTarget::CodexProfile(_))
+                            && !item.bound_scopes.is_empty()
+                        {
+                            pill_badge(
+                                ui,
+                                &format!("绑定: {}", item.bound_scopes.join(" · ")),
+                                NEUTRAL,
+                            );
+                        }
+                    });
+                });
+            });
+            match &item.state {
+                QuotaState::Idle => {
+                    ui.colored_label(TEXT_MUTED, "尚未查询 · 点击右侧「刷新」或顶部「查询全部」");
+                }
+                QuotaState::Loading => {
+                    ui.colored_label(RUNNING.text, "正在查询额度...");
+                }
+                QuotaState::Ready(report) => {
+                    if report.buckets.is_empty() {
+                        ui.colored_label(TEXT_MUTED, "已连通账号，暂无可展示的限额窗口");
+                    }
+                    for bucket in &report.buckets {
+                        quota_bucket(ui, bucket, now);
+                    }
+                    if let Some(note) = &report.extra_note {
+                        ui.label(egui::RichText::new(note).small().color(TEXT_MUTED));
+                    }
+                }
+                QuotaState::Error { kind, message, .. } => {
+                    let tint = match kind {
+                        QuotaErrorKind::TokenExpired
+                        | QuotaErrorKind::SandboxBlocked
+                        | QuotaErrorKind::Network => ERROR,
+                        QuotaErrorKind::NotLoggedIn
+                        | QuotaErrorKind::ToolMissing
+                        | QuotaErrorKind::RateLimited
+                        | QuotaErrorKind::Unsupported => WARNING,
+                    };
+                    ui.horizontal(|ui| {
+                        pill_badge(ui, kind.badge(), tint);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(message).color(TEXT_SECONDARY))
+                                .wrap(),
+                        );
+                    });
+                }
+            }
+        });
+    refresh
+}
+
+fn quota_bucket(ui: &mut egui::Ui, bucket: &QuotaBucket, now: u64) {
+    let fraction = bucket.remaining_fraction.clamp(0.0, 1.0);
+    let color = if fraction >= 0.40 {
+        RUNNING.text
+    } else if fraction >= 0.15 {
+        Color32::from_rgb(251, 191, 36)
+    } else {
+        Color32::from_rgb(248, 113, 113)
+    };
+    ui.horizontal(|ui| {
+        let width = ui.available_width();
+        ui.scope(|ui| {
+            ui.set_max_width(width * 0.4);
+            ui.add(egui::Label::new(format!("{} · {}", bucket.group, bucket.label)).wrap());
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(detail) = &bucket.detail {
+                ui.scope(|ui| {
+                    ui.set_max_width(width * 0.3);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(detail).small().color(TEXT_MUTED))
+                            .wrap(),
+                    );
+                });
+            }
+            if let Some(ts) = bucket.reset_at_unix {
+                ui.colored_label(TEXT_MUTED, quota::format_reset_countdown(ts, now as i64));
+            }
+            ui.label(
+                egui::RichText::new(quota::format_remaining_percent(fraction))
+                    .strong()
+                    .color(color),
+            );
+        });
+    });
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), egui::Sense::hover());
+    ui.painter().rect_filled(bar, 3, BG_RECESSED);
+    if fraction > 0.0 {
+        let fill = egui::Rect::from_min_size(bar.min, vec2(bar.width() * fraction, bar.height()));
+        ui.painter().rect_filled(fill, 3, color);
+    }
+}
+
 type LocalCatalog = Vec<(Target, Result<Detection, String>)>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -6531,6 +6993,8 @@ mod ui_tests {
                     &[
                         "工作台",
                         "账号",
+                        "额度",
+                        "更新",
                         "管理",
                         "刷新",
                         "同步配置",
@@ -6618,6 +7082,8 @@ mod ui_tests {
         for tab in [
             ActiveTab::Launch,
             ActiveTab::AuthCenter,
+            ActiveTab::Quotas,
+            ActiveTab::Updates,
             ActiveTab::ManageBoxes,
         ] {
             app.active_tab = tab;
@@ -6751,6 +7217,269 @@ mod ui_tests {
             .collect()
     }
 
+    fn quota_items() -> Vec<QuotaItem> {
+        let now = quota::now_unix_secs();
+        let item = |target: AccountTarget, title: &str, state| QuotaItem {
+            key: target.stable_key(),
+            provider: target.provider(),
+            target,
+            title: title.into(),
+            subtitle: "test@example.com".into(),
+            bound_scopes: vec![],
+            state,
+        };
+        let mut profile = item(
+            AccountTarget::CodexProfile("personal".into()),
+            "档案 · personal",
+            QuotaState::Ready(quota::QuotaReport {
+                plan: Some("Plus".into()),
+                account_label: None,
+                buckets: vec![
+                    QuotaBucket {
+                        group: "主限额".into(),
+                        label: "5h".into(),
+                        remaining_fraction: 0.84,
+                        reset_at_unix: Some(now as i64 + 3600),
+                        detail: Some("剩余 84 次".into()),
+                    },
+                    QuotaBucket {
+                        group: "代码审查".into(),
+                        label: "7d".into(),
+                        remaining_fraction: 0.12,
+                        reset_at_unix: Some(now as i64 + 10),
+                        detail: None,
+                    },
+                ],
+                extra_note: Some("按账号共享额度".into()),
+                checked_at_unix: now,
+            }),
+        );
+        profile.bound_scopes = vec!["宿主机".into(), "runaanis06".into()];
+        vec![
+            item(
+                AccountTarget::AntigravityHost,
+                "宿主机 · Antigravity",
+                QuotaState::Idle,
+            ),
+            item(
+                AccountTarget::AntigravityBox("Work".into()),
+                "沙盒 · Work",
+                QuotaState::Loading,
+            ),
+            profile,
+            item(
+                AccountTarget::ClaudeHost,
+                "宿主机 · Claude Code",
+                QuotaState::Error {
+                    kind: QuotaErrorKind::TokenExpired,
+                    message: "请重新登录 Claude Code".into(),
+                    checked_at_unix: now - 300,
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn quotas_sync_targets_preserves_existing_state() {
+        let mut app = app();
+        let old = quota_items();
+        app.quotas.items = old.clone();
+        let mut cfg = app.cfg.clone();
+        cfg.user_home.clear();
+        cfg.host_codex_auth_profile = Some("personal".into());
+        app.tx
+            .send(WorkerEvent::SnapshotReady {
+                epoch: app.config_epoch,
+                payload: Box::new(SnapshotPayload {
+                    catalog: vec![],
+                    cfg,
+                    snapshot: SandboxSnapshot {
+                        ini_read_error: None,
+                        host_accounts: HashMap::from([("claude_code".into(), "new Claude".into())]),
+                        managed: app.sandboxes.clone(),
+                        unmanaged_names: vec![],
+                    },
+                    login_ready_boxes: vec![],
+                    chrome_profiles: vec![],
+                    chrome_extensions: vec![],
+                    chrome_external_ext_ids: vec![],
+                    codex_auth_profiles: vec![CodexAuthProfileInfo {
+                        id: "Personal".into(),
+                        account_display: "new Codex".into(),
+                        file_path: PathBuf::new(),
+                    }],
+                    resolved_target_exes: HashMap::new(),
+                    antigravity_protocol_blocked: false,
+                    sync_path_fields: false,
+                }),
+            })
+            .unwrap();
+        app.drain_worker_events(&egui::Context::default());
+        let items = &app.quotas.items;
+        assert!(!items.iter().any(|i| i.key == old[0].key));
+        for (item, previous) in items.iter().zip(&old[1..]) {
+            assert_eq!(item.key, previous.key);
+            assert_eq!(item.state, previous.state);
+        }
+        assert_eq!(items[1].title, "档案 · Personal");
+        assert_eq!(items[1].subtitle, "new Codex");
+        assert_eq!(items[1].bound_scopes, ["宿主机"]);
+        assert_eq!(items[2].subtitle, "new Claude");
+        assert!(items[3..].iter().all(|i| i.state == QuotaState::Idle));
+    }
+
+    #[test]
+    fn quotas_tab_renders_all_states_without_overlap() {
+        let mut app = app();
+        app.active_tab = ActiveTab::Quotas;
+        app.quotas.items = quota_items();
+        app.quotas.running = true;
+        app.quotas.completed = 2;
+        app.quotas.total = 3;
+        let size = vec2(1140.0, 760.0);
+        let rows = labels(&mut app, size);
+        separate(
+            &rows,
+            &[
+                "全部 (4)",
+                "Antigravity (2)",
+                "Codex (1)",
+                "Claude Code (1)",
+                "查询中 2/3",
+                "取消",
+                "查询全部",
+                "Antigravity",
+                "AG",
+                "宿主机 · Antigravity",
+                "尚未查询 · 点击右侧「刷新」或顶部「查询全部」",
+                "沙盒 · Work",
+                "正在查询额度...",
+                "Codex",
+                "档案 · personal",
+                "test@example.com",
+                "Plus",
+                "绑定: 宿主机 · runaanis06",
+                "刚刚",
+                "主限额 · 5h",
+                "84%",
+                "1h 后重置",
+                "剩余 84 次",
+                "代码审查 · 7d",
+                "12%",
+                "即将重置",
+                "按账号共享额度",
+                "Claude Code",
+                "Claude",
+                "宿主机 · Claude Code",
+                "5分钟前",
+                "Token 过期",
+                "请重新登录 Claude Code",
+            ],
+            size,
+        );
+        assert_eq!(rows.iter().filter(|r| r.0 == "刷新").count(), 5);
+        for (i, (text, rect, clip)) in rows.iter().enumerate() {
+            assert!(
+                clip.expand(1.0).contains_rect(*rect),
+                "clipped {text} {rect:?} {clip:?}"
+            );
+            for (other, bounds, _) in &rows[..i] {
+                assert!(
+                    !rect.intersects(*bounds),
+                    "{text} {rect:?} overlaps {other} {bounds:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quotas_filter_and_non_blocking_invariant() {
+        let mut app = app();
+        app.quotas.items = quota_items();
+        app.quotas.running = true;
+        assert!(!app.is_busy && app.can_manage_boxes() && app.poll_due());
+        assert!(app.update_blocker().is_none());
+        assert!(app.add_account_blocker(AddAccountMode::Login).is_none());
+        app.pending_vault_codex_login = Some(session());
+        assert!(app.poll_due());
+        app.active_tab = ActiveTab::Quotas;
+        let rows = click(&mut app, WINDOW_SIZES[0], "Codex (1)");
+        assert_eq!(app.quotas.filter, QuotaFilter::Codex);
+        assert_eq!(app.quotas.visible().count(), 1);
+        assert!(rows.iter().any(|r| r.0 == "档案 · personal"));
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.0 == "沙盒 · Work" || r.0 == "宿主机 · Claude Code")
+        );
+        let id = app.quota_job_id;
+        app.trigger_quota_query_one(&egui::Context::default(), "codex:profile:personal");
+        assert_eq!(app.quota_job_id, id);
+        app.cancel_quota_query();
+        assert!(!app.quotas.running && app.quotas.cancel.load(Ordering::Relaxed));
+        let key = app.quotas.items[1].key.clone();
+        app.quota_tx
+            .send((id, QuotaEvent::ItemStarted { key }))
+            .unwrap();
+        app.drain_quota_events();
+        assert_eq!(app.quotas.items[1].state, QuotaState::Idle);
+        assert!(matches!(app.quotas.items[2].state, QuotaState::Ready(_)));
+        assert!(matches!(
+            app.quotas.items[3].state,
+            QuotaState::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn quota_restart_ignores_stale_events_and_single_refresh_preserves_other_accounts() {
+        let mut app = app();
+        app.quotas.items = quota_items();
+        let ctx = egui::Context::default();
+        // Hold the previous coordinator until cancellation so no provider is contacted.
+        let (release, wait) = mpsc::channel();
+        app.quotas.coordinator = Some(thread::spawn(move || {
+            let _ = wait.recv();
+        }));
+        app.quotas.filter = QuotaFilter::Antigravity;
+        app.trigger_quota_query_all(&ctx);
+        assert!(app.quotas.running && !app.is_busy && app.can_manage_boxes() && app.poll_due());
+        assert_eq!(app.quotas.total, 2);
+        let batch = app.quota_job_id;
+        app.cancel_quota_query();
+
+        app.trigger_quota_query_one(&ctx, "ag:host");
+        assert_eq!(app.quotas.total, 1);
+        assert_eq!(app.quotas.items[0].state, QuotaState::Loading);
+        assert_eq!(app.quotas.items[1].state, QuotaState::Idle);
+        assert!(matches!(app.quotas.items[2].state, QuotaState::Ready(_)));
+        assert!(matches!(
+            app.quotas.items[3].state,
+            QuotaState::Error { .. }
+        ));
+        app.quota_tx
+            .send((
+                batch,
+                QuotaEvent::ItemFinished {
+                    key: "ag:host".into(),
+                    state: QuotaState::Idle,
+                },
+            ))
+            .unwrap();
+        app.quota_tx
+            .send((batch, QuotaEvent::BatchFinished))
+            .unwrap();
+        app.drain_quota_events();
+        assert!(app.quotas.running);
+        assert_eq!(app.quotas.completed, 0);
+        assert_eq!(app.quotas.items[0].state, QuotaState::Loading);
+
+        app.cancel_quota_query();
+        release.send(()).unwrap();
+        app.quotas.coordinator.take().unwrap().join().unwrap();
+        app.drain_quota_events();
+        assert_eq!(app.quotas.items[0].state, QuotaState::Idle);
+    }
+
     fn updates_app() -> BoxManagerApp {
         let mut app = app();
         app.active_tab = ActiveTab::Updates;
@@ -6798,12 +7527,14 @@ mod ui_tests {
     }
 
     #[test]
-    fn four_tabs_keep_order_and_header_clear_at_both_sizes() {
+    fn five_tabs_keep_order_and_header_clear_at_both_sizes() {
         let mut app = updates_app();
+        app.quotas.items.clear();
         for size in WINDOW_SIZES {
             for tab in [
                 ActiveTab::Launch,
                 ActiveTab::AuthCenter,
+                ActiveTab::Quotas,
                 ActiveTab::Updates,
                 ActiveTab::ManageBoxes,
             ] {
@@ -6814,6 +7545,7 @@ mod ui_tests {
                     "AgentBox",
                     "工作台",
                     "账号",
+                    "额度",
                     "更新",
                     "管理",
                     "刷新",
@@ -6825,6 +7557,22 @@ mod ui_tests {
                         "{text} {rect:?}"
                     );
                     right = rect.right();
+                }
+                if tab == ActiveTab::Quotas {
+                    separate(
+                        &rows,
+                        &[
+                            "全部 (0)",
+                            "Antigravity (0)",
+                            "Codex (0)",
+                            "Claude Code (0)",
+                            "已查 0/0",
+                            "查询全部",
+                            "当前范围内尚未发现可查询额度的账号。",
+                            "前往「账号」",
+                        ],
+                        size,
+                    );
                 }
                 if tab == ActiveTab::Updates {
                     separate(
