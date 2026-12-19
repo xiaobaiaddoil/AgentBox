@@ -343,6 +343,88 @@ fn agy_rejects_secret_labels_and_bounds_groups_and_windows() {
 }
 
 #[test]
+fn agy_treats_proto3_omitted_remaining_fraction_as_zero_and_validates_helper_path() {
+    use serde_json::json;
+    let zero_json = json!({
+        "status": "SUCCESS",
+        "command": {
+            "data": {
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"id": "gemini-5h", "window": "5h", "reset_time": "2026-12-19T20:30:48Z"},
+                        {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": null}
+                    ]
+                }]
+            }
+        }
+    })
+    .to_string();
+    let report = parse_agy_usage_json(&zero_json, 42).unwrap();
+    assert_eq!(report.buckets.len(), 2);
+    assert_eq!(report.buckets[0].remaining_fraction, 0.0);
+    assert_eq!(report.buckets[1].remaining_fraction, 0.0);
+
+    let bad_fraction = json!({
+        "status": "SUCCESS",
+        "command": {
+            "data": {
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [{"id": "gemini-5h", "window": "5h", "remaining_fraction": "oops"}]
+                }]
+            }
+        }
+    })
+    .to_string();
+    assert!(parse_agy_usage_json(&bad_fraction, 42).is_err());
+
+    let helper_ok = antigravity::AgyHelperResult {
+        exit_code: 0,
+        stdout: USAGE.to_string(),
+        stderr: String::new(),
+    };
+    assert_eq!(antigravity::parse_agy_helper_output(&helper_ok).unwrap().buckets.len(), 4);
+
+    let helper_timeout = antigravity::AgyHelperResult {
+        exit_code: -1,
+        stdout: String::new(),
+        stderr: "执行 agy usage 超时（超过 25000ms）".to_string(),
+    };
+    let err = antigravity::parse_agy_helper_output(&helper_timeout).unwrap_err();
+    assert_eq!(err.kind, QuotaErrorKind::Network);
+    assert!(err.message.contains("超时"));
+
+    let temp = std::env::temp_dir();
+    let created = antigravity::create_helper_output_file().unwrap();
+    assert!(antigravity::is_valid_helper_out_path(&created.0, &temp));
+    let created_path = created.0.clone();
+    assert!(created_path.is_file());
+    drop(created);
+    assert!(!created_path.exists());
+    assert!(antigravity::is_valid_helper_out_path(
+        &temp.join("agentbox-agy-quota-1234-abcd.json"),
+        &temp
+    ));
+    assert!(!antigravity::is_valid_helper_out_path(
+        &temp.join("other-file.json"),
+        &temp
+    ));
+    assert!(!antigravity::is_valid_helper_out_path(
+        &temp.join("agentbox-agy-quota-1234.txt"),
+        &temp
+    ));
+    assert!(!antigravity::is_valid_helper_out_path(
+        &temp.join("sub").join("agentbox-agy-quota-1234.json"),
+        &temp
+    ));
+    assert!(!antigravity::is_valid_helper_out_path(
+        Path::new("agentbox-agy-quota-1234.json"),
+        &temp
+    ));
+}
+
+#[test]
 fn agy_failures_are_classified_without_echoing_sensitive_output() {
     for (json, kind) in [
         (

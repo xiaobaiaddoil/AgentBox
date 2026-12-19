@@ -1391,3 +1391,33 @@
   - `docs/ARCHITECTURE_AND_GUIDE.md`、`.agents/memory/INDEX.md`、`.agents/memory/notes/2026-12-19-account-quota-dashboard.md`、`progress.md`
   - 运行产物（未纳入 Git）：`AgentBox.exe`（旧备份 `AgentBox.old.20261220-003159.exe`）
 - 回滚方式：功能位于独立分支 `feature/account-quota`（基线 `main` `295f61f`）；如需回退程序，退出 `AgentBox.exe` 后将 `AgentBox.old.20261220-003159.exe` 恢复为 `AgentBox.exe`；源码可随时 `git checkout main`（注意保留工作区未提交的 `AGENTS.md`）。
+
+
+## 2026-12-20 - Task: 修复 Antigravity 沙盒额度查询返回「网络异常」
+
+### What was done
+- 定位根因：
+  1. Sandboxie-Plus 的 `Start.exe` 为 Win32 GUI 启动器，不会将沙盒内子进程（`agy.exe`）的 `stdout/stderr` 管道回传给宿主机父进程，导致沙盒额度查询读取到 0 字节空输出并回落为「网络异常」；
+  2. Proto3 JSON 序列化会省略值为 `0.0` 的 `remaining_fraction` 字段，若某账号某窗口余量为 0% 也会触发解析失败。
+- 修复方案：
+  - 在 `src/main.rs` 新增仅限沙盒内执行（`winapi::is_in_sandbox()` 硬保护）的内部辅助子命令 `--action agy-usage-in-box --agy-b64 <...> --out-b64 <...>`；
+  - 宿主机 `query_box` 预先在系统临时目录以 `CREATE_NEW` + `FILE_FLAG_OPEN_REPARSE_POINT` 创建唯一输出文件（带 RAII 自动清理），通过 `Start.exe /box:<box> /silent /hide_window /wait <AgentBox.exe> --action agy-usage-in-box ...` 拉起沙盒内辅助进程；辅助进程校验输出路径白名单与 `agy.exe` 的 Google LLC 签名锁定后直接通过 OS 管道捕获 `agy.exe usage --json` 的完整 `stdout/stderr` 写入 JSON 封装，宿主机再以验证句柄读回解析；
+  - 在 `parse_agy_usage_json` 中将省略或 `null` 的 `remaining_fraction` 正确按 Proto3 默认值 `0.0`（0% 剩余）解析，并细分超时与空输出诊断提示；
+  - 将修复后的 Release 产物部署至根目录 `E:\Projects\AgentBox\AgentBox.exe`（原程序备份为 `AgentBox.old.20261220-010746.exe`）。
+
+### Testing
+- `cargo test --offline --quiet`：**219 passed; 0 failed; 0 ignored**（1.52s，新增 Proto3 零余量省略、辅助封装解析、超时分类与临时路径白名单/RAII 清理单测）。
+- `cargo clippy --offline --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**退出码 0（0 errors, 0 warnings）**。
+- `cargo build --release --offline --target-dir target/release_stage`：**成功**（43.22s）。
+- 沙盒内实机冒烟测试：在当前沙盒直接调用 `target\release_stage\release\AgentBox.exe --action agy-usage-in-box --agy-b64 ... --out-b64 ...`，**退出码 0**（11s），通过 `is_in_sandbox()` 与 `Google LLC` 签名锁定校验并成功写入 `2,053` 字节真实 `agy usage --json` 封装输出。
+- 根目录部署校验：`E:\Projects\AgentBox\AgentBox.exe`（`5,808,128` bytes）与 `target\release_stage\release\AgentBox.exe` SHA-256 一致，均为 `2A4A8BC0C3B6AF61F36176EB1C88834DBDA6BA3F054BF82BBD4B152819BE1D63`。
+- 宿主机实机待复测项：宿主机重开新版 `AgentBox.exe` 后在「额度」页点击「查询全部」验证多托管沙盒跨盒查询结果展示。
+
+### Notes
+- 改动文件清单：
+  - `src/main.rs`：新增 `--action agy-usage-in-box` 及 `--agy-b64`/`--out-b64` 参数解析与沙盒硬保护分发
+  - `src/quota/antigravity.rs`：实现 `run_agy_usage_in_box`、宿主机预建校验临时文件与封装读回、Proto3 缺省 `0.0` 兼容与超时/空输出细化提示
+  - `src/sandboxie.rs`：暴露 `pub(crate) fn encode_base64`
+  - `src/quota/tests.rs`：补充 Proto3 缺省 0% 与辅助输出路径/封装单测
+  - `progress.md`：追加本次排错与验证记录
+- 回滚方式：在 `feature/account-quota` 上执行 `git revert HEAD` 即可撤销本次源码修复；可执行程序可将 `AgentBox.old.20261220-010746.exe` 恢复为 `AgentBox.exe`。

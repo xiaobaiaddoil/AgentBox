@@ -60,6 +60,8 @@ struct CliArgs {
     config_path: Option<PathBuf>,
     chrome_b64: Option<String>,
     profile_b64: Option<String>,
+    agy_b64: Option<String>,
+    out_b64: Option<String>,
     progids: Option<String>,
     apply_chrome: bool,
     clear_wincred: Option<winapi::AntigravityIsolation>,
@@ -83,6 +85,8 @@ fn parse_cli_args_from<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
         config_path: None,
         chrome_b64: None,
         profile_b64: None,
+        agy_b64: None,
+        out_b64: None,
         progids: None,
         apply_chrome: false,
         clear_wincred: None,
@@ -125,6 +129,8 @@ fn parse_cli_args_from<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
             }
             "--chrome-b64" => out.chrome_b64 = iter.next(),
             "--profile-b64" => out.profile_b64 = iter.next(),
+            "--agy-b64" => out.agy_b64 = iter.next(),
+            "--out-b64" => out.out_b64 = iter.next(),
             "--progids" => out.progids = iter.next(),
             "--apply-chrome" => out.apply_chrome = true,
             "--clear-wincred" => out.clear_wincred = Some(winapi::AntigravityIsolation::Full),
@@ -270,6 +276,22 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
         return match winapi::open_http_url_via_shell(trimmed) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::from(1),
+        };
+    }
+
+    // In-sandbox Antigravity quota helper: captures `agy.exe usage --json` stdout/stderr directly
+    // (Sandboxie `Start.exe` is a GUI binary and does not forward child console stdout pipes).
+    if action == "agy-usage-in-box" {
+        if !winapi::is_in_sandbox() {
+            return ExitCode::from(2);
+        }
+        return if quota::antigravity::run_agy_usage_in_box(
+            cli.agy_b64.as_deref(),
+            cli.out_b64.as_deref(),
+        ) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
         };
     }
 

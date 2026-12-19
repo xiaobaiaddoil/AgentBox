@@ -1,20 +1,48 @@
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+};
 
 use super::{
     QuotaBucket, QuotaError, QuotaErrorKind, QuotaQueryContext, QuotaReport, now_unix_secs,
     sanitize_display_label,
 };
-use crate::{config::AppConfig, sandboxie, updater};
+use crate::{config::AppConfig, sandboxie, updater, winapi};
 
 const MAX_GROUPS: usize = 16;
 const MAX_BUCKETS_PER_GROUP: usize = 16;
 const MAX_TOTAL_BUCKETS: usize = 32;
 const MAX_GROUP_NAME_CHARS: usize = 48;
+const MAX_HELPER_STREAM_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HELPER_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const HELPER_FILE_PREFIX: &str = "agentbox-agy-quota-";
+const AGY_HOST_TIMEOUT_MS: u64 = 30_000;
+const AGY_BOX_HELPER_TIMEOUT_MS: u64 = 25_000;
+const AGY_BOX_TOTAL_TIMEOUT_MS: u64 = 32_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct AgyHelperResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub(super) struct TempFileGuard(pub(super) PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 fn valid_exe(path: &Path) -> bool {
     path.is_file() && !sandboxie::path_has_any_reparse_point_from_root(path)
@@ -65,6 +93,150 @@ fn check_common_guards(ctx: &QuotaQueryContext) -> Result<(), QuotaError> {
         ));
     }
     Ok(())
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    resolved
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim()
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+pub(super) fn is_valid_helper_out_path(path: &Path, expected_temp_dir: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if normalize_path_key(parent) != normalize_path_key(expected_temp_dir) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.starts_with(HELPER_FILE_PREFIX)
+        && name.ends_with(".json")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub(super) fn create_helper_output_file() -> Result<TempFileGuard, QuotaError> {
+    let temp_dir = std::env::temp_dir();
+    if sandboxie::path_has_any_reparse_point_from_root(&temp_dir) {
+        return Err(QuotaError::new(
+            QuotaErrorKind::SandboxBlocked,
+            "系统临时目录含重解析点，已中止沙盒额度查询",
+        ));
+    }
+    let stem = temp_dir.join(HELPER_FILE_PREFIX);
+    for _ in 0..8 {
+        let candidate =
+            PathBuf::from(format!("{}.json", winapi::unique_temp_path(&stem).display()));
+        if !is_valid_helper_out_path(&candidate, &temp_dir) {
+            return Err(QuotaError::new(
+                QuotaErrorKind::SandboxBlocked,
+                "沙盒额度查询临时文件路径校验失败",
+            ));
+        }
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&candidate)
+        {
+            Ok(_) => return Ok(TempFileGuard(candidate)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                return Err(QuotaError::new(
+                    QuotaErrorKind::Network,
+                    "无法创建沙盒额度查询临时输出文件",
+                ));
+            }
+        }
+    }
+    Err(QuotaError::new(
+        QuotaErrorKind::Network,
+        "无法分配唯一的沙盒额度查询临时文件",
+    ))
+}
+
+/// Runs inside a Sandboxie sandbox via `AgentBox.exe --action agy-usage-in-box`.
+/// Executes `agy.exe usage --json`, captures its stdout/stderr directly via OS pipes,
+/// and writes a JSON envelope into the host-precreated temp output file.
+pub(crate) fn run_agy_usage_in_box(agy_b64: Option<&str>, out_b64: Option<&str>) -> bool {
+    if !winapi::is_in_sandbox() {
+        return false;
+    }
+    let Some(agy_raw) = agy_b64.and_then(sandboxie::decode_base64_utf8) else {
+        return false;
+    };
+    let Some(out_raw) = out_b64.and_then(sandboxie::decode_base64_utf8) else {
+        return false;
+    };
+    let agy_path = PathBuf::from(agy_raw.trim());
+    let out_path = PathBuf::from(out_raw.trim());
+    let temp_dir = std::env::temp_dir();
+    if !is_valid_helper_out_path(&out_path, &temp_dir)
+        || sandboxie::path_has_any_reparse_point_from_root(&out_path)
+    {
+        return false;
+    }
+    let Ok(_agy_lock) = updater::verify_locked_publisher(&agy_path, "Google LLC") else {
+        return false;
+    };
+    let mut cmd = Command::new(&agy_path);
+    cmd.args(["usage", "--json"]).creation_flags(0x0800_0000);
+    let payload = match sandboxie::run_command_output_with_timeout(
+        &mut cmd,
+        AGY_BOX_HELPER_TIMEOUT_MS,
+        "agy usage",
+    ) {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(
+                &out.stdout[..out.stdout.len().min(MAX_HELPER_STREAM_BYTES)],
+            )
+            .into_owned();
+            let stderr = String::from_utf8_lossy(
+                &out.stderr[..out.stderr.len().min(MAX_HELPER_STREAM_BYTES)],
+            )
+            .into_owned();
+            AgyHelperResult {
+                exit_code: out.status.code().unwrap_or(-1),
+                stdout,
+                stderr,
+            }
+        }
+        Err(err) => AgyHelperResult {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: err,
+        },
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return false;
+    };
+    let Ok(mut file) = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&out_path)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return false;
+    }
+    file.write_all(&bytes).is_ok()
 }
 
 pub(crate) fn query_host(
@@ -147,19 +319,77 @@ pub(crate) fn query_box(
             "未找到 Sandboxie Start.exe，请检查管理页基础路径",
         ));
     }
-    let _start_lock = updater::open_verified_readonly_file(&start).map_err(|_| {
-        QuotaError::new(blocked, "Sandboxie Start.exe 路径校验失败")
-    })?;
+    let _start_lock = updater::open_verified_readonly_file(&start)
+        .map_err(|_| QuotaError::new(blocked, "Sandboxie Start.exe 路径校验失败"))?;
+    let self_exe = std::env::current_exe()
+        .map_err(|_| QuotaError::new(QuotaErrorKind::Network, "无法定位当前 AgentBox 程序路径"))?;
+    let _self_lock = updater::open_verified_readonly_file(&self_exe)
+        .map_err(|_| QuotaError::new(blocked, "当前 AgentBox 程序路径校验失败"))?;
     let exe = agy_exe(&ctx.cfg)?;
-    let _agy_lock = updater::verify_locked_publisher(&exe, "Google LLC").map_err(|_| {
-        QuotaError::new(blocked, "agy.exe 未通过 Google LLC 数字签名核验")
-    })?;
+    let _agy_lock = updater::verify_locked_publisher(&exe, "Google LLC")
+        .map_err(|_| QuotaError::new(blocked, "agy.exe 未通过 Google LLC 数字签名核验"))?;
     check_common_guards(ctx)?;
+
+    let out_guard = create_helper_output_file()?;
+    let agy_b64 = sandboxie::encode_base64(exe.to_string_lossy().as_bytes());
+    let out_b64 = sandboxie::encode_base64(out_guard.0.to_string_lossy().as_bytes());
+
     let mut cmd = Command::new(&start);
     cmd.arg(format!("/box:{box_name}"))
         .args(["/silent", "/hide_window", "/wait"])
-        .arg(&exe);
-    run_usage(cmd, &format!("Start.exe [{box_name}] agy usage"), cancel)
+        .arg(&self_exe)
+        .args([
+            "--action",
+            "agy-usage-in-box",
+            "--agy-b64",
+            &agy_b64,
+            "--out-b64",
+            &out_b64,
+        ])
+        .creation_flags(0x0800_0000);
+    let label = format!("Start.exe [{box_name}] agy usage");
+    let run_res = sandboxie::run_command_output_with_timeout_cancel(
+        &mut cmd,
+        AGY_BOX_TOTAL_TIMEOUT_MS,
+        &label,
+        Some(cancel),
+    );
+    check_cancel(cancel)?;
+    let start_out = run_res.map_err(|err| QuotaError::new(QuotaErrorKind::Network, err))?;
+
+    let (_dirs, file) = updater::open_verified_readonly_file(&out_guard.0).map_err(|_| {
+        QuotaError::new(
+            QuotaErrorKind::SandboxBlocked,
+            "沙盒额度输出临时文件校验失败",
+        )
+    })?;
+    let mut raw = String::new();
+    file.take(MAX_HELPER_FILE_BYTES)
+        .read_to_string(&mut raw)
+        .map_err(|_| {
+            QuotaError::new(
+                QuotaErrorKind::Network,
+                "读取沙盒内 agy.exe 额度输出失败",
+            )
+        })?;
+    if raw.trim().is_empty() {
+        let code_note = start_out
+            .status
+            .code()
+            .map(|c| format!("（Start.exe 退出码 {c}）"))
+            .unwrap_or_default();
+        return Err(QuotaError::new(
+            QuotaErrorKind::Network,
+            format!("沙盒内 agy.exe 未返回额度输出{code_note}，请确认该沙盒可正常启动"),
+        ));
+    }
+    let helper: AgyHelperResult = serde_json::from_str(&raw).map_err(|_| {
+        QuotaError::new(
+            QuotaErrorKind::Network,
+            "未能解析沙盒内 agy.exe 额度返回封装",
+        )
+    })?;
+    parse_agy_helper_output(&helper)
 }
 
 fn run_usage(
@@ -169,11 +399,22 @@ fn run_usage(
 ) -> Result<QuotaReport, QuotaError> {
     check_cancel(cancel)?;
     cmd.args(["usage", "--json"]).creation_flags(0x0800_0000);
-    let result =
-        sandboxie::run_command_output_with_timeout_cancel(&mut cmd, 25_000, label, Some(cancel));
+    let result = sandboxie::run_command_output_with_timeout_cancel(
+        &mut cmd,
+        AGY_HOST_TIMEOUT_MS,
+        label,
+        Some(cancel),
+    );
     check_cancel(cancel)?;
     let output = result.map_err(|err| QuotaError::new(QuotaErrorKind::Network, err))?;
     parse_agy_command_output(&output)
+}
+
+pub(super) fn parse_agy_helper_output(result: &AgyHelperResult) -> Result<QuotaReport, QuotaError> {
+    if result.exit_code != 0 || result.stdout.trim_start_matches('\u{feff}').trim().is_empty() {
+        return Err(agy_error(&format!("{}\n{}", result.stderr, result.stdout)));
+    }
+    parse_agy_usage_json(&result.stdout, now_unix_secs())
 }
 
 pub(super) fn parse_agy_command_output(output: &Output) -> Result<QuotaReport, QuotaError> {
@@ -193,7 +434,12 @@ fn agy_error(text: &str) -> QuotaError {
         text.split(|c: char| !c.is_ascii_alphanumeric())
             .any(|s| s == status)
     };
-    if code("429")
+    if has(&["超时", "timed out", "deadline exceeded", "timeout"]) {
+        QuotaError::new(
+            QuotaErrorKind::Network,
+            "Antigravity 额度查询超时，请稍后重试",
+        )
+    } else if code("429")
         || has(&[
             "rate limit",
             "too many requests",
@@ -309,7 +555,11 @@ pub(crate) fn parse_agy_usage_json(stdout: &str, now_unix: u64) -> Result<QuotaR
                     .and_then(|raw| sanitize_display_label(raw, 32))
                     .ok_or_else(invalid)?,
             };
-            let fraction = bucket["remaining_fraction"].as_f64().ok_or_else(invalid)?;
+            // Proto3 JSON serialization omits zero-valued float fields (`remaining_fraction == 0.0`).
+            let fraction = match bucket.get("remaining_fraction") {
+                None | Some(Value::Null) => 0.0,
+                Some(v) => v.as_f64().ok_or_else(invalid)?,
+            };
             if !fraction.is_finite() {
                 return Err(invalid());
             }
