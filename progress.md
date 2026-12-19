@@ -1342,3 +1342,19 @@
   - `docs/ARCHITECTURE_AND_GUIDE.md`、`progress.md`
   - 运行产物（未纳入 Git）：`AgentBox.exe`（旧备份 `AgentBox.old.20261217-205123.exe`）
 - 回滚方式：当前改动位于未提交分支 `refactor/simplify-surface-and-harden`（基线 `main` `6ea14bb`）；若需回退可执行程序，退出 `AgentBox.exe` 后将 `AgentBox.old.20261217-205123.exe` 恢复为 `AgentBox.exe`；若需撤销源码改动，可检出/切回 `main`（注意保留工作区未提交的 `AGENTS.md`）。
+
+
+## 2026-12-19 - Task: 将 `refactor/simplify-surface-and-harden`（`fd90d79`）合并至 `main`
+
+### What was done
+- 将未提交的 `refactor/simplify-surface-and-harden` 改动（14 个文件：Tier 1 配置/规则/UI 精简加固与 Tier 2(1,2) 内置官方更新器收敛及多副本冲突只读化）提交为 `fd90d79`，并通过 `--no-ff` 无冲突合并至 `main`（合并提交 `5304395`）。
+- 未推送远端、未删除任何本地分支；保留用户工作区未提交的 `AGENTS.md` 修改未触动（SHA-256 前后一致：`61AF4C93CC4B8A51DE9622D0D1D628AB39CC0C524FE212B4B1C9B2698AAE8C54`）。
+
+### Testing
+- `cargo test --offline --quiet`（在 `main` 上）：**173 passed; 0 failed; 0 ignored**（1.42s）。
+- `cargo clippy --offline --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`（在 `main` 上）：**退出码 0（0 errors, 0 warnings）**。
+
+### Notes
+- 改动文件清单：
+  - `progress.md`：追加 `refactor/simplify-surface-and-harden` 合入 `main` 的验证与回滚记录。
+- 回滚方式：在 `main` 上执行 `git revert -m 1 5304395` 即可安全撤销本次合入而不改写历史。
