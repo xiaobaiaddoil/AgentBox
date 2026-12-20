@@ -377,7 +377,7 @@ pub fn discover_targets(
                 ),
                 provider: Provider::Codex,
                 target,
-                title: format!("档案 · {}", prof.id),
+                title: format!("档案 · {}", prof.display_name(cfg)),
                 subtitle: if prof.account_display.is_empty() {
                     "Codex 档案".to_string()
                 } else {
