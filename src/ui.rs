@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,10 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke, vec2};
 use crate::agents::{BUILTIN_PRESETS, TargetKind};
 use crate::config::{
     AppConfig, ChromeExtensionInfo, ChromeProfileInfo, CodexAuthProfileInfo,
+};
+use crate::quota::{
+    self, AccountTarget, Provider, QuotaBucket, QuotaErrorKind, QuotaItem, QuotaQueryContext,
+    QuotaState,
 };
 use crate::sandboxie::{self, SandboxInfo, SandboxSnapshot};
 use crate::updater::{
@@ -23,6 +27,7 @@ use crate::winapi;
 enum ActiveTab {
     Launch,
     AuthCenter,
+    Quotas,
     Updates,
     ManageBoxes,
 }
@@ -39,11 +44,12 @@ struct SnapshotPayload {
     catalog: LocalCatalog,
     cfg: AppConfig,
     snapshot: SandboxSnapshot,
-    login_ready_boxes: Vec<String>,
+    temp_login_box_status: sandboxie::TempCodexLoginBoxStatus,
     chrome_profiles: Vec<ChromeProfileInfo>,
     chrome_extensions: Vec<ChromeExtensionInfo>,
     chrome_external_ext_ids: Vec<String>,
     codex_auth_profiles: Vec<CodexAuthProfileInfo>,
+    quota_items: Vec<QuotaItem>,
     resolved_target_exes: HashMap<String, Option<PathBuf>>,
     antigravity_protocol_blocked: bool,
     sync_path_fields: bool,
@@ -146,13 +152,11 @@ enum CodexImportSource {
 }
 
 fn login_session_matches_key(
-    current: Option<&sandboxie::VaultCodexLoginSession>,
-    key: Option<&(String, u64)>,
+    current: Option<&sandboxie::PendingCodexLogin>,
+    key: Option<&str>,
 ) -> bool {
     match (current, key) {
-        (Some(sess), Some((box_name, started_at))) => {
-            sess.runner_box.eq_ignore_ascii_case(box_name) && sess.started_at == *started_at
-        }
+        (Some(sess), Some(k)) => sess.session_key() == k,
         _ => false,
     }
 }
@@ -255,20 +259,19 @@ fn binding_failure_preserves_original_config() {
     assert!(apply_and_save_binding(&corrupt, &path, "box", BindingChange::Codex(None)).is_err());
 
     // Login session poll key guard rejects stale session from previous login
-    let s1 = sandboxie::VaultCodexLoginSession {
-        runner_box: "boxA".into(),
-        login_chrome_profile: None,
-        box_user_dir: dir.clone(),
-        auth_file_path: dir.join("auth.json"),
-        prev_auth_backup_path: None,
+    let s1 = sandboxie::PendingCodexLogin::Temporary(sandboxie::TempCodexLoginSession {
+        version: 2,
+        session_id: "sess-1000-001".into(),
         started_at: 100,
+        phase: sandboxie::TempLoginPhase::Waiting,
+        browser: sandboxie::CodexLoginBrowser::TemporaryChrome,
+        imported_profile_id: None,
         status_note: String::new(),
-        isolation_failed: false,
-    };
-    assert!(login_session_matches_key(Some(&s1), Some(&("boxA".into(), 100))));
-    assert!(!login_session_matches_key(Some(&s1), Some(&("boxA".into(), 99))));
-    assert!(!login_session_matches_key(Some(&s1), Some(&("boxB".into(), 100))));
-    assert!(!login_session_matches_key(None, Some(&("boxA".into(), 100))));
+    });
+    assert!(login_session_matches_key(Some(&s1), Some("v2:sess-1000-001")));
+    assert!(!login_session_matches_key(Some(&s1), Some("v2:sess-1000-002")));
+    assert!(!login_session_matches_key(Some(&s1), Some("v1:boxA:100")));
+    assert!(!login_session_matches_key(None, Some("v2:sess-1000-001")));
 
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -289,6 +292,7 @@ enum WorkerEvent {
         message: String,
         restore_error: Option<String>,
         import_failed: bool,
+        updated_pending: Option<Box<sandboxie::PendingCodexLogin>>,
     },
     SnapshotReady {
         epoch: u64,
@@ -300,10 +304,11 @@ enum WorkerEvent {
         codex_accounts: HashMap<String, Option<String>>,
         ag_accounts: HashMap<String, Option<String>>,
         vault_login_ready: bool,
-        vault_login_key: Option<(String, u64)>,
+        vault_oauth_url: Option<String>,
+        vault_login_key: Option<String>,
     },
     VaultCodexLoginStarted {
-        session: Box<sandboxie::VaultCodexLoginSession>,
+        session: Box<sandboxie::TempCodexLoginSession>,
     },
     RefreshAborted {
         error: String,
@@ -400,7 +405,7 @@ pub struct BoxManagerApp {
     host_accounts: HashMap<String, String>,
     sandboxes: Vec<SandboxInfo>,
     unmanaged_boxes: Vec<String>,
-    login_ready_boxes: Vec<String>,
+    temp_login_box_status: sandboxie::TempCodexLoginBoxStatus,
     chrome_profiles: Vec<ChromeProfileInfo>,
     chrome_extensions: Vec<ChromeExtensionInfo>,
     chrome_external_ext_ids: Vec<String>,
@@ -420,8 +425,11 @@ pub struct BoxManagerApp {
     new_codex_profile_id: String,
     import_codex_from_box: String,
     host_codex_profile_sel: String,
-    vault_login_chrome_prof: String,
-    pending_vault_codex_login: Option<sandboxie::VaultCodexLoginSession>,
+    vault_login_browser: sandboxie::CodexLoginBrowser,
+    vault_login_chrome_prof_choice: String,
+    pending_vault_codex_login: Option<sandboxie::PendingCodexLogin>,
+    opened_oauth_session_id: Option<String>,
+    active_oauth_url: Option<String>,
     login_state: LoginState,
     wait_since: u64,
     launch_chrome_profile_sel: String,
@@ -440,6 +448,12 @@ pub struct BoxManagerApp {
     path_root_dir: String,
     path_chrome_exe: String,
     antigravity_protocol_blocked: bool,
+
+    quotas: Quotas,
+    quota_tx: Sender<(u64, QuotaEvent)>,
+    quota_rx: Receiver<(u64, QuotaEvent)>,
+    quota_job_id: u64,
+    quota_security_epoch: Arc<AtomicU64>,
 
     updates: Updates,
     update_tx: Sender<(u64, UpdateEvent)>,
@@ -504,7 +518,13 @@ impl BoxManagerApp {
     fn initial(cfg: AppConfig, cfg_path: PathBuf, in_sandbox: bool, is_admin: bool) -> Self {
         let (tx, rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
+        let (quota_tx, quota_rx) = mpsc::channel();
         Self {
+            quotas: Quotas::default(),
+            quota_tx,
+            quota_rx,
+            quota_job_id: 0,
+            quota_security_epoch: Arc::new(AtomicU64::new(0)),
             updates: Updates::default(),
             update_tx,
             update_rx,
@@ -521,7 +541,7 @@ impl BoxManagerApp {
             host_accounts: HashMap::new(),
             sandboxes: Vec::new(),
             unmanaged_boxes: Vec::new(),
-            login_ready_boxes: Vec::new(),
+            temp_login_box_status: sandboxie::TempCodexLoginBoxStatus::Missing,
             chrome_profiles: Vec::new(),
             chrome_extensions: Vec::new(),
             chrome_external_ext_ids: Vec::new(),
@@ -537,8 +557,11 @@ impl BoxManagerApp {
             new_codex_profile_id: String::new(),
             import_codex_from_box: String::new(),
             host_codex_profile_sel: String::new(),
-            vault_login_chrome_prof: String::new(),
+            vault_login_browser: sandboxie::CodexLoginBrowser::TemporaryChrome,
+            vault_login_chrome_prof_choice: String::new(),
             pending_vault_codex_login: None,
+            opened_oauth_session_id: None,
+            active_oauth_url: None,
             login_state: LoginState::Waiting,
             wait_since: 0,
             launch_chrome_profile_sel: String::new(),
@@ -564,14 +587,23 @@ impl BoxManagerApp {
         }
     }
 
+    fn bump_quota_security_epoch(&mut self, cancel_running: bool) {
+        self.quota_security_epoch.fetch_add(1, Ordering::AcqRel);
+        if cancel_running && self.quotas.running {
+            self.cancel_quota_query();
+        }
+    }
+
     fn bump_config_epoch(&mut self) {
         self.config_epoch = self.config_epoch.wrapping_add(1);
     }
 
     fn login_occupies(&self, name: &str) -> bool {
-        self.pending_vault_codex_login
-            .as_ref()
-            .is_some_and(|s| s.runner_box.eq_ignore_ascii_case(name))
+        matches!(
+            self.pending_vault_codex_login.as_ref(),
+            Some(sandboxie::PendingCodexLogin::LegacyBorrowed(s))
+                if s.runner_box.eq_ignore_ascii_case(name)
+        )
     }
 
     fn is_config_locked(&self) -> bool {
@@ -595,18 +627,18 @@ impl BoxManagerApp {
         thread::spawn(move || {
             let guard = WorkerPanicGuard::new(tx, ctx_clone, true, "刷新沙盒状态");
             let mut cfg = AppConfig::load_with_backup(&cfg_path, None, false);
-            if !winapi::is_in_sandbox() && cfg.managed_boxes.is_none() && cfg.load_error.is_none()
-                && let Ok(lines) = sandboxie::read_ini_lines_auto(&cfg.ini_path())
+            let mut ini_lines = sandboxie::read_ini_lines_auto(&cfg.ini_path()).ok();
+            if !winapi::is_in_sandbox()
+                && cfg.managed_boxes.is_none()
+                && cfg.load_error.is_none()
+                && let Some(ref lines) = ini_lines
             {
-                sandboxie::ensure_managed_boxes_migrated(&mut cfg, &cfg_path, &lines);
+                sandboxie::ensure_managed_boxes_migrated(&mut cfg, &cfg_path, lines);
+                ini_lines = sandboxie::read_ini_lines_auto(&cfg.ini_path()).ok();
             }
             let snapshot = sandboxie::get_sandbox_snapshot(&cfg);
-            // Cache isolation checks off the UI thread. Login rechecks rules and PIDs.
-            let login_ready_boxes = snapshot.managed.iter()
-                .filter(|s| cfg.is_agent_enabled("codex") && cfg.is_box_managed(&s.name))
-                .filter(|s| sandboxie::check_gpt_auth_isolation_error(&cfg, &s.name).is_none())
-                .map(|s| s.name.clone())
-                .collect();
+            let temp_login_box_status =
+                sandboxie::inspect_temp_codex_login_box(&cfg, ini_lines.as_deref());
             let chrome_profiles = crate::config::list_chrome_profiles(&cfg.user_home);
             let chrome_extensions = crate::config::list_chrome_extensions(
                 &cfg.user_home,
@@ -614,6 +646,13 @@ impl BoxManagerApp {
             );
             let chrome_external_ext_ids = winapi::read_chrome_external_extension_ids();
             let codex_auth_profiles = sandboxie::list_codex_auth_profiles(&cfg);
+            let quota_items = quota::discover_targets(
+                &cfg,
+                &snapshot.managed,
+                &codex_auth_profiles,
+                &snapshot.host_accounts,
+                ini_lines.as_deref(),
+            );
             let resolved_target_exes = collect_resolved_target_exes(&cfg);
             let antigravity_protocol_blocked = winapi::is_antigravity_protocol_blocked();
             guard.send(WorkerEvent::SnapshotReady {
@@ -622,11 +661,12 @@ impl BoxManagerApp {
                     catalog: updater::probe_catalog(&cfg),
                     cfg,
                     snapshot,
-                    login_ready_boxes,
+                    temp_login_box_status,
                     chrome_profiles,
                     chrome_extensions,
                     chrome_external_ext_ids,
                     codex_auth_profiles,
+                    quota_items,
                     resolved_target_exes,
                     antigravity_protocol_blocked,
                     sync_path_fields,
@@ -688,18 +728,28 @@ impl BoxManagerApp {
                     }
                 }
             }
-            let vault_login_ready = pending_session
-                .as_ref()
-                .is_some_and(sandboxie::is_vault_codex_login_auth_ready);
+            let (vault_login_ready, vault_oauth_url) = match pending_session.as_ref() {
+                Some(sandboxie::PendingCodexLogin::Temporary(s)) => (
+                    sandboxie::is_temp_codex_login_auth_ready(&cfg, s),
+                    sandboxie::read_temp_codex_login_oauth_url(&cfg, s)
+                        .ok()
+                        .flatten(),
+                ),
+                Some(sandboxie::PendingCodexLogin::LegacyBorrowed(s)) => {
+                    (sandboxie::is_vault_codex_login_auth_ready(s), None)
+                }
+                None => (false, None),
+            };
             let vault_login_key = pending_session
                 .as_ref()
-                .map(|s| (s.runner_box.clone(), s.started_at));
+                .map(sandboxie::PendingCodexLogin::session_key);
             guard.send(WorkerEvent::RunningPollReady {
                 epoch,
                 states,
                 codex_accounts,
                 ag_accounts,
                 vault_login_ready,
+                vault_oauth_url,
                 vault_login_key,
             });
         });
@@ -721,19 +771,29 @@ impl BoxManagerApp {
         {
             self.bump_config_epoch();
         }
+        let security_changed = self.ini_read_error != payload.snapshot.ini_read_error
+            || self.cfg.sandboxie_dir != payload.cfg.sandboxie_dir
+            || self.cfg.sandbox_root_dir != payload.cfg.sandbox_root_dir
+            || self.cfg.managed_boxes != payload.cfg.managed_boxes
+            || self.cfg.enabled_agents != payload.cfg.enabled_agents;
+        let ini_degraded = payload.snapshot.ini_read_error.is_some();
         self.cfg = payload.cfg;
         self.updates.merge_catalog(payload.catalog);
         self.ini_read_error = payload.snapshot.ini_read_error;
         self.host_accounts = payload.snapshot.host_accounts;
         self.sandboxes = payload.snapshot.managed;
         self.unmanaged_boxes = payload.snapshot.unmanaged_names;
-        self.login_ready_boxes = payload.login_ready_boxes;
+        self.temp_login_box_status = payload.temp_login_box_status;
         self.chrome_profiles = payload.chrome_profiles;
         self.chrome_extensions = payload.chrome_extensions;
         self.chrome_external_ext_ids = payload.chrome_external_ext_ids;
         self.codex_auth_profiles = payload.codex_auth_profiles;
         self.resolved_target_exes = payload.resolved_target_exes;
         self.antigravity_protocol_blocked = payload.antigravity_protocol_blocked;
+        if security_changed {
+            self.bump_quota_security_epoch(ini_degraded);
+        }
+        self.quotas.sync_targets(payload.quota_items);
 
         if self.host_codex_profile_sel.is_empty()
             || sync_path_fields
@@ -850,6 +910,7 @@ impl BoxManagerApp {
                     mut codex_accounts,
                     mut ag_accounts,
                     vault_login_ready,
+                    vault_oauth_url,
                     vault_login_key,
                 } => {
                     self.refresh_in_flight = false;
@@ -897,11 +958,35 @@ impl BoxManagerApp {
                             }
                         }
                     }
+                    if epoch == self.config_epoch
+                        && login_session_matches_key(
+                            self.pending_vault_codex_login.as_ref(),
+                            vault_login_key.as_deref(),
+                        )
+                        && matches!(self.login_state, LoginState::Waiting)
+                        && let Some(oauth_url) = vault_oauth_url
+                        && let Some(sandboxie::PendingCodexLogin::Temporary(s)) =
+                            self.pending_vault_codex_login.clone()
+                        && self.opened_oauth_session_id.as_deref() != Some(s.session_id.as_str())
+                    {
+                        self.opened_oauth_session_id = Some(s.session_id.clone());
+                        self.active_oauth_url = Some(oauth_url.clone());
+                        if let Err(e) = sandboxie::launch_temp_login_browser(
+                            &self.cfg,
+                            &s.session_id,
+                            &s.browser,
+                            &oauth_url,
+                        ) {
+                            self.status_text = format!(
+                                "打开登录浏览器失败：{e}（可点击顶部「复制授权链接」手动打开）"
+                            );
+                        }
+                    }
                     if vault_login_ready
                         && epoch == self.config_epoch
                         && login_session_matches_key(
                             self.pending_vault_codex_login.as_ref(),
-                            vault_login_key.as_ref(),
+                            vault_login_key.as_deref(),
                         )
                         && matches!(self.login_state, LoginState::Waiting)
                         && !self.is_config_locked()
@@ -934,6 +1019,7 @@ impl BoxManagerApp {
                         Ok(Some(session)) => {
                             self.pending_vault_codex_login = Some(session);
                             self.login_state = LoginState::Interrupted;
+                            self.bump_quota_security_epoch(true);
                         }
                         Err(e) => self.login_state = LoginState::Invalid(e),
                         Ok(None) => {}
@@ -943,32 +1029,45 @@ impl BoxManagerApp {
                     if full_sync && error.is_none() {
                         self.updates.sync_required = false;
                     }
-                    self.last_reload_error = error;
+                    let degraded = error.is_some();
+                    if self.last_reload_error != error {
+                        self.last_reload_error = error;
+                        self.bump_quota_security_epoch(degraded);
+                    }
                 }
                 WorkerEvent::VaultCodexLoginStarted { session } => {
-                    if session.isolation_failed {
-                        self.modal = ModalState::Alert {
-                            title: "账号隔离告警".into(),
-                            message: ISOLATION_ALERT.into(),
-                        };
-                    }
                     self.is_busy = false;
                     self.busy_label.clear();
                     self.status_text = session.status_note.clone();
                     self.wait_since = session.started_at;
+                    self.opened_oauth_session_id = None;
+                    self.active_oauth_url = None;
                     self.login_state = LoginState::Waiting;
                     self.add_account_mode = None;
-                    self.pending_vault_codex_login = Some(*session);
+                    self.pending_vault_codex_login =
+                        Some(sandboxie::PendingCodexLogin::Temporary(*session));
+                    self.bump_quota_security_epoch(true);
                 }
-                WorkerEvent::LoginFinished { message, restore_error, import_failed } => {
+                WorkerEvent::LoginFinished {
+                    message,
+                    restore_error,
+                    import_failed,
+                    updated_pending,
+                } => {
                     self.is_busy = false;
                     self.busy_label.clear();
+                    if let Some(updated) = updated_pending {
+                        self.pending_vault_codex_login = Some(*updated);
+                    }
                     self.login_state = if let Some(e) = restore_error {
-                        LoginState::RestoreFailed(format!("{message}，还原失败：{e}"))
+                        LoginState::RestoreFailed(format!("{message}，清理/还原失败：{e}"))
                     } else if import_failed {
                         LoginState::Interrupted
                     } else {
                         self.pending_vault_codex_login = None;
+                        self.opened_oauth_session_id = None;
+                        self.active_oauth_url = None;
+                        self.bump_quota_security_epoch(false);
                         LoginState::Waiting
                     };
                     self.status_text = match &self.login_state {
@@ -1092,6 +1191,7 @@ impl BoxManagerApp {
         self.is_busy = true;
         self.busy_label = match action {
             "sync-all" => "正在同步托管沙盒规则并重载 Sandboxie-Plus...".to_string(),
+            "ensure-codex-login-box" => "正在初始化独立临时登录沙盒并重载 Sandboxie-Plus...".to_string(),
             "create-box" => "正在创建新沙盒并同步规则...".to_string(),
             "edit-box" => "正在更新沙盒配置...".to_string(),
             "delete-box" => "正在删除沙盒...".to_string(),
@@ -1148,6 +1248,28 @@ impl BoxManagerApp {
                                 close_running,
                             )
                             .map(|r| feedback(&r, "同步全部托管沙盒")),
+                            "ensure-codex-login-box" => {
+                                sandboxie::ensure_temp_codex_login_box(&cfg)
+                                    .inspect(|error| report_reload(error.clone()))
+                                    .map(|reload_err| match reload_err {
+                                        Some(re) => (
+                                            format!(
+                                                "已配置独立临时登录沙盒，但重载 Sandboxie 失败：{re}"
+                                            ),
+                                            Some((
+                                                "临时登录环境已配置但重载失败".to_string(),
+                                                format!(
+                                                    "Sandboxie.ini 已更新，但执行 Start.exe /reload 失败：\n{re}\n\n请在 Sandboxie-Plus 面板手动重载配置。"
+                                                ),
+                                            )),
+                                        ),
+                                        None => (
+                                            "独立临时登录沙盒已就绪并完成重载，现在可以直接点击「开始登录」。"
+                                                .to_string(),
+                                            None,
+                                        ),
+                                    })
+                            }
                             "create-box" => {
                                 let bn = bn_owned.as_deref().unwrap_or("");
                                 let col = col_owned.as_deref().unwrap_or("#00cc66");
@@ -1826,6 +1948,27 @@ impl BoxManagerApp {
         self.change_binding(ctx, box_name, BindingChange::ResetGpt);
     }
 
+    fn trigger_ensure_temp_codex_login_box(&mut self, ctx: &egui::Context) {
+        if self.is_config_locked() || self.reject_if_in_sandbox("初始化临时登录沙盒") {
+            return;
+        }
+        if !winapi::is_sbie_service_running() {
+            self.modal = ModalState::ConfirmStartSbieSvc;
+            return;
+        }
+        self.run_privileged_action(
+            ctx,
+            PrivilegedActionReq {
+                action: "ensure-codex-login-box",
+                box_name: None,
+                new_name: None,
+                border_color: None,
+                delete_files: false,
+                close_running: false,
+            },
+        );
+    }
+
     fn trigger_start_vault_codex_login(&mut self, ctx: &egui::Context) {
         if self.is_config_locked() || self.reject_if_in_sandbox("登录新增 Codex 账号") {
             return;
@@ -1847,24 +1990,31 @@ impl BoxManagerApp {
                 "当前存在未完成的登录或无效恢复记录，请先处理顶部登录恢复栏。".to_string();
             return;
         }
-        self.is_busy = true;
-        self.busy_label = "正在自动选择隔离沙盒并发起 Codex 登录...".to_string();
-        let cfg = self.cfg.clone();
-        let sandboxes = self.sandboxes.clone();
-        let login_prof = {
-            let p = self.vault_login_chrome_prof.trim().to_string();
-            if p.is_empty() { None } else { Some(p) }
+        let browser = match &self.vault_login_browser {
+            sandboxie::CodexLoginBrowser::TemporaryChrome => {
+                sandboxie::CodexLoginBrowser::TemporaryChrome
+            }
+            sandboxie::CodexLoginBrowser::SystemDefault => {
+                sandboxie::CodexLoginBrowser::SystemDefault
+            }
+            sandboxie::CodexLoginBrowser::ChromeProfile(_) => {
+                let p = self.vault_login_chrome_prof_choice.trim().to_string();
+                if p.is_empty() {
+                    self.status_text = "请先选择要使用的 Chrome Profile。".to_string();
+                    return;
+                }
+                sandboxie::CodexLoginBrowser::ChromeProfile(p)
+            }
         };
+        self.is_busy = true;
+        self.busy_label = "正在独立临时沙盒中启动 Codex 登录...".to_string();
+        let cfg = self.cfg.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
             let guard = WorkerPanicGuard::new(tx, ctx_clone, false, "登录新增 Codex 账号");
-            let ev = match sandboxie::start_vault_codex_login(
-                &cfg,
-                &sandboxes,
-                login_prof.as_deref(),
-            ) {
+            let ev = match sandboxie::start_vault_codex_login(&cfg, browser) {
                 Ok(session) => WorkerEvent::VaultCodexLoginStarted {
                     session: Box::new(session),
                 },
@@ -1875,35 +2025,92 @@ impl BoxManagerApp {
     }
 
     fn finish_login(&mut self, ctx: &egui::Context, import: bool) {
-        let Some(session) = self.pending_vault_codex_login.clone() else {
+        let Some(pending) = self.pending_vault_codex_login.clone() else {
             return;
         };
         self.is_busy = true;
-        self.busy_label = format!("正在处理沙盒 [{}] 的登录结果...", session.runner_box);
+        let label = match &pending {
+            sandboxie::PendingCodexLogin::Temporary(_) => "临时登录沙盒".to_string(),
+            sandboxie::PendingCodexLogin::LegacyBorrowed(s) => format!("沙盒 [{}]", s.runner_box),
+        };
+        self.busy_label = format!("正在处理 {label} 的登录结果...");
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
             let guard = WorkerPanicGuard::new(tx, ctx, false, "处理登录结果");
-            let (message, restore_error, import_failed) = if import {
-                match sandboxie::finalize_vault_codex_login(&cfg, &session) {
-                    Ok(result) => (
-                        format!("档案 [{}] 已入库", result.imported.id),
-                        result.restore_error,
-                        false,
-                    ),
-                    Err(e) => (format!("入库失败：{e}，可重新接管检测或还原"), None, true),
+            let (message, restore_error, import_failed, updated_pending) = match pending {
+                sandboxie::PendingCodexLogin::Temporary(session) => {
+                    if import {
+                        match sandboxie::finalize_temp_codex_login(&cfg, &session) {
+                            Ok(res) => {
+                                let mut msg = match res.imported_profile_id {
+                                    Some(id) => format!("档案 [{id}] 已入库"),
+                                    None => "登录结果已处理".to_string(),
+                                };
+                                if res.cleanup_error.is_none()
+                                    && let Some(ref note) = res.deferred_browser_note
+                                {
+                                    msg.push_str(&format!("（{note}）"));
+                                }
+                                (
+                                    msg,
+                                    res.cleanup_error,
+                                    false,
+                                    res.updated_session
+                                        .map(|s| Box::new(sandboxie::PendingCodexLogin::Temporary(s))),
+                                )
+                            }
+                            Err(e) => (
+                                format!("入库失败：{e}，可重新接管检测或取消清理"),
+                                None,
+                                true,
+                                None,
+                            ),
+                        }
+                    } else {
+                        let error = sandboxie::cancel_temp_codex_login(&cfg, &session).err();
+                        let updated = if error.is_some() {
+                            let mut s = session;
+                            s.phase = sandboxie::TempLoginPhase::CleanupPending;
+                            Some(Box::new(sandboxie::PendingCodexLogin::Temporary(s)))
+                        } else {
+                            None
+                        };
+                        ("已停止等待".into(), error, false, updated)
+                    }
                 }
-            } else {
-                let error = sandboxie::restore_codex_login_runner_box(&cfg, &session).err();
-                ("已停止等待".into(), error, false)
+                sandboxie::PendingCodexLogin::LegacyBorrowed(session) => {
+                    if import {
+                        match sandboxie::finalize_vault_codex_login(&cfg, &session) {
+                            Ok(result) => (
+                                format!("档案 [{}] 已入库", result.imported.id),
+                                result.restore_error,
+                                false,
+                                None,
+                            ),
+                            Err(e) => {
+                                (format!("入库失败：{e}，可重新接管检测或还原"), None, true, None)
+                            }
+                        }
+                    } else {
+                        let error =
+                            sandboxie::restore_codex_login_runner_box(&cfg, &session).err();
+                        ("已停止等待".into(), error, false, None)
+                    }
+                }
             };
             let message = if !import_failed && restore_error.is_none() {
-                format!("{message}，沙盒 [{}] 已还原。", session.runner_box)
+                format!("{message}，{label} 已清理/还原。")
             } else {
                 message
             };
-            guard.send(WorkerEvent::LoginFinished { message, restore_error, import_failed });
+            guard.send(WorkerEvent::LoginFinished {
+                message,
+                restore_error,
+                import_failed,
+                updated_pending,
+            });
         });
     }
 
@@ -1915,9 +2122,13 @@ impl BoxManagerApp {
                     ui.colored_label(ERROR_TEXT, format!("登录恢复失败：{err_msg}"));
                     if ui_btn(ui, "清理无效记录", BtnVariant::DangerSubtle).clicked() {
                         match sandboxie::clear_invalid_pending_login(&self.cfg) {
-                            Ok(()) => {
+                            Ok(kept_backup) => {
                                 self.login_state = LoginState::Waiting;
-                                self.status_text = "已清理损坏的 Codex 登录恢复记录。".into();
+                                self.status_text = if kept_backup {
+                                    "已清理损坏的恢复记录（已保留原 pending_login.bak 备份文件）。".into()
+                                } else {
+                                    "已清理损坏的 Codex 登录恢复记录。".into()
+                                };
                             }
                             Err(clear_err) => {
                                 self.status_text = clear_err.clone();
@@ -1932,34 +2143,63 @@ impl BoxManagerApp {
             });
             return;
         }
-        let Some(session) = &self.pending_vault_codex_login else {
+        let Some(pending) = self.pending_vault_codex_login.clone() else {
             return;
         };
-        let name = session.runner_box.clone();
+        let (is_temp, cleanup_only, cleanup_imported, name) = match &pending {
+            sandboxie::PendingCodexLogin::Temporary(s) => (
+                true,
+                matches!(
+                    s.phase,
+                    sandboxie::TempLoginPhase::Imported | sandboxie::TempLoginPhase::CleanupPending
+                ),
+                s.imported_profile_id.is_some(),
+                "临时登录沙盒".to_string(),
+            ),
+            sandboxie::PendingCodexLogin::LegacyBorrowed(s) => {
+                (false, false, false, s.runner_box.clone())
+            }
+        };
         ui.add_enabled_ui(!self.is_config_locked() && !self.in_sandbox, |ui| {
             ui.horizontal_wrapped(|ui| {
+                let mut finish_import = None;
                 let cancel = match &self.login_state {
                     LoginState::Interrupted => {
-                        ui.colored_label(ERROR_TEXT, format!("[{name}] 存在未完成的 Codex 登录"));
-                        if ui_btn(ui, "重新接管检测", BtnVariant::Secondary).clicked() {
-                            self.wait_since = sandboxie::login_timestamp();
-                            self.login_state = LoginState::Waiting;
+                        if cleanup_only {
+                            let label = if cleanup_imported {
+                                format!("[{name}] 档案已入库，仍有临时目录待清理")
+                            } else {
+                                format!("[{name}] 登录已取消，仍有临时目录待清理")
+                            };
+                            ui.colored_label(ERROR_TEXT, label);
+                            finish_import = Some(true);
+                            "重试清理"
+                        } else {
+                            ui.colored_label(ERROR_TEXT, format!("[{name}] 存在未完成的 Codex 登录"));
+                            if ui_btn(ui, "重新接管检测", BtnVariant::Secondary).clicked() {
+                                self.wait_since = sandboxie::login_timestamp();
+                                self.login_state = LoginState::Waiting;
+                            }
+                            if is_temp { "取消并清理" } else { "尝试恢复并清理" }
                         }
-                        "尝试恢复并清理"
                     }
                     LoginState::RestoreFailed(e) => {
                         ui.colored_label(ERROR_TEXT, format!("[{name}] {e}"));
                         if ui_btn(ui, "强制清理恢复记录", BtnVariant::DangerSubtle)
-                            .on_hover_text("若原沙盒配置已变更或备份丢失导致无法自动还原，可清理本地恢复记录以解除占用锁")
+                            .on_hover_text("仅清理本地恢复记录以解除占用锁（绝不删除 pending_login.bak 备份）")
                             .clicked()
                         {
                             match sandboxie::clear_invalid_pending_login(&self.cfg) {
-                                Ok(()) => {
+                                Ok(kept_backup) => {
                                     self.pending_vault_codex_login = None;
+                                    self.opened_oauth_session_id = None;
+                                    self.active_oauth_url = None;
                                     self.login_state = LoginState::Waiting;
-                                    self.status_text = format!(
-                                        "已强制清理 [{name}] 的登录恢复记录并解除占用（请按需手动核查该沙盒的 .codex\\auth.json）。"
-                                    );
+                                    self.status_text = if kept_backup {
+                                        format!("已清理 [{name}] 的恢复记录（已保留原 pending_login.bak 备份）。")
+                                    } else {
+                                        format!("已清理 [{name}] 的恢复记录并解除占用。")
+                                    };
                                 }
                                 Err(clear_err) => {
                                     self.status_text = clear_err.clone();
@@ -1971,7 +2211,14 @@ impl BoxManagerApp {
                             }
                             return;
                         }
-                        "重试还原"
+                        if cleanup_only {
+                            finish_import = Some(true);
+                            "重试清理"
+                        } else if is_temp {
+                            "重试清理"
+                        } else {
+                            "重试还原"
+                        }
                     }
                     LoginState::Waiting => {
                         let now = sandboxie::login_timestamp();
@@ -1984,12 +2231,31 @@ impl BoxManagerApp {
                             ui.spinner();
                             ui.label(format!("[{name}] 正在等待 Codex 登录授权"));
                         }
-                        "取消并还原"
+                        if is_temp
+                            && let Some(url) = self.active_oauth_url.clone()
+                            && let sandboxie::PendingCodexLogin::Temporary(ref s) = pending
+                        {
+                            if ui_btn(ui, "重新打开授权页", BtnVariant::Secondary).clicked() {
+                                if let Err(e) = sandboxie::launch_temp_login_browser(
+                                    &self.cfg,
+                                    &s.session_id,
+                                    &s.browser,
+                                    &url,
+                                ) {
+                                    self.status_text = format!("重新打开授权页失败：{e}");
+                                }
+                            }
+                            if ui_btn(ui, "复制授权链接", BtnVariant::Secondary).clicked() {
+                                ctx.copy_text(url);
+                                self.status_text = "已复制授权链接到剪贴板。".to_string();
+                            }
+                        }
+                        if is_temp { "取消并清理" } else { "取消并还原" }
                     }
                     LoginState::Invalid(_) => return,
                 };
                 if ui_btn(ui, cancel, BtnVariant::Secondary).clicked() {
-                    self.finish_login(ctx, false);
+                    self.finish_login(ctx, finish_import.unwrap_or(false));
                 }
             });
         });
@@ -2341,6 +2607,7 @@ impl eframe::App for BoxManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events(ctx);
         self.drain_update_events(ctx);
+        self.drain_quota_events();
 
         if self.poll_due() {
             self.spawn_running_poll(ctx);
@@ -2416,6 +2683,7 @@ impl BoxManagerApp {
                         &[
                             (ActiveTab::Launch, "工作台"),
                             (ActiveTab::AuthCenter, "账号"),
+                            (ActiveTab::Quotas, "额度"),
                             (ActiveTab::Updates, "更新"),
                             (ActiveTab::ManageBoxes, "管理"),
                         ],
@@ -2507,6 +2775,7 @@ impl BoxManagerApp {
             .show(ctx, |ui| match self.active_tab {
                 ActiveTab::Launch => self.ui_tab_launch(ctx, ui),
                 ActiveTab::AuthCenter => self.ui_tab_auth_center(ctx, ui),
+                ActiveTab::Quotas => self.ui_tab_quotas(ctx, ui),
                 ActiveTab::Updates => self.ui_tab_updates(ctx, ui),
                 ActiveTab::ManageBoxes => self.ui_tab_manage(ctx, ui),
             });
@@ -3127,37 +3396,48 @@ impl BoxManagerApp {
             });
     }
 
-    fn add_account_blocker(&self, mode: AddAccountMode) -> Option<&'static str> {
+    fn add_account_blocker(&self, mode: AddAccountMode) -> Option<String> {
         if self.is_config_locked() || self.in_sandbox || self.cfg.load_error.is_some() {
-            return Some("当前无法修改账号");
+            return Some("当前无法修改账号".to_string());
         }
         if mode == AddAccountMode::Login {
             if self.last_reload_error.is_some() {
-                return Some("上次 Sandboxie 重载失败，请先点击右上角「重新同步并重载」");
+                return Some("上次 Sandboxie 重载失败，请先点击右上角「重新同步并重载」".to_string());
             }
             if self.pending_vault_codex_login.is_some()
                 || matches!(self.login_state, LoginState::Invalid(_))
             {
-                return Some("请先处理顶部的登录恢复记录");
+                return Some("请先处理顶部的登录恢复记录".to_string());
             }
             if !self.cfg.is_agent_enabled("codex") || !self.target_detected("codex_cli") {
-                return Some(
-                    "请启用 Codex，设置 CLI 路径，并准备已停止、未登录 Codex 的托管沙盒。",
-                );
+                return Some("请先在「管理」页启用 Codex 并确认 CLI 路径已检测到。".to_string());
             }
-            if sandboxie::pick_codex_login_runner_box(&self.sandboxes, |name| {
-                self.login_ready_boxes.iter().any(|n| n == name)
-            })
-            .is_none()
+            match &self.temp_login_box_status {
+                sandboxie::TempCodexLoginBoxStatus::Ready => {}
+                sandboxie::TempCodexLoginBoxStatus::Missing => {
+                    return Some("独立临时登录沙盒尚未初始化，请点击「初始化登录环境」。".to_string());
+                }
+                sandboxie::TempCodexLoginBoxStatus::Outdated(why) => {
+                    return Some(format!("独立临时登录沙盒规则需要更新（{why}），请点击「初始化登录环境」。"));
+                }
+                sandboxie::TempCodexLoginBoxStatus::OwnershipConflict(why) => {
+                    return Some(why.clone());
+                }
+                sandboxie::TempCodexLoginBoxStatus::Unsafe(why) => {
+                    return Some(why.clone());
+                }
+            }
+            if matches!(
+                self.vault_login_browser,
+                sandboxie::CodexLoginBrowser::ChromeProfile(_)
+            ) && self.vault_login_chrome_prof_choice.trim().is_empty()
             {
-                return Some(
-                    "没有符合条件的登录沙盒。请准备已停止、未登录 Codex 的托管沙盒，并同步隔离规则。",
-                );
+                return Some("请选择要使用的 Chrome Profile，或切换为「独立临时窗口」。".to_string());
             }
         } else {
             let id = self.new_codex_profile_id.trim();
             if !id.is_empty() && !sandboxie::is_valid_codex_profile_id(id) {
-                return Some("档案名仅支持 1–48 位英文字母、数字、下划线或短横线");
+                return Some("档案名仅支持 1–48 位英文字母、数字、下划线或短横线".to_string());
             }
             if mode == AddAccountMode::Box
                 && (self.login_occupies(&self.import_codex_from_box)
@@ -3166,10 +3446,24 @@ impl BoxManagerApp {
                         .iter()
                         .any(|s| s.name == self.import_codex_from_box))
             {
-                return Some("请选择未被登录占用的托管沙盒");
+                return Some("请选择未被登录占用的托管沙盒".to_string());
             }
         }
         None
+    }
+
+    fn can_init_temp_login_box(&self) -> bool {
+        !self.is_config_locked()
+            && !self.in_sandbox
+            && self.cfg.load_error.is_none()
+            && self.pending_vault_codex_login.is_none()
+            && !matches!(self.login_state, LoginState::Invalid(_))
+            && self.cfg.is_agent_enabled("codex")
+            && matches!(
+                self.temp_login_box_status,
+                sandboxie::TempCodexLoginBoxStatus::Missing
+                    | sandboxie::TempCodexLoginBoxStatus::Outdated(_)
+            )
     }
 
     fn add_account_panel(
@@ -3190,17 +3484,68 @@ impl BoxManagerApp {
             ],
         );
         self.add_account_mode = Some(mode);
+        let need_init = mode == Login
+            && matches!(
+                self.temp_login_box_status,
+                sandboxie::TempCodexLoginBoxStatus::Missing
+                    | sandboxie::TempCodexLoginBoxStatus::Outdated(_)
+            );
+        let mut login_hint: Option<(&'static str, Color32)> = None;
         if mode == Login {
+            let env_text = match &self.temp_login_box_status {
+                sandboxie::TempCodexLoginBoxStatus::Ready => ("已就绪", RUNNING.text),
+                sandboxie::TempCodexLoginBoxStatus::Missing => ("尚未初始化", WARNING_TEXT),
+                sandboxie::TempCodexLoginBoxStatus::Outdated(_) => ("需更新规则", WARNING_TEXT),
+                sandboxie::TempCodexLoginBoxStatus::OwnershipConflict(_) => ("名称/所有权冲突", ERROR_TEXT),
+                sandboxie::TempCodexLoginBoxStatus::Unsafe(_) => ("隔离异常", ERROR_TEXT),
+            };
+            let mut bmode = match self.vault_login_browser {
+                sandboxie::CodexLoginBrowser::TemporaryChrome => 0u8,
+                sandboxie::CodexLoginBrowser::SystemDefault => 1u8,
+                sandboxie::CodexLoginBrowser::ChromeProfile(_) => 2u8,
+            };
             ui.horizontal(|ui| {
                 ui.label("登录浏览器");
-                chrome_combo(
+                segments(
                     ui,
-                    &self.chrome_profiles,
-                    &mut self.vault_login_chrome_prof,
-                    "优先跟随登录沙盒绑定，未绑定时使用默认 Chrome",
+                    &mut bmode,
+                    &[
+                        (0, "独立临时窗口"),
+                        (1, "系统默认"),
+                        (2, "指定 Profile"),
+                    ],
                 );
+                ui.colored_label(env_text.1, format!("· 临时沙盒 {}", env_text.0));
             });
-            ui.weak("授权后自动保存账号档案，并尝试还原临时使用的沙盒。");
+            self.vault_login_browser = match bmode {
+                1 => sandboxie::CodexLoginBrowser::SystemDefault,
+                2 => sandboxie::CodexLoginBrowser::ChromeProfile(
+                    self.vault_login_chrome_prof_choice.clone(),
+                ),
+                _ => sandboxie::CodexLoginBrowser::TemporaryChrome,
+            };
+            match &self.vault_login_browser {
+                sandboxie::CodexLoginBrowser::TemporaryChrome => {
+                    login_hint = Some(("独立无痕窗口，完成后自动销毁。", TEXT_MUTED));
+                }
+                sandboxie::CodexLoginBrowser::SystemDefault => {
+                    login_hint = Some(("可能复用已登录账号。", WARNING_TEXT));
+                }
+                sandboxie::CodexLoginBrowser::ChromeProfile(_) => {
+                    ui.horizontal(|ui| {
+                        ui.label("选择 Profile");
+                        chrome_combo(
+                            ui,
+                            &self.chrome_profiles,
+                            &mut self.vault_login_chrome_prof_choice,
+                            "请选择 Chrome Profile（仅本次生效）",
+                        );
+                    });
+                    self.vault_login_browser = sandboxie::CodexLoginBrowser::ChromeProfile(
+                        self.vault_login_chrome_prof_choice.clone(),
+                    );
+                }
+            }
         } else {
             ui.horizontal(|ui| {
                 if mode == Box {
@@ -3240,16 +3585,9 @@ impl BoxManagerApp {
             });
         }
         let blocker = self.add_account_blocker(mode);
-        if let Some(reason) = blocker {
+        if let Some(ref reason) = blocker {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(WARNING_TEXT, reason);
-                if mode == Login
-                    && self.pending_vault_codex_login.is_none()
-                    && !matches!(self.login_state, LoginState::Invalid(_))
-                    && ui_btn(ui, "前往管理", BtnVariant::Secondary).clicked()
-                {
-                    self.active_tab = ActiveTab::ManageBoxes;
-                }
             });
         }
         ui.horizontal(|ui| {
@@ -3258,12 +3596,22 @@ impl BoxManagerApp {
                 self.new_codex_profile_id.clear();
                 return;
             }
+            if need_init {
+                let can_init = self.can_init_temp_login_box();
+                if ui_btn_enabled(ui, "初始化登录环境", BtnVariant::Primary, can_init).clicked() {
+                    self.trigger_ensure_temp_codex_login_box(ctx);
+                }
+                return;
+            }
             let action = match mode {
                 Login => "开始登录",
                 File => "选择文件并导入...",
                 Host | Box => "导入",
             };
             if !ui_btn_enabled(ui, action, BtnVariant::Primary, blocker.is_none()).clicked() {
+                if let Some((hint, color)) = login_hint {
+                    ui.colored_label(color, hint);
+                }
                 return;
             }
             let source = match mode {
@@ -4828,6 +5176,785 @@ fn setup_dark_style(ctx: &egui::Context) {
     });
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum QuotaFilter {
+    #[default]
+    All,
+    Antigravity,
+    Codex,
+    ClaudeCode,
+}
+
+impl QuotaFilter {
+    fn provider(self) -> Option<Provider> {
+        match self {
+            Self::All => None,
+            Self::Antigravity => Some(Provider::Antigravity),
+            Self::Codex => Some(Provider::Codex),
+            Self::ClaudeCode => Some(Provider::ClaudeCode),
+        }
+    }
+
+    fn matches(self, provider: Provider) -> bool {
+        self.provider().is_none_or(|p| p == provider)
+    }
+}
+
+enum QuotaEvent {
+    ItemStarted {
+        key: String,
+        identity_fingerprint: String,
+    },
+    ItemFinished {
+        key: String,
+        identity_fingerprint: String,
+        state: QuotaState,
+    },
+    BatchFinished,
+}
+
+struct QuotaBatchReq {
+    id: u64,
+    targets: Vec<(String, String, AccountTarget)>,
+    qctx: QuotaQueryContext,
+    cancel: Arc<AtomicBool>,
+    ctx: egui::Context,
+}
+
+#[derive(Default)]
+struct QuotaCoordinatorSlot {
+    pending: Option<QuotaBatchReq>,
+    shutdown: bool,
+}
+
+struct Quotas {
+    items: Vec<QuotaItem>,
+    filter: QuotaFilter,
+    active_batch_filter: QuotaFilter,
+    cancel: Arc<AtomicBool>,
+    queue: Arc<(Mutex<QuotaCoordinatorSlot>, Condvar)>,
+    coordinator_started: bool,
+    running: bool,
+    completed: usize,
+    total: usize,
+}
+
+impl Default for Quotas {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            filter: QuotaFilter::All,
+            active_batch_filter: QuotaFilter::All,
+            cancel: Arc::new(AtomicBool::new(false)),
+            queue: Arc::new((Mutex::new(QuotaCoordinatorSlot::default()), Condvar::new())),
+            coordinator_started: false,
+            running: false,
+            completed: 0,
+            total: 0,
+        }
+    }
+}
+
+impl Drop for Quotas {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        let (slot, wake) = &*self.queue;
+        if let Ok(mut guard) = slot.lock() {
+            guard.shutdown = true;
+            guard.pending = None;
+            wake.notify_all();
+        }
+    }
+}
+
+fn run_quota_coordinator(
+    queue: Arc<(Mutex<QuotaCoordinatorSlot>, Condvar)>,
+    tx: Sender<(u64, QuotaEvent)>,
+) {
+    loop {
+        let req = {
+            let (slot, wake) = &*queue;
+            let Ok(mut guard) = slot.lock() else {
+                break;
+            };
+            while guard.pending.is_none() && !guard.shutdown {
+                guard = match wake.wait(guard) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+            if guard.shutdown {
+                break;
+            }
+            guard.pending.take()
+        };
+        let Some(req) = req else {
+            continue;
+        };
+        let QuotaBatchReq {
+            id,
+            targets,
+            qctx,
+            cancel,
+            ctx,
+        } = req;
+        let send = |event| {
+            let _ = tx.send((id, event));
+            ctx.request_repaint();
+        };
+        if cancel.load(Ordering::Relaxed) {
+            send(QuotaEvent::BatchFinished);
+            continue;
+        }
+        let query = |key: String, identity_fingerprint: String, target: AccountTarget| {
+            send(QuotaEvent::ItemStarted {
+                key: key.clone(),
+                identity_fingerprint: identity_fingerprint.clone(),
+            });
+            let result = std::panic::catch_unwind(|| quota::query_target(&qctx, &target, &cancel))
+                .unwrap_or_else(|_| {
+                    Err(quota::QuotaError::new(
+                        QuotaErrorKind::Unsupported,
+                        "额度查询异常退出，请重试。",
+                    ))
+                });
+            let state = match result {
+                Ok(report) => QuotaState::Ready(report),
+                Err(err) => QuotaState::Error {
+                    kind: err.kind,
+                    message: err.message,
+                    checked_at_unix: quota::now_unix_secs(),
+                },
+            };
+            send(QuotaEvent::ItemFinished {
+                key,
+                identity_fingerprint,
+                state,
+            });
+        };
+        let (ag, http): (Vec<_>, Vec<_>) = targets
+            .into_iter()
+            .partition(|(_, _, target)| target.provider() == Provider::Antigravity);
+        // Each pool takes the next account as soon as a worker is free.
+        let pools = [(ag, 2), (http, 4)].map(|(items, limit)| {
+            let workers = limit.min(items.len());
+            (Mutex::new(items.into_iter()), workers)
+        });
+        thread::scope(|scope| {
+            for (pool_queue, workers) in &pools {
+                for _ in 0..*workers {
+                    scope.spawn(|| {
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let next_item = pool_queue.lock().ok().and_then(|mut q| q.next());
+                            let Some((key, identity_fingerprint, target)) = next_item else {
+                                break;
+                            };
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            query(key, identity_fingerprint, target);
+                        }
+                    });
+                }
+            }
+        });
+        send(QuotaEvent::BatchFinished);
+    }
+}
+
+impl Quotas {
+    fn sync_targets(&mut self, mut items: Vec<QuotaItem>) {
+        let mut states: HashMap<_, _> = self
+            .items
+            .drain(..)
+            .map(|i| (i.key, (i.identity_fingerprint, i.state)))
+            .collect();
+        for item in &mut items {
+            if let Some((identity, state)) = states.remove(&item.key)
+                && identity == item.identity_fingerprint
+            {
+                item.state = state;
+            }
+        }
+        self.items = items;
+    }
+
+    fn visible(&self) -> impl Iterator<Item = &QuotaItem> {
+        self.items
+            .iter()
+            .filter(|i| self.filter.matches(i.provider))
+    }
+}
+
+impl BoxManagerApp {
+    fn drain_quota_events(&mut self) {
+        while let Ok((id, event)) = self.quota_rx.try_recv() {
+            if id != self.quota_job_id || !self.quotas.running {
+                continue;
+            }
+            let (key, identity_fingerprint, state, finished) = match event {
+                QuotaEvent::ItemStarted {
+                    key,
+                    identity_fingerprint,
+                } => (key, identity_fingerprint, QuotaState::Loading, false),
+                QuotaEvent::ItemFinished {
+                    key,
+                    identity_fingerprint,
+                    state,
+                } => (key, identity_fingerprint, state, true),
+                QuotaEvent::BatchFinished => {
+                    self.quotas.running = false;
+                    continue;
+                }
+            };
+            if finished {
+                self.quotas.completed = (self.quotas.completed + 1).min(self.quotas.total);
+            }
+            if let Some(item) = self
+                .quotas
+                .items
+                .iter_mut()
+                .find(|i| i.key == key && i.identity_fingerprint == identity_fingerprint)
+            {
+                item.state = state;
+            }
+        }
+    }
+
+    fn cancel_quota_query(&mut self) {
+        self.quotas.cancel.store(true, Ordering::Relaxed);
+        self.quotas.running = false;
+        let (slot, _) = &*self.quotas.queue;
+        if let Ok(mut guard) = slot.lock() {
+            guard.pending = None;
+        }
+        for item in &mut self.quotas.items {
+            if item.state == QuotaState::Loading {
+                item.state = QuotaState::Idle;
+            }
+        }
+    }
+
+    fn trigger_quota_query_all(&mut self, ctx: &egui::Context) {
+        if self.quotas.running {
+            self.cancel_quota_query();
+        }
+        let filter = self.quotas.filter;
+        self.start_quota_query(ctx, filter, |item| filter.matches(item.provider));
+    }
+
+    fn trigger_quota_query_one(&mut self, ctx: &egui::Context, key: &str) {
+        if !self.quotas.running {
+            let filter = self
+                .quotas
+                .items
+                .iter()
+                .find(|i| i.key == key)
+                .map(|i| match i.provider {
+                    Provider::Antigravity => QuotaFilter::Antigravity,
+                    Provider::Codex => QuotaFilter::Codex,
+                    Provider::ClaudeCode => QuotaFilter::ClaudeCode,
+                })
+                .unwrap_or(QuotaFilter::All);
+            self.start_quota_query(ctx, filter, |item| item.key == key);
+        }
+    }
+
+    fn start_quota_query(
+        &mut self,
+        ctx: &egui::Context,
+        batch_filter: QuotaFilter,
+        select: impl Fn(&QuotaItem) -> bool,
+    ) {
+        let mut targets = Vec::new();
+        for item in &mut self.quotas.items {
+            if select(item) {
+                item.state = QuotaState::Loading;
+                targets.push((
+                    item.key.clone(),
+                    item.identity_fingerprint.clone(),
+                    item.target.clone(),
+                ));
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+
+        if !self.quotas.coordinator_started {
+            let queue = self.quotas.queue.clone();
+            let tx = self.quota_tx.clone();
+            if thread::Builder::new()
+                .name("quota-coordinator".into())
+                .spawn(move || run_quota_coordinator(queue, tx))
+                .is_err()
+            {
+                self.quotas.running = false;
+                let now = quota::now_unix_secs();
+                for item in &mut self.quotas.items {
+                    if item.state == QuotaState::Loading {
+                        item.state = QuotaState::Error {
+                            kind: QuotaErrorKind::Network,
+                            message: "启动额度查询线程失败，请重试".to_string(),
+                            checked_at_unix: now,
+                        };
+                    }
+                }
+                return;
+            }
+            self.quotas.coordinator_started = true;
+        }
+
+        self.quota_job_id += 1;
+        let id = self.quota_job_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.quotas.cancel = cancel.clone();
+        self.quotas.active_batch_filter = batch_filter;
+        self.quotas.running = true;
+        self.quotas.completed = 0;
+        self.quotas.total = targets.len();
+        let qctx = QuotaQueryContext {
+            cfg: self.cfg.clone(),
+            in_sandbox: self.in_sandbox,
+            is_admin: self.is_admin,
+            ini_read_error: self.ini_read_error.clone(),
+            last_reload_error: self.last_reload_error.clone(),
+            active_login_box: match self.pending_vault_codex_login.as_ref() {
+                Some(sandboxie::PendingCodexLogin::LegacyBorrowed(s)) => Some(s.runner_box.clone()),
+                _ => None,
+            },
+            security_epoch: self.quota_security_epoch.clone(),
+            expected_security_epoch: self.quota_security_epoch.load(Ordering::Acquire),
+        };
+        let (slot, wake) = &*self.quotas.queue;
+        if let Ok(mut guard) = slot.lock() {
+            guard.pending = Some(QuotaBatchReq {
+                id,
+                targets,
+                qctx,
+                cancel,
+                ctx: ctx.clone(),
+            });
+            wake.notify_one();
+        }
+    }
+
+    fn ui_tab_quotas(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        use QuotaFilter::*;
+        let filters = [All, Antigravity, Codex, ClaudeCode].map(|filter| {
+            let label = filter.provider().map_or("全部", Provider::label);
+            let count = self
+                .quotas
+                .items
+                .iter()
+                .filter(|i| filter.matches(i.provider))
+                .count();
+            (filter, format!("{label} ({count})"))
+        });
+        let mut visible = 0;
+        ui.horizontal(|ui| {
+            segments(
+                ui,
+                &mut self.quotas.filter,
+                &filters.each_ref().map(|(f, s)| (*f, s.as_str())),
+            );
+            visible = self.quotas.visible().count();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let running = self.quotas.running;
+                let query_label = match self.quotas.filter.provider() {
+                    Some(p) => format!("查询 {}", p.label()),
+                    None => "查询全部".to_string(),
+                };
+                if ui_btn_enabled(ui, &query_label, BtnVariant::Primary, !running && visible > 0)
+                    .clicked()
+                {
+                    self.trigger_quota_query_all(ctx);
+                }
+                if running && ui_btn(ui, "取消", BtnVariant::Secondary).clicked() {
+                    self.cancel_quota_query();
+                }
+                let summary = if self.quotas.running {
+                    match self.quotas.active_batch_filter.provider() {
+                        Some(p) => format!(
+                            "查询 {} {}/{}",
+                            p.label(),
+                            self.quotas.completed,
+                            self.quotas.total
+                        ),
+                        None => format!("查询中 {}/{}", self.quotas.completed, self.quotas.total),
+                    }
+                } else {
+                    let checked = self
+                        .quotas
+                        .visible()
+                        .filter(|i| {
+                            matches!(i.state, QuotaState::Ready(_) | QuotaState::Error { .. })
+                        })
+                        .count();
+                    format!("已查 {checked}/{visible}")
+                };
+                ui.colored_label(TEXT_SECONDARY, summary);
+                ui.colored_label(TEXT_MUTED, "按周限额 ↓");
+            });
+        });
+        if self.in_sandbox {
+            warning_banner(
+                ui,
+                WARNING,
+                "沙盒内无法跨沙盒查询 Antigravity 额度，仍可使用本地凭据查询 Codex 和 Claude Code。",
+            );
+        }
+        if visible == 0 {
+            card_frame(ui, |ui| {
+                ui.colored_label(TEXT_SECONDARY, "当前范围内尚未发现可查询额度的账号。");
+                if ui_btn(ui, "前往「账号」", BtnVariant::Secondary).clicked() {
+                    self.active_tab = ActiveTab::AuthCenter;
+                }
+            });
+            return;
+        }
+
+        let now = quota::now_unix_secs();
+        let mut refresh = None;
+        egui::ScrollArea::vertical()
+            .id_salt("account-quotas")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for provider in Provider::ALL {
+                    let mut group: Vec<_> = self
+                        .quotas
+                        .visible()
+                        .filter(|i| i.provider == provider)
+                        .collect();
+                    if group.is_empty() {
+                        continue;
+                    }
+                    group.sort_by_key(|item| quota_weekly_sort_key(item));
+                    if self.quotas.filter == QuotaFilter::All {
+                        ui.colored_label(TEXT_MUTED, provider.label());
+                    }
+                    for item in group {
+                        if ui
+                            .push_id(&item.key, |ui| {
+                                quota_card(ui, item, now, !self.quotas.running)
+                            })
+                            .inner
+                        {
+                            refresh = Some(item.key.clone());
+                        }
+                    }
+                }
+            });
+        if let Some(key) = refresh {
+            self.trigger_quota_query_one(ctx, &key);
+        }
+    }
+}
+
+fn is_weekly_bucket(bucket: &QuotaBucket) -> bool {
+    let label = bucket.label.trim().to_ascii_lowercase();
+    label.contains("周") || label.contains("7天") || label.contains("7d") || label.contains("weekly")
+}
+
+fn is_primary_weekly_group(provider: Provider, group: &str) -> bool {
+    let g = group.trim().to_ascii_lowercase();
+    match provider {
+        Provider::Antigravity => g == "gemini",
+        Provider::Codex => g == "主限额",
+        Provider::ClaudeCode => g == "claude",
+    }
+}
+
+/// Orders accounts by remaining weekly quota descending:
+/// 0 = Ready with weekly bucket, 1 = Ready without weekly bucket, 2 = Loading/Idle, 3 = Error.
+fn quota_weekly_sort_key(
+    item: &QuotaItem,
+) -> (u8, std::cmp::Reverse<i32>, std::cmp::Reverse<i32>, &str) {
+    let to_bp = |f: f32| {
+        let clamped = if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 };
+        (clamped * 10_000.0).round() as i32
+    };
+    match &item.state {
+        QuotaState::Ready(report) => {
+            let weekly: Vec<&QuotaBucket> = report
+                .buckets
+                .iter()
+                .filter(|b| is_weekly_bucket(b))
+                .collect();
+            if weekly.is_empty() {
+                let fallback = report
+                    .buckets
+                    .iter()
+                    .map(|b| to_bp(b.remaining_fraction))
+                    .min()
+                    .unwrap_or(-1);
+                (
+                    1,
+                    std::cmp::Reverse(fallback),
+                    std::cmp::Reverse(-1),
+                    item.key.as_str(),
+                )
+            } else {
+                let primary = weekly
+                    .iter()
+                    .find(|b| is_primary_weekly_group(item.provider, &b.group))
+                    .copied()
+                    .unwrap_or(weekly[0]);
+                let secondary_min = weekly
+                    .iter()
+                    .map(|b| to_bp(b.remaining_fraction))
+                    .min()
+                    .unwrap_or(0);
+                (
+                    0,
+                    std::cmp::Reverse(to_bp(primary.remaining_fraction)),
+                    std::cmp::Reverse(secondary_min),
+                    item.key.as_str(),
+                )
+            }
+        }
+        QuotaState::Loading | QuotaState::Idle => (
+            2,
+            std::cmp::Reverse(-1),
+            std::cmp::Reverse(-1),
+            item.key.as_str(),
+        ),
+        QuotaState::Error { .. } => (
+            3,
+            std::cmp::Reverse(-1),
+            std::cmp::Reverse(-1),
+            item.key.as_str(),
+        ),
+    }
+}
+
+fn quota_card(ui: &mut egui::Ui, item: &QuotaItem, now: u64, enabled: bool) -> bool {
+    let mut refresh = false;
+    egui::Frame::NONE
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().interact_size.y = 24.0;
+            let (checked, plan) = match &item.state {
+                QuotaState::Ready(r) => (Some(r.checked_at_unix), r.plan.as_deref()),
+                QuotaState::Error {
+                    checked_at_unix, ..
+                } => (Some(*checked_at_unix), None),
+                _ => (None, None),
+            };
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    refresh = ui_btn_compact(ui, "刷新", BtnVariant::Secondary, enabled).clicked();
+                    if let Some(ts) = checked {
+                        ui.colored_label(TEXT_MUTED, quota::format_checked_age(ts, now));
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let width = ui.available_width();
+                        pill_badge(ui, item.provider.short_badge(), NEUTRAL);
+                        ui.scope(|ui| {
+                            ui.set_max_width(width * 0.25);
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&item.title).strong())
+                                    .truncate(),
+                            )
+                            .on_hover_text(&item.title);
+                        });
+                        ui.scope(|ui| {
+                            ui.set_max_width(width * 0.28);
+                            short_label(ui, &item.subtitle, TEXT_MUTED);
+                        });
+                        if let Some(plan) = plan {
+                            ui.scope(|ui| {
+                                ui.set_max_width(width * 0.15);
+                                pill_badge(ui, plan, RUNNING);
+                            });
+                        }
+                        let show_scopes = match item.target {
+                            AccountTarget::CodexProfile(_) => !item.bound_scopes.is_empty(),
+                            AccountTarget::CodexHost => item.bound_scopes.len() > 1,
+                            _ => false,
+                        };
+                        if show_scopes {
+                            pill_badge(
+                                ui,
+                                &format!("绑定: {}", item.bound_scopes.join(" · ")),
+                                NEUTRAL,
+                            );
+                        }
+                    });
+                });
+            });
+            match &item.state {
+                QuotaState::Idle => {
+                    ui.colored_label(TEXT_MUTED, "尚未查询 · 点击右侧「刷新」或顶部「查询全部」");
+                }
+                QuotaState::Loading => {
+                    ui.colored_label(RUNNING.text, "正在查询额度...");
+                }
+                QuotaState::Ready(report) => {
+                    if report.buckets.is_empty() {
+                        ui.colored_label(TEXT_MUTED, "已连通账号，暂无可展示的限额窗口");
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                            for bucket in &report.buckets {
+                                quota_bucket_ring(ui, bucket, now);
+                            }
+                        });
+                    }
+                    if let Some(note) = &report.extra_note {
+                        ui.label(egui::RichText::new(note).small().color(TEXT_MUTED));
+                    }
+                }
+                QuotaState::Error { kind, message, .. } => {
+                    let tint = match kind {
+                        QuotaErrorKind::TokenExpired
+                        | QuotaErrorKind::SandboxBlocked
+                        | QuotaErrorKind::Network => ERROR,
+                        QuotaErrorKind::NotLoggedIn
+                        | QuotaErrorKind::ToolMissing
+                        | QuotaErrorKind::RateLimited
+                        | QuotaErrorKind::Unsupported => WARNING,
+                    };
+                    ui.horizontal(|ui| {
+                        pill_badge(ui, kind.badge(), tint);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(message).color(TEXT_SECONDARY))
+                                .wrap(),
+                        );
+                    });
+                }
+            }
+        });
+    refresh
+}
+
+fn quota_bucket_ring(ui: &mut egui::Ui, bucket: &QuotaBucket, now: u64) {
+    let fraction = if bucket.remaining_fraction.is_finite() {
+        bucket.remaining_fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let color = if fraction >= 0.40 {
+        RUNNING.text
+    } else if fraction >= 0.15 {
+        Color32::from_rgb(251, 191, 36)
+    } else {
+        Color32::from_rgb(248, 113, 113)
+    };
+    let pct_text = quota::format_remaining_percent(fraction);
+    let title = format!("{} · {}", bucket.group, bucket.label);
+    let reset_text = bucket
+        .reset_at_unix
+        .map(|ts| quota::format_reset_countdown(ts, now as i64));
+
+    let pad_x = 8.0;
+    let pad_y = 5.0;
+    let ring_size = 42.0;
+    let gap = 8.0;
+    let tile_h = ring_size + pad_y * 2.0;
+    let small_size = ui.text_style_height(&egui::TextStyle::Small).min(12.5);
+    let title_font = egui::FontId::proportional(small_size);
+    let sub_font = egui::FontId::proportional((small_size - 0.5).max(10.5));
+    let pct_font = egui::FontId::proportional(10.5);
+
+    let title_galley = ui
+        .painter()
+        .layout_no_wrap(title.clone(), title_font, TEXT_PRIMARY);
+    let reset_galley = reset_text
+        .as_deref()
+        .map(|s| ui.painter().layout_no_wrap(s.to_string(), sub_font.clone(), TEXT_MUTED));
+    let detail_galley = bucket
+        .detail
+        .as_deref()
+        .map(|s| ui.painter().layout_no_wrap(s.to_string(), sub_font, TEXT_MUTED));
+    let sub_w = match (&reset_galley, &detail_galley) {
+        (Some(r), Some(d)) => r.size().x + 6.0 + d.size().x,
+        (Some(r), None) => r.size().x,
+        (None, Some(d)) => d.size().x,
+        (None, None) => 0.0,
+    };
+    let has_sub = reset_galley.is_some() || detail_galley.is_some();
+    let text_w = title_galley.size().x.max(sub_w);
+    let tile_w = (pad_x + ring_size + gap + text_w + pad_x).min(ui.available_width().max(120.0));
+
+    let (tile_rect, resp) = ui.allocate_exact_size(vec2(tile_w, tile_h), egui::Sense::hover());
+    let painter = ui.painter_at(tile_rect);
+
+    painter.rect(
+        tile_rect,
+        CornerRadius::same(6),
+        BG_RECESSED,
+        Stroke::new(1.0, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    // Circular ring gauge
+    let center = egui::pos2(tile_rect.left() + pad_x + ring_size * 0.5, tile_rect.center().y);
+    let stroke_w = 3.8;
+    let radius = ring_size * 0.5 - stroke_w * 0.5 - 1.0;
+    painter.circle_stroke(center, radius, Stroke::new(stroke_w, BG_ELEVATED));
+    if fraction > 0.0 {
+        if fraction >= 0.999 {
+            painter.circle_stroke(center, radius, Stroke::new(stroke_w, color));
+        } else {
+            let start_angle = -std::f32::consts::FRAC_PI_2;
+            let sweep = fraction * std::f32::consts::TAU;
+            let steps = ((sweep / std::f32::consts::TAU) * 40.0).ceil().max(4.0) as usize;
+            let points: Vec<egui::Pos2> = (0..=steps)
+                .map(|i| {
+                    let angle = start_angle + sweep * (i as f32 / steps as f32);
+                    center + vec2(angle.cos() * radius, angle.sin() * radius)
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, Stroke::new(stroke_w, color)));
+        }
+    }
+    painter.text(center, egui::Align2::CENTER_CENTER, &pct_text, pct_font, color);
+
+    // Compact label & reset metadata beside the ring, vertically centered
+    let text_x = tile_rect.left() + pad_x + ring_size + gap;
+    let text_h = if has_sub {
+        let sub_h = reset_galley
+            .as_ref()
+            .or(detail_galley.as_ref())
+            .map(|g| g.size().y)
+            .unwrap_or(0.0);
+        title_galley.size().y + 2.0 + sub_h
+    } else {
+        title_galley.size().y
+    };
+    let text_top = tile_rect.center().y - text_h * 0.5;
+    let sub_y = text_top + title_galley.size().y + 2.0;
+    painter.galley(egui::pos2(text_x, text_top), title_galley, TEXT_PRIMARY);
+
+    let mut sub_x = text_x;
+    if let Some(g) = reset_galley {
+        let w = g.size().x;
+        painter.galley(egui::pos2(sub_x, sub_y), g, TEXT_MUTED);
+        sub_x += w + 6.0;
+    }
+    if let Some(g) = detail_galley {
+        painter.galley(egui::pos2(sub_x, sub_y), g, TEXT_MUTED);
+    }
+
+    let mut hover = format!("{title}：剩余 {pct_text}");
+    if let Some(ref reset) = reset_text {
+        hover.push_str(&format!("\n{reset}"));
+    }
+    if let Some(ref detail) = bucket.detail {
+        hover.push_str(&format!("\n{detail}"));
+    }
+    resp.on_hover_text(hover);
+}
+
 type LocalCatalog = Vec<(Target, Result<Detection, String>)>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -6268,7 +7395,7 @@ mod ui_tests {
             chrome_profile: None,
             codex_auth_profile: None,
         });
-        app.login_ready_boxes.push("Work".into());
+        app.temp_login_box_status = sandboxie::TempCodexLoginBoxStatus::Ready;
         app.selected_box = Some("Work".into());
         app.import_codex_from_box = "Work".into();
         app.resolved_target_exes
@@ -6276,8 +7403,8 @@ mod ui_tests {
         app
     }
 
-    fn session() -> sandboxie::VaultCodexLoginSession {
-        sandboxie::VaultCodexLoginSession {
+    fn session() -> sandboxie::PendingCodexLogin {
+        sandboxie::PendingCodexLogin::LegacyBorrowed(sandboxie::VaultCodexLoginSession {
             runner_box: "WORK".into(),
             login_chrome_profile: None,
             box_user_dir: PathBuf::new(),
@@ -6286,7 +7413,19 @@ mod ui_tests {
             started_at: sandboxie::login_timestamp(),
             status_note: String::new(),
             isolation_failed: false,
-        }
+        })
+    }
+
+    fn temp_session() -> sandboxie::PendingCodexLogin {
+        sandboxie::PendingCodexLogin::Temporary(sandboxie::TempCodexLoginSession {
+            version: 2,
+            session_id: "1700000000-1234-abcd".into(),
+            started_at: sandboxie::login_timestamp(),
+            phase: sandboxie::TempLoginPhase::Waiting,
+            browser: sandboxie::CodexLoginBrowser::TemporaryChrome,
+            imported_profile_id: None,
+            status_note: String::new(),
+        })
     }
 
     #[test]
@@ -6300,8 +7439,13 @@ mod ui_tests {
         }
         assert!(app.add_account_blocker(Login).is_none());
         app.new_codex_profile_id.clear();
+        // Zero managed boxes or probe errors on working boxes MUST NOT block temp login!
+        let saved_boxes = app.sandboxes.clone();
+        app.sandboxes.clear();
+        assert!(app.add_account_blocker(Login).is_none());
+        app.sandboxes = saved_boxes;
         app.sandboxes[0].probe_error = Some("unknown".into());
-        assert!(app.add_account_blocker(Login).is_some());
+        assert!(app.add_account_blocker(Login).is_none());
         app.sandboxes[0].probe_error = None;
         app.login_state = LoginState::Invalid("invalid".into());
         assert!(app.add_account_blocker(Login).is_some());
@@ -6311,12 +7455,78 @@ mod ui_tests {
         assert!(app.add_account_blocker(Box).is_some());
         assert!(app.add_account_blocker(Host).is_none());
         assert!(app.add_account_blocker(File).is_none());
+        // Temporary pending login must NOT lock working box imports!
+        app.pending_vault_codex_login = Some(temp_session());
+        assert!(app.add_account_blocker(Login).is_some());
+        assert!(app.add_account_blocker(Box).is_none());
         app.pending_vault_codex_login = None;
         assert!(app.add_account_blocker(Box).is_none());
         app.pending_config_reload = true;
         for mode in [Login, Host, File, Box] {
             assert!(app.add_account_blocker(mode).is_some());
         }
+    }
+
+    #[test]
+    fn add_account_temp_login_box_status_controls_init_and_blocker() {
+        let mut app = app();
+        app.temp_login_box_status = sandboxie::TempCodexLoginBoxStatus::Missing;
+        assert!(app.can_init_temp_login_box());
+        assert!(app.add_account_blocker(AddAccountMode::Login).unwrap().contains("初始化"));
+
+        app.temp_login_box_status = sandboxie::TempCodexLoginBoxStatus::Outdated("stale".into());
+        assert!(app.can_init_temp_login_box());
+
+        app.temp_login_box_status =
+            sandboxie::TempCodexLoginBoxStatus::OwnershipConflict("冲突".into());
+        assert!(!app.can_init_temp_login_box());
+        assert!(app.add_account_blocker(AddAccountMode::Login).unwrap().contains("冲突"));
+
+        app.temp_login_box_status = sandboxie::TempCodexLoginBoxStatus::Ready;
+        assert!(!app.can_init_temp_login_box());
+        assert!(app.add_account_blocker(AddAccountMode::Login).is_none());
+    }
+
+    #[test]
+    fn cleanup_pending_banner_distinguishes_imported_vs_canceled() {
+        let mut app = app();
+        app.login_state = LoginState::Interrupted;
+
+        app.pending_vault_codex_login = Some(sandboxie::PendingCodexLogin::Temporary(
+            sandboxie::TempCodexLoginSession {
+                version: 2,
+                session_id: "1700000000-imp-1111".into(),
+                started_at: sandboxie::login_timestamp(),
+                phase: sandboxie::TempLoginPhase::CleanupPending,
+                browser: sandboxie::CodexLoginBrowser::TemporaryChrome,
+                imported_profile_id: Some("nice_leafier_6a_plus".into()),
+                status_note: String::new(),
+            },
+        ));
+        let rows = labels(&mut app, egui::vec2(960.0, 650.0));
+        assert!(
+            rows.iter()
+                .any(|(s, _, _)| s.contains("档案已入库，仍有临时目录待清理")),
+            "expected imported cleanup banner"
+        );
+
+        app.pending_vault_codex_login = Some(sandboxie::PendingCodexLogin::Temporary(
+            sandboxie::TempCodexLoginSession {
+                version: 2,
+                session_id: "1700000000-can-2222".into(),
+                started_at: sandboxie::login_timestamp(),
+                phase: sandboxie::TempLoginPhase::CleanupPending,
+                browser: sandboxie::CodexLoginBrowser::TemporaryChrome,
+                imported_profile_id: None,
+                status_note: String::new(),
+            },
+        ));
+        let rows = labels(&mut app, egui::vec2(960.0, 650.0));
+        assert!(
+            rows.iter()
+                .any(|(s, _, _)| s.contains("登录已取消，仍有临时目录待清理")),
+            "expected canceled cleanup banner"
+        );
     }
 
     #[test]
@@ -6531,6 +7741,8 @@ mod ui_tests {
                     &[
                         "工作台",
                         "账号",
+                        "额度",
+                        "更新",
                         "管理",
                         "刷新",
                         "同步配置",
@@ -6609,7 +7821,10 @@ mod ui_tests {
         app.add_account_mode = Some(AddAccountMode::Login);
         app.tx
             .send(WorkerEvent::VaultCodexLoginStarted {
-                session: Box::new(session()),
+                session: Box::new(match temp_session() {
+                    sandboxie::PendingCodexLogin::Temporary(s) => s,
+                    _ => unreachable!(),
+                }),
             })
             .unwrap();
         app.drain_worker_events(&egui::Context::default());
@@ -6618,17 +7833,16 @@ mod ui_tests {
         for tab in [
             ActiveTab::Launch,
             ActiveTab::AuthCenter,
+            ActiveTab::Quotas,
+            ActiveTab::Updates,
             ActiveTab::ManageBoxes,
         ] {
             app.active_tab = tab;
             let rows = labels(&mut app, egui::vec2(960.0, 650.0));
-            assert!(rows.iter().any(|(s, _, _)| s == "取消并还原"));
+            assert!(rows.iter().any(|(s, _, _)| s == "取消并清理"));
             if tab == ActiveTab::Launch {
-                assert!(
-                    !rows
-                        .iter()
-                        .any(|(s, _, _)| matches!(s.as_str(), "应用" | "结束沙盒" | "更多 ▾" | "CLI"))
-                );
+                // Temporary login does not borrow or lock any user working sandbox.
+                assert!(rows.iter().any(|(s, _, _)| s == "CLI"));
             }
         }
     }
@@ -6751,6 +7965,484 @@ mod ui_tests {
             .collect()
     }
 
+    fn quota_items() -> Vec<QuotaItem> {
+        let now = quota::now_unix_secs();
+        let item = |target: AccountTarget, title: &str, identity: &str, state| QuotaItem {
+            key: target.stable_key(),
+            identity_fingerprint: identity.into(),
+            provider: target.provider(),
+            target,
+            title: title.into(),
+            subtitle: "test@example.com".into(),
+            bound_scopes: vec![],
+            state,
+        };
+        let mut profile = item(
+            AccountTarget::CodexProfile("personal".into()),
+            "档案 · personal",
+            "codex:test@example.com",
+            QuotaState::Ready(quota::QuotaReport {
+                plan: Some("Plus".into()),
+                account_label: None,
+                buckets: vec![
+                    QuotaBucket {
+                        group: "主限额".into(),
+                        label: "5h".into(),
+                        remaining_fraction: 0.84,
+                        reset_at_unix: Some(now as i64 + 3600),
+                        detail: Some("剩余 84 次".into()),
+                    },
+                    QuotaBucket {
+                        group: "代码审查".into(),
+                        label: "7d".into(),
+                        remaining_fraction: 0.12,
+                        reset_at_unix: Some(now as i64 + 10),
+                        detail: None,
+                    },
+                ],
+                extra_note: Some("按账号共享额度".into()),
+                checked_at_unix: now,
+            }),
+        );
+        profile.bound_scopes = vec!["宿主机".into(), "runaanis06".into()];
+        vec![
+            item(
+                AccountTarget::AntigravityHost,
+                "宿主机 · Antigravity",
+                "ag:test@example.com",
+                QuotaState::Idle,
+            ),
+            item(
+                AccountTarget::AntigravityBox("Work".into()),
+                "沙盒 · Work",
+                "ag:",
+                QuotaState::Loading,
+            ),
+            profile,
+            item(
+                AccountTarget::ClaudeHost,
+                "宿主机 · Claude Code",
+                "claude:test@example.com",
+                QuotaState::Error {
+                    kind: QuotaErrorKind::TokenExpired,
+                    message: "请重新登录 Claude Code".into(),
+                    checked_at_unix: now - 300,
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn quotas_sync_targets_preserves_same_identity_and_invalidates_changed_account() {
+        let mut app = app();
+        let old = quota_items();
+        app.quotas.items = old.clone();
+        let mut cfg = app.cfg.clone();
+        cfg.user_home.clear();
+        cfg.host_codex_auth_profile = Some("personal".into());
+        let profiles = vec![CodexAuthProfileInfo {
+            id: "Personal".into(),
+            account_display: "test@example.com (Plus)".into(),
+            file_path: PathBuf::new(),
+        }];
+        let host_accounts = HashMap::from([("claude_code".into(), "other@example.com".into())]);
+        let discovered = quota::discover_targets(&cfg, &app.sandboxes, &profiles, &host_accounts, None);
+        app.tx
+            .send(WorkerEvent::SnapshotReady {
+                epoch: app.config_epoch,
+                payload: Box::new(SnapshotPayload {
+                    catalog: vec![],
+                    cfg,
+                    snapshot: SandboxSnapshot {
+                        ini_read_error: None,
+                        host_accounts,
+                        managed: app.sandboxes.clone(),
+                        unmanaged_names: vec![],
+                    },
+                    temp_login_box_status: sandboxie::TempCodexLoginBoxStatus::Ready,
+                    chrome_profiles: vec![],
+                    chrome_extensions: vec![],
+                    chrome_external_ext_ids: vec![],
+                    codex_auth_profiles: profiles,
+                    quota_items: discovered,
+                    resolved_target_exes: HashMap::new(),
+                    antigravity_protocol_blocked: false,
+                    sync_path_fields: false,
+                }),
+            })
+            .unwrap();
+        app.drain_worker_events(&egui::Context::default());
+        let items = &app.quotas.items;
+        assert!(!items.iter().any(|i| i.key == old[0].key));
+        // Same identity (Work ag: and Personal codex:test@example.com) preserve cached state.
+        assert_eq!(items[0].key, old[1].key);
+        assert_eq!(items[0].state, old[1].state);
+        assert_eq!(items[1].key, old[2].key);
+        assert_eq!(items[1].state, old[2].state);
+        assert_eq!(items[1].title, "档案 · Personal");
+        assert_eq!(items[1].bound_scopes, ["宿主机"]);
+        // Changed account identity on ClaudeHost resets old cached Error back to Idle.
+        assert_eq!(items[2].key, old[3].key);
+        assert_eq!(items[2].subtitle, "other@example.com");
+        assert_eq!(items[2].state, QuotaState::Idle);
+        assert!(items[3..].iter().all(|i| i.state == QuotaState::Idle));
+
+        // Stale in-flight event carrying old identity fingerprint is discarded.
+        app.quotas.running = true;
+        app.quota_tx
+            .send((
+                app.quota_job_id,
+                QuotaEvent::ItemFinished {
+                    key: old[3].key.clone(),
+                    identity_fingerprint: old[3].identity_fingerprint.clone(),
+                    state: old[3].state.clone(),
+                },
+            ))
+            .unwrap();
+        app.drain_quota_events();
+        assert_eq!(app.quotas.items[2].state, QuotaState::Idle);
+    }
+
+    #[test]
+    fn quotas_tab_renders_all_states_without_overlap() {
+        let mut app = app();
+        app.active_tab = ActiveTab::Quotas;
+        app.quotas.items = quota_items();
+        app.quotas.running = true;
+        app.quotas.completed = 2;
+        app.quotas.total = 3;
+        let size = vec2(1140.0, 760.0);
+        let rows = labels(&mut app, size);
+        separate(
+            &rows,
+            &[
+                "全部 (4)",
+                "Antigravity (2)",
+                "Codex (1)",
+                "Claude Code (1)",
+                "查询中 2/3",
+                "按周限额 ↓",
+                "取消",
+                "查询全部",
+                "Antigravity",
+                "AG",
+                "宿主机 · Antigravity",
+                "尚未查询 · 点击右侧「刷新」或顶部「查询全部」",
+                "沙盒 · Work",
+                "正在查询额度...",
+                "Codex",
+                "档案 · personal",
+                "test@example.com",
+                "Plus",
+                "绑定: 宿主机 · runaanis06",
+                "刚刚",
+                "主限额 · 5h",
+                "84%",
+                "1h 后重置",
+                "剩余 84 次",
+                "代码审查 · 7d",
+                "12%",
+                "即将重置",
+                "按账号共享额度",
+                "Claude Code",
+                "Claude",
+                "宿主机 · Claude Code",
+                "5分钟前",
+                "Token 过期",
+                "请重新登录 Claude Code",
+            ],
+            size,
+        );
+        assert_eq!(rows.iter().filter(|r| r.0 == "刷新").count(), 5);
+        for (i, (text, rect, clip)) in rows.iter().enumerate() {
+            assert!(
+                clip.expand(1.0).contains_rect(*rect),
+                "clipped {text} {rect:?} {clip:?}"
+            );
+            for (other, bounds, _) in &rows[..i] {
+                assert!(
+                    !rect.intersects(*bounds),
+                    "{text} {rect:?} overlaps {other} {bounds:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quotas_filter_and_non_blocking_invariant() {
+        let mut app = app();
+        app.quotas.items = quota_items();
+        app.quotas.running = true;
+        assert!(!app.is_busy && app.can_manage_boxes() && app.poll_due());
+        assert!(app.update_blocker().is_none());
+        assert!(app.add_account_blocker(AddAccountMode::Login).is_none());
+        app.pending_vault_codex_login = Some(session());
+        assert!(app.poll_due());
+        app.active_tab = ActiveTab::Quotas;
+        let rows = click(&mut app, WINDOW_SIZES[0], "Codex (1)");
+        assert_eq!(app.quotas.filter, QuotaFilter::Codex);
+        assert_eq!(app.quotas.visible().count(), 1);
+        assert!(rows.iter().any(|r| r.0 == "查询 Codex"));
+        assert!(rows.iter().any(|r| r.0 == "档案 · personal"));
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.0 == "沙盒 · Work" || r.0 == "宿主机 · Claude Code")
+        );
+        let id = app.quota_job_id;
+        app.trigger_quota_query_one(&egui::Context::default(), "codex:profile:personal");
+        assert_eq!(app.quota_job_id, id);
+        app.cancel_quota_query();
+        assert!(!app.quotas.running && app.quotas.cancel.load(Ordering::Relaxed));
+        let key = app.quotas.items[1].key.clone();
+        let identity_fingerprint = app.quotas.items[1].identity_fingerprint.clone();
+        app.quota_tx
+            .send((
+                id,
+                QuotaEvent::ItemStarted {
+                    key,
+                    identity_fingerprint,
+                },
+            ))
+            .unwrap();
+        app.drain_quota_events();
+        assert_eq!(app.quotas.items[1].state, QuotaState::Idle);
+        assert!(matches!(app.quotas.items[2].state, QuotaState::Ready(_)));
+        assert!(matches!(
+            app.quotas.items[3].state,
+            QuotaState::Error { .. }
+        ));
+
+        // CodexHost displays binding badge when @host sandboxes share host quota.
+        app.quotas.items.push(QuotaItem {
+            key: AccountTarget::CodexHost.stable_key(),
+            identity_fingerprint: "codex:host@example.com".into(),
+            provider: Provider::Codex,
+            target: AccountTarget::CodexHost,
+            title: "宿主机 · Codex".into(),
+            subtitle: "host@example.com".into(),
+            bound_scopes: vec!["宿主机".into(), "LinkedBox".into()],
+            state: QuotaState::Idle,
+        });
+        let host_rows = labels(&mut app, WINDOW_SIZES[1]);
+        assert!(host_rows.iter().any(|r| r.0 == "绑定: 宿主机 · LinkedBox"));
+    }
+
+    #[test]
+    fn quota_restart_ignores_stale_events_and_single_refresh_preserves_other_accounts() {
+        let mut app = app();
+        app.quotas.items = quota_items();
+        let ctx = egui::Context::default();
+        // Prevent the persistent coordinator from running real providers during this state test.
+        app.quotas.coordinator_started = true;
+        app.quotas.filter = QuotaFilter::Antigravity;
+        app.trigger_quota_query_all(&ctx);
+        assert!(app.quotas.running && !app.is_busy && app.can_manage_boxes() && app.poll_due());
+        assert_eq!(app.quotas.total, 2);
+        assert_eq!(app.quotas.active_batch_filter, QuotaFilter::Antigravity);
+        let batch = app.quota_job_id;
+        app.cancel_quota_query();
+
+        app.trigger_quota_query_one(&ctx, "ag:host");
+        assert_eq!(app.quotas.total, 1);
+        assert_eq!(app.quotas.items[0].state, QuotaState::Loading);
+        assert_eq!(app.quotas.items[1].state, QuotaState::Idle);
+        assert!(matches!(app.quotas.items[2].state, QuotaState::Ready(_)));
+        assert!(matches!(
+            app.quotas.items[3].state,
+            QuotaState::Error { .. }
+        ));
+        app.quota_tx
+            .send((
+                batch,
+                QuotaEvent::ItemFinished {
+                    key: "ag:host".into(),
+                    identity_fingerprint: app.quotas.items[0].identity_fingerprint.clone(),
+                    state: QuotaState::Idle,
+                },
+            ))
+            .unwrap();
+        app.quota_tx
+            .send((batch, QuotaEvent::BatchFinished))
+            .unwrap();
+        app.drain_quota_events();
+        assert!(app.quotas.running);
+        assert_eq!(app.quotas.completed, 0);
+        assert_eq!(app.quotas.items[0].state, QuotaState::Loading);
+
+        app.cancel_quota_query();
+        app.drain_quota_events();
+        assert_eq!(app.quotas.items[0].state, QuotaState::Idle);
+    }
+
+    #[test]
+    fn quotas_sort_by_weekly_remaining_descending_and_ring_row_fits() {
+        let now = quota::now_unix_secs();
+        let make_ag = |name: &str, gem_5h: f32, gem_week: f32, third_week: f32| QuotaItem {
+            key: AccountTarget::AntigravityBox(name.into()).stable_key(),
+            identity_fingerprint: format!("ag:{name}"),
+            provider: Provider::Antigravity,
+            target: AccountTarget::AntigravityBox(name.into()),
+            title: format!("沙盒 · {name}"),
+            subtitle: format!("{name}@example.com"),
+            bound_scopes: vec![name.into()],
+            state: QuotaState::Ready(quota::QuotaReport {
+                plan: None,
+                account_label: None,
+                buckets: vec![
+                    QuotaBucket {
+                        group: "Gemini".into(),
+                        label: "5h 窗口".into(),
+                        remaining_fraction: gem_5h,
+                        reset_at_unix: Some(now as i64 + 3600),
+                        detail: None,
+                    },
+                    QuotaBucket {
+                        group: "Gemini".into(),
+                        label: "周限额".into(),
+                        remaining_fraction: gem_week,
+                        reset_at_unix: Some(now as i64 + 86400),
+                        detail: None,
+                    },
+                    QuotaBucket {
+                        group: "Claude & GPT".into(),
+                        label: "5h 窗口".into(),
+                        remaining_fraction: 1.0,
+                        reset_at_unix: None,
+                        detail: None,
+                    },
+                    QuotaBucket {
+                        group: "Claude & GPT".into(),
+                        label: "周限额".into(),
+                        remaining_fraction: third_week,
+                        reset_at_unix: None,
+                        detail: None,
+                    },
+                ],
+                extra_note: None,
+                checked_at_unix: now,
+            }),
+        };
+        let low = make_ag("low", 0.9, 0.16, 1.0);
+        let mid_a = make_ag("mid_a", 0.5, 0.60, 0.4);
+        let mid_b = make_ag("mid_b", 0.5, 0.60, 0.9);
+        let high = make_ag("high", 0.2, 0.88, 0.5);
+        let no_weekly = QuotaItem {
+            key: AccountTarget::AntigravityBox("noweek".into()).stable_key(),
+            identity_fingerprint: "ag:noweek".into(),
+            provider: Provider::Antigravity,
+            target: AccountTarget::AntigravityBox("noweek".into()),
+            title: "沙盒 · noweek".into(),
+            subtitle: "noweek@example.com".into(),
+            bound_scopes: vec!["noweek".into()],
+            state: QuotaState::Ready(quota::QuotaReport {
+                plan: None,
+                account_label: None,
+                buckets: vec![QuotaBucket {
+                    group: "Gemini".into(),
+                    label: "5h 窗口".into(),
+                    remaining_fraction: 1.0,
+                    reset_at_unix: None,
+                    detail: None,
+                }],
+                extra_note: None,
+                checked_at_unix: now,
+            }),
+        };
+        let idle = QuotaItem {
+            key: AccountTarget::AntigravityBox("idle".into()).stable_key(),
+            identity_fingerprint: "ag:idle".into(),
+            provider: Provider::Antigravity,
+            target: AccountTarget::AntigravityBox("idle".into()),
+            title: "沙盒 · idle".into(),
+            subtitle: "idle@example.com".into(),
+            bound_scopes: vec!["idle".into()],
+            state: QuotaState::Idle,
+        };
+        let err = QuotaItem {
+            key: AccountTarget::AntigravityBox("err".into()).stable_key(),
+            identity_fingerprint: "ag:err".into(),
+            provider: Provider::Antigravity,
+            target: AccountTarget::AntigravityBox("err".into()),
+            title: "沙盒 · err".into(),
+            subtitle: "err@example.com".into(),
+            bound_scopes: vec!["err".into()],
+            state: QuotaState::Error {
+                kind: QuotaErrorKind::NotLoggedIn,
+                message: "未登录".into(),
+                checked_at_unix: now,
+            },
+        };
+
+        let mut items = [&err, &low, &idle, &mid_a, &no_weekly, &high, &mid_b];
+        items.sort_by_key(|item| quota_weekly_sort_key(item));
+        let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "ag:box:high",
+                "ag:box:mid_b",
+                "ag:box:mid_a",
+                "ag:box:low",
+                "ag:box:noweek",
+                "ag:box:idle",
+                "ag:box:err",
+            ]
+        );
+
+        // Verify 4 ring tiles fit neatly in one horizontal row at 1140x760 with zero overlap/clip.
+        let mut app = app();
+        app.active_tab = ActiveTab::Quotas;
+        app.quotas.items = vec![low, high];
+        let size = vec2(1140.0, 760.0);
+        let rows = labels(&mut app, size);
+        let high_pos = rows
+            .iter()
+            .find(|r| r.0 == "沙盒 · high")
+            .unwrap()
+            .1
+            .top();
+        let low_pos = rows
+            .iter()
+            .find(|r| r.0 == "沙盒 · low")
+            .unwrap()
+            .1
+            .top();
+        assert!(high_pos < low_pos, "expected high ({high_pos}) above low ({low_pos})");
+        for (i, (text, rect, clip)) in rows.iter().enumerate() {
+            assert!(
+                clip.expand(1.0).contains_rect(*rect),
+                "clipped {text} {rect:?} {clip:?}"
+            );
+            for (other, bounds, _) in &rows[..i] {
+                assert!(
+                    !rect.intersects(*bounds),
+                    "{text} {rect:?} overlaps {other} {bounds:?}"
+                );
+            }
+        }
+        // All 4 Gemini/Claude&GPT labels of the first card share the same row (within 1-line/2-line vertical centering delta).
+        let ring_tops: Vec<f32> = rows
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.0.as_str(),
+                    "Gemini · 5h 窗口"
+                        | "Gemini · 周限额"
+                        | "Claude & GPT · 5h 窗口"
+                        | "Claude & GPT · 周限额"
+                )
+            })
+            .take(4)
+            .map(|r| r.1.top())
+            .collect();
+        assert_eq!(ring_tops.len(), 4);
+        assert!(
+            ring_tops.iter().all(|y| (*y - ring_tops[0]).abs() < 12.0),
+            "expected all 4 rings on one row, got tops: {ring_tops:?}"
+        );
+    }
+
     fn updates_app() -> BoxManagerApp {
         let mut app = app();
         app.active_tab = ActiveTab::Updates;
@@ -6798,12 +8490,14 @@ mod ui_tests {
     }
 
     #[test]
-    fn four_tabs_keep_order_and_header_clear_at_both_sizes() {
+    fn five_tabs_keep_order_and_header_clear_at_both_sizes() {
         let mut app = updates_app();
+        app.quotas.items.clear();
         for size in WINDOW_SIZES {
             for tab in [
                 ActiveTab::Launch,
                 ActiveTab::AuthCenter,
+                ActiveTab::Quotas,
                 ActiveTab::Updates,
                 ActiveTab::ManageBoxes,
             ] {
@@ -6814,6 +8508,7 @@ mod ui_tests {
                     "AgentBox",
                     "工作台",
                     "账号",
+                    "额度",
                     "更新",
                     "管理",
                     "刷新",
@@ -6825,6 +8520,22 @@ mod ui_tests {
                         "{text} {rect:?}"
                     );
                     right = rect.right();
+                }
+                if tab == ActiveTab::Quotas {
+                    separate(
+                        &rows,
+                        &[
+                            "全部 (0)",
+                            "Antigravity (0)",
+                            "Codex (0)",
+                            "Claude Code (0)",
+                            "已查 0/0",
+                            "查询全部",
+                            "当前范围内尚未发现可查询额度的账号。",
+                            "前往「账号」",
+                        ],
+                        size,
+                    );
                 }
                 if tab == ActiveTab::Updates {
                     separate(
@@ -7400,11 +9111,12 @@ mod ui_tests {
                         managed: Vec::new(),
                         unmanaged_names: Vec::new(),
                     },
-                    login_ready_boxes: Vec::new(),
+                    temp_login_box_status: sandboxie::TempCodexLoginBoxStatus::Ready,
                     chrome_profiles: Vec::new(),
                     chrome_extensions: Vec::new(),
                     chrome_external_ext_ids: Vec::new(),
                     codex_auth_profiles: Vec::new(),
+                    quota_items: Vec::new(),
                     resolved_target_exes: HashMap::new(),
                     antigravity_protocol_blocked: false,
                     sync_path_fields: true,

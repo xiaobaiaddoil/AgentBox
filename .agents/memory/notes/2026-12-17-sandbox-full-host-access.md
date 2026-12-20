@@ -37,3 +37,7 @@
 补充上文第 2 条。文件通配规则能隔离临时文件和目标文件，但全盘直通时还要隔离重命名使用的父目录句柄。Sandboxie-Plus 1.19.1 的 [File_RenameFile](https://github.com/sandboxie-plus/Sandboxie/blob/v1.19.1/Sandboxie/core/dll/file.c#L8348-L8366) 会打开目标父目录。[路径解析](https://github.com/sandboxie-plus/Sandboxie/blob/v1.19.1/Sandboxie/core/drv/process_util.c#L661-L672) 中的前导 `|` 禁止追加通配符。
 
 全盘直通并启用 Antigravity 时保留 `WriteFilePath=|<用户目录>\.gemini\antigravity` 和原有文件通配规则。移除 `|` 会扩大隔离范围，影响共享会话与跨窗口锁。校验规则变更时同时覆盖沙盒内原子替换和共享子路径的实际落点。
+
+## 2026-12-20 更正 · 不可将精确 `WriteFilePath=|<dir>` 泛化到所有应用
+
+上述 Antigravity 的 `WriteFilePath=|<用户目录>\.gemini\antigravity` 结论**不可**直接泛化套用到所有应用（例如 OpenAI Codex）。对于根目录存在共享配置与根目录枚举需求的应用（如 Codex `.codex\` 下的 `AGENTS.md` / `config.toml` / `skills` / `rules` / `plugins`），精确 `WriteFilePath=|<dir>` 会将父目录对象变为 Box-Only，破坏经典模式下的合并目录枚举，并可能使共享配置原子写回发生跨卷失败或静默写入沙盒影子。详见 [2026-12-20 - Codex 0.179.0 原子认证保存与精确 `NormalFilePath` 父目录（方案 D1）](./2026-12-20-codex-atomic-auth-save.md)。

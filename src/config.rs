@@ -488,6 +488,9 @@ impl AppConfig {
     }
 
     pub fn is_box_managed(&self, box_name: &str) -> bool {
+        if crate::sandboxie::is_internal_codex_login_box(box_name) {
+            return false;
+        }
         match &self.managed_boxes {
             Some(list) => list.iter().any(|b| b.eq_ignore_ascii_case(box_name)),
             None => false,
@@ -496,7 +499,7 @@ impl AppConfig {
 
     pub fn add_managed_box(&mut self, box_name: &str) {
         let name = box_name.trim();
-        if name.is_empty() {
+        if name.is_empty() || crate::sandboxie::is_internal_codex_login_box(name) {
             return;
         }
         let list = self.managed_boxes.get_or_insert_with(Vec::new);
@@ -530,6 +533,11 @@ impl AppConfig {
     }
 
     pub fn rename_managed_box(&mut self, old_name: &str, new_name: &str) {
+        if crate::sandboxie::is_internal_codex_login_box(old_name)
+            || crate::sandboxie::is_internal_codex_login_box(new_name)
+        {
+            return;
+        }
         if let Some(ref mut list) = self.managed_boxes {
             let mut found = false;
             for item in list.iter_mut() {
@@ -574,6 +582,9 @@ impl AppConfig {
     }
 
     pub fn set_box_chrome_profile(&mut self, box_name: &str, profile_dir: Option<&str>) {
+        if crate::sandboxie::is_internal_codex_login_box(box_name) {
+            return;
+        }
         let keys_to_remove: Vec<String> = self
             .box_chrome_profiles
             .keys()
@@ -596,6 +607,18 @@ impl AppConfig {
         Path::new(&self.user_home).join(r"AppData\Local\AgentBox\codex_auth_profiles")
     }
 
+    pub fn codex_login_owner_path(&self) -> PathBuf {
+        Path::new(&self.user_home).join(r"AppData\Local\AgentBox\codex_login_box_owner.json")
+    }
+
+    pub fn codex_login_browser_root(&self) -> PathBuf {
+        Path::new(&self.user_home).join(r"AppData\Local\AgentBox\codex_login_browser")
+    }
+
+    pub fn pending_vault_codex_login_path(&self) -> PathBuf {
+        Path::new(&self.user_home).join(r"AppData\Local\AgentBox\pending_vault_codex_login.json")
+    }
+
     pub fn get_box_codex_auth_profile(&self, box_name: &str) -> Option<&str> {
         self.box_codex_auth_profiles
             .iter()
@@ -605,6 +628,9 @@ impl AppConfig {
     }
 
     pub fn set_box_codex_auth_profile(&mut self, box_name: &str, profile: Option<&str>) {
+        if crate::sandboxie::is_internal_codex_login_box(box_name) {
+            return;
+        }
         let keys_to_remove: Vec<String> = self
             .box_codex_auth_profiles
             .keys()

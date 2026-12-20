@@ -325,6 +325,7 @@ pub const BUILTIN_PRESETS: &[AgentPreset] = &[
             // Auth, secrets & per-account identity
             r".codex\auth.json",
             r".codex\auth.json.*",
+            r".codex\.auth-*",
             r".codex\auth.json.lock",
             r".codex\auth.lock",
             r".codex\.agentbox_codex_profile",
@@ -375,6 +376,8 @@ pub const BUILTIN_PRESETS: &[AgentPreset] = &[
             r".codex\cache",
             r".codex\log",
             r".codex\tmp",
+            // Sandboxie-Plus implicitly appends `*` so this also matches `.tmpXXXXXX`
+            // (keep until shared `config.toml` atomic write layout is separated).
             r".codex\.tmp",
         ],
         isolated_raw_paths: &[
@@ -612,6 +615,23 @@ pub fn has_valid_codex_auth_credentials(raw: &str) -> bool {
         }
     }
     false
+}
+
+/// Strict OAuth credential check for browser login auto-import.
+/// Requires `tokens.id_token` plus at least one of `tokens.access_token` / `tokens.refresh_token`,
+/// and a parseable JWT identity display. Rejects API-key-only files and placeholder JSON.
+pub fn has_valid_codex_oauth_credentials(raw: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
+    else {
+        return false;
+    };
+    let Some(tokens) = v.get("tokens").filter(|t| t.is_object()) else {
+        return false;
+    };
+    non_empty_str_field(tokens, "id_token")
+        && (non_empty_str_field(tokens, "access_token")
+            || non_empty_str_field(tokens, "refresh_token"))
+        && probe_codex_auth_json_display(raw).is_some()
 }
 
 /// Read-only parser for `.codex\auth.json` that extracts ONLY human-readable identity metadata
