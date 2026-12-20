@@ -1556,3 +1556,21 @@
   - `.agents/memory/notes/2026-12-20-codex-temporary-login-box.md`: 补充只读根目录 `os error 5` 根因与 `FileDispositionInfoEx` 约定
   - `progress.md`: 追加本轮修复、验证输出与宿主机未验证清单
 - 回滚方式：执行 `git diff` 确认后回退本轮针对上述文件的改动（保留用户未提交的 `AGENTS.md`）；未修改 `Cargo.toml`/`Cargo.lock`/`config.json` 或根目录 `AgentBox.exe`。
+
+
+## 2026-12-20 - Task: 将 `feature/account-quota`（`3003418`）合并至 `main`
+
+### What was done
+- 将未提交的 Codex 独立临时登录沙盒、日常工作盒 D1 原子认证保存及 Sandboxie 只读根目录安全删除修复（15 个文件）提交至 `feature/account-quota`（`3003418`），经合入前代码审查与宿主机实测通过后，通过 `--no-ff` 无冲突合并至 `main`（合并提交 `e52950a`，同时合入该分支上已提交的只读额度查询看板与紧凑圆环 UI 变更 `8590fb6..3003418`）。
+- 根目录正式程序 `AgentBox.exe` 已于合并前备份旧版（`AgentBox.old.20261220-203338.exe`）并部署为最新 Release 产物（`6,036,992` bytes，SHA-256：`542979f40e80773e6fb23a6eeb009f0fb52d6dc783168d7a12dbfa2f6489f004`），未纳入 Git。
+- 未推送远端（本地仓库无远端）、未删除任何本地分支；保留用户工作区未提交的 `AGENTS.md` 修改未触动（SHA-256 前后一致：`61AF4C93CC4B8A51DE9622D0D1D628AB39CC0C524FE212B4B1C9B2698AAE8C54`）。
+
+### Testing
+- `cargo test --offline --quiet`（在 `main` 上）：**238 passed; 0 failed; 0 ignored**（1.00s）。
+- `cargo clippy --offline --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`（在 `main` 上）：**退出码 0（0 errors, 0 warnings）**。
+- 宿主机实测：用户确认「重试清理」与独立临时登录沙盒完整流程通过。
+
+### Notes
+- 改动文件清单：
+  - `progress.md`：追加 `feature/account-quota` 合入 `main` 的验证与回滚记录。
+- 回滚方式：在 `main` 上执行 `git revert -m 1 e52950a` 即可安全撤销本次合入而不改写历史；可执行程序可将 `AgentBox.old.20261220-203338.exe` 恢复为 `AgentBox.exe`。
