@@ -44,7 +44,7 @@ struct SnapshotPayload {
     catalog: LocalCatalog,
     cfg: AppConfig,
     snapshot: SandboxSnapshot,
-    login_ready_boxes: Vec<String>,
+    temp_login_box_status: sandboxie::TempCodexLoginBoxStatus,
     chrome_profiles: Vec<ChromeProfileInfo>,
     chrome_extensions: Vec<ChromeExtensionInfo>,
     chrome_external_ext_ids: Vec<String>,
@@ -152,13 +152,11 @@ enum CodexImportSource {
 }
 
 fn login_session_matches_key(
-    current: Option<&sandboxie::VaultCodexLoginSession>,
-    key: Option<&(String, u64)>,
+    current: Option<&sandboxie::PendingCodexLogin>,
+    key: Option<&str>,
 ) -> bool {
     match (current, key) {
-        (Some(sess), Some((box_name, started_at))) => {
-            sess.runner_box.eq_ignore_ascii_case(box_name) && sess.started_at == *started_at
-        }
+        (Some(sess), Some(k)) => sess.session_key() == k,
         _ => false,
     }
 }
@@ -261,20 +259,19 @@ fn binding_failure_preserves_original_config() {
     assert!(apply_and_save_binding(&corrupt, &path, "box", BindingChange::Codex(None)).is_err());
 
     // Login session poll key guard rejects stale session from previous login
-    let s1 = sandboxie::VaultCodexLoginSession {
-        runner_box: "boxA".into(),
-        login_chrome_profile: None,
-        box_user_dir: dir.clone(),
-        auth_file_path: dir.join("auth.json"),
-        prev_auth_backup_path: None,
+    let s1 = sandboxie::PendingCodexLogin::Temporary(sandboxie::TempCodexLoginSession {
+        version: 2,
+        session_id: "sess-1000-001".into(),
         started_at: 100,
+        phase: sandboxie::TempLoginPhase::Waiting,
+        browser: sandboxie::CodexLoginBrowser::TemporaryChrome,
+        imported_profile_id: None,
         status_note: String::new(),
-        isolation_failed: false,
-    };
-    assert!(login_session_matches_key(Some(&s1), Some(&("boxA".into(), 100))));
-    assert!(!login_session_matches_key(Some(&s1), Some(&("boxA".into(), 99))));
-    assert!(!login_session_matches_key(Some(&s1), Some(&("boxB".into(), 100))));
-    assert!(!login_session_matches_key(None, Some(&("boxA".into(), 100))));
+    });
+    assert!(login_session_matches_key(Some(&s1), Some("v2:sess-1000-001")));
+    assert!(!login_session_matches_key(Some(&s1), Some("v2:sess-1000-002")));
+    assert!(!login_session_matches_key(Some(&s1), Some("v1:boxA:100")));
+    assert!(!login_session_matches_key(None, Some("v2:sess-1000-001")));
 
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -295,6 +292,7 @@ enum WorkerEvent {
         message: String,
         restore_error: Option<String>,
         import_failed: bool,
+        updated_pending: Option<Box<sandboxie::PendingCodexLogin>>,
     },
     SnapshotReady {
         epoch: u64,
@@ -306,10 +304,11 @@ enum WorkerEvent {
         codex_accounts: HashMap<String, Option<String>>,
         ag_accounts: HashMap<String, Option<String>>,
         vault_login_ready: bool,
-        vault_login_key: Option<(String, u64)>,
+        vault_oauth_url: Option<String>,
+        vault_login_key: Option<String>,
     },
     VaultCodexLoginStarted {
-        session: Box<sandboxie::VaultCodexLoginSession>,
+        session: Box<sandboxie::TempCodexLoginSession>,
     },
     RefreshAborted {
         error: String,
@@ -406,7 +405,7 @@ pub struct BoxManagerApp {
     host_accounts: HashMap<String, String>,
     sandboxes: Vec<SandboxInfo>,
     unmanaged_boxes: Vec<String>,
-    login_ready_boxes: Vec<String>,
+    temp_login_box_status: sandboxie::TempCodexLoginBoxStatus,
     chrome_profiles: Vec<ChromeProfileInfo>,
     chrome_extensions: Vec<ChromeExtensionInfo>,
     chrome_external_ext_ids: Vec<String>,
@@ -426,8 +425,11 @@ pub struct BoxManagerApp {
     new_codex_profile_id: String,
     import_codex_from_box: String,
     host_codex_profile_sel: String,
-    vault_login_chrome_prof: String,
-    pending_vault_codex_login: Option<sandboxie::VaultCodexLoginSession>,
+    vault_login_browser: sandboxie::CodexLoginBrowser,
+    vault_login_chrome_prof_choice: String,
+    pending_vault_codex_login: Option<sandboxie::PendingCodexLogin>,
+    opened_oauth_session_id: Option<String>,
+    active_oauth_url: Option<String>,
     login_state: LoginState,
     wait_since: u64,
     launch_chrome_profile_sel: String,
@@ -539,7 +541,7 @@ impl BoxManagerApp {
             host_accounts: HashMap::new(),
             sandboxes: Vec::new(),
             unmanaged_boxes: Vec::new(),
-            login_ready_boxes: Vec::new(),
+            temp_login_box_status: sandboxie::TempCodexLoginBoxStatus::Missing,
             chrome_profiles: Vec::new(),
             chrome_extensions: Vec::new(),
             chrome_external_ext_ids: Vec::new(),
@@ -555,8 +557,11 @@ impl BoxManagerApp {
             new_codex_profile_id: String::new(),
             import_codex_from_box: String::new(),
             host_codex_profile_sel: String::new(),
-            vault_login_chrome_prof: String::new(),
+            vault_login_browser: sandboxie::CodexLoginBrowser::TemporaryChrome,
+            vault_login_chrome_prof_choice: String::new(),
             pending_vault_codex_login: None,
+            opened_oauth_session_id: None,
+            active_oauth_url: None,
             login_state: LoginState::Waiting,
             wait_since: 0,
             launch_chrome_profile_sel: String::new(),
@@ -594,9 +599,11 @@ impl BoxManagerApp {
     }
 
     fn login_occupies(&self, name: &str) -> bool {
-        self.pending_vault_codex_login
-            .as_ref()
-            .is_some_and(|s| s.runner_box.eq_ignore_ascii_case(name))
+        matches!(
+            self.pending_vault_codex_login.as_ref(),
+            Some(sandboxie::PendingCodexLogin::LegacyBorrowed(s))
+                if s.runner_box.eq_ignore_ascii_case(name)
+        )
     }
 
     fn is_config_locked(&self) -> bool {
@@ -630,12 +637,8 @@ impl BoxManagerApp {
                 ini_lines = sandboxie::read_ini_lines_auto(&cfg.ini_path()).ok();
             }
             let snapshot = sandboxie::get_sandbox_snapshot(&cfg);
-            // Cache isolation checks off the UI thread. Login rechecks rules and PIDs.
-            let login_ready_boxes = snapshot.managed.iter()
-                .filter(|s| cfg.is_agent_enabled("codex") && cfg.is_box_managed(&s.name))
-                .filter(|s| sandboxie::check_gpt_auth_isolation_error(&cfg, &s.name).is_none())
-                .map(|s| s.name.clone())
-                .collect();
+            let temp_login_box_status =
+                sandboxie::inspect_temp_codex_login_box(&cfg, ini_lines.as_deref());
             let chrome_profiles = crate::config::list_chrome_profiles(&cfg.user_home);
             let chrome_extensions = crate::config::list_chrome_extensions(
                 &cfg.user_home,
@@ -658,7 +661,7 @@ impl BoxManagerApp {
                     catalog: updater::probe_catalog(&cfg),
                     cfg,
                     snapshot,
-                    login_ready_boxes,
+                    temp_login_box_status,
                     chrome_profiles,
                     chrome_extensions,
                     chrome_external_ext_ids,
@@ -725,18 +728,28 @@ impl BoxManagerApp {
                     }
                 }
             }
-            let vault_login_ready = pending_session
-                .as_ref()
-                .is_some_and(sandboxie::is_vault_codex_login_auth_ready);
+            let (vault_login_ready, vault_oauth_url) = match pending_session.as_ref() {
+                Some(sandboxie::PendingCodexLogin::Temporary(s)) => (
+                    sandboxie::is_temp_codex_login_auth_ready(&cfg, s),
+                    sandboxie::read_temp_codex_login_oauth_url(&cfg, s)
+                        .ok()
+                        .flatten(),
+                ),
+                Some(sandboxie::PendingCodexLogin::LegacyBorrowed(s)) => {
+                    (sandboxie::is_vault_codex_login_auth_ready(s), None)
+                }
+                None => (false, None),
+            };
             let vault_login_key = pending_session
                 .as_ref()
-                .map(|s| (s.runner_box.clone(), s.started_at));
+                .map(sandboxie::PendingCodexLogin::session_key);
             guard.send(WorkerEvent::RunningPollReady {
                 epoch,
                 states,
                 codex_accounts,
                 ag_accounts,
                 vault_login_ready,
+                vault_oauth_url,
                 vault_login_key,
             });
         });
@@ -770,7 +783,7 @@ impl BoxManagerApp {
         self.host_accounts = payload.snapshot.host_accounts;
         self.sandboxes = payload.snapshot.managed;
         self.unmanaged_boxes = payload.snapshot.unmanaged_names;
-        self.login_ready_boxes = payload.login_ready_boxes;
+        self.temp_login_box_status = payload.temp_login_box_status;
         self.chrome_profiles = payload.chrome_profiles;
         self.chrome_extensions = payload.chrome_extensions;
         self.chrome_external_ext_ids = payload.chrome_external_ext_ids;
@@ -897,6 +910,7 @@ impl BoxManagerApp {
                     mut codex_accounts,
                     mut ag_accounts,
                     vault_login_ready,
+                    vault_oauth_url,
                     vault_login_key,
                 } => {
                     self.refresh_in_flight = false;
@@ -944,11 +958,35 @@ impl BoxManagerApp {
                             }
                         }
                     }
+                    if epoch == self.config_epoch
+                        && login_session_matches_key(
+                            self.pending_vault_codex_login.as_ref(),
+                            vault_login_key.as_deref(),
+                        )
+                        && matches!(self.login_state, LoginState::Waiting)
+                        && let Some(oauth_url) = vault_oauth_url
+                        && let Some(sandboxie::PendingCodexLogin::Temporary(s)) =
+                            self.pending_vault_codex_login.clone()
+                        && self.opened_oauth_session_id.as_deref() != Some(s.session_id.as_str())
+                    {
+                        self.opened_oauth_session_id = Some(s.session_id.clone());
+                        self.active_oauth_url = Some(oauth_url.clone());
+                        if let Err(e) = sandboxie::launch_temp_login_browser(
+                            &self.cfg,
+                            &s.session_id,
+                            &s.browser,
+                            &oauth_url,
+                        ) {
+                            self.status_text = format!(
+                                "打开登录浏览器失败：{e}（可点击顶部「复制授权链接」手动打开）"
+                            );
+                        }
+                    }
                     if vault_login_ready
                         && epoch == self.config_epoch
                         && login_session_matches_key(
                             self.pending_vault_codex_login.as_ref(),
-                            vault_login_key.as_ref(),
+                            vault_login_key.as_deref(),
                         )
                         && matches!(self.login_state, LoginState::Waiting)
                         && !self.is_config_locked()
@@ -998,30 +1036,37 @@ impl BoxManagerApp {
                     }
                 }
                 WorkerEvent::VaultCodexLoginStarted { session } => {
-                    if session.isolation_failed {
-                        self.modal = ModalState::Alert {
-                            title: "账号隔离告警".into(),
-                            message: ISOLATION_ALERT.into(),
-                        };
-                    }
                     self.is_busy = false;
                     self.busy_label.clear();
                     self.status_text = session.status_note.clone();
                     self.wait_since = session.started_at;
+                    self.opened_oauth_session_id = None;
+                    self.active_oauth_url = None;
                     self.login_state = LoginState::Waiting;
                     self.add_account_mode = None;
-                    self.pending_vault_codex_login = Some(*session);
+                    self.pending_vault_codex_login =
+                        Some(sandboxie::PendingCodexLogin::Temporary(*session));
                     self.bump_quota_security_epoch(true);
                 }
-                WorkerEvent::LoginFinished { message, restore_error, import_failed } => {
+                WorkerEvent::LoginFinished {
+                    message,
+                    restore_error,
+                    import_failed,
+                    updated_pending,
+                } => {
                     self.is_busy = false;
                     self.busy_label.clear();
+                    if let Some(updated) = updated_pending {
+                        self.pending_vault_codex_login = Some(*updated);
+                    }
                     self.login_state = if let Some(e) = restore_error {
-                        LoginState::RestoreFailed(format!("{message}，还原失败：{e}"))
+                        LoginState::RestoreFailed(format!("{message}，清理/还原失败：{e}"))
                     } else if import_failed {
                         LoginState::Interrupted
                     } else {
                         self.pending_vault_codex_login = None;
+                        self.opened_oauth_session_id = None;
+                        self.active_oauth_url = None;
                         self.bump_quota_security_epoch(false);
                         LoginState::Waiting
                     };
@@ -1146,6 +1191,7 @@ impl BoxManagerApp {
         self.is_busy = true;
         self.busy_label = match action {
             "sync-all" => "正在同步托管沙盒规则并重载 Sandboxie-Plus...".to_string(),
+            "ensure-codex-login-box" => "正在初始化独立临时登录沙盒并重载 Sandboxie-Plus...".to_string(),
             "create-box" => "正在创建新沙盒并同步规则...".to_string(),
             "edit-box" => "正在更新沙盒配置...".to_string(),
             "delete-box" => "正在删除沙盒...".to_string(),
@@ -1202,6 +1248,28 @@ impl BoxManagerApp {
                                 close_running,
                             )
                             .map(|r| feedback(&r, "同步全部托管沙盒")),
+                            "ensure-codex-login-box" => {
+                                sandboxie::ensure_temp_codex_login_box(&cfg)
+                                    .inspect(|error| report_reload(error.clone()))
+                                    .map(|reload_err| match reload_err {
+                                        Some(re) => (
+                                            format!(
+                                                "已配置独立临时登录沙盒，但重载 Sandboxie 失败：{re}"
+                                            ),
+                                            Some((
+                                                "临时登录环境已配置但重载失败".to_string(),
+                                                format!(
+                                                    "Sandboxie.ini 已更新，但执行 Start.exe /reload 失败：\n{re}\n\n请在 Sandboxie-Plus 面板手动重载配置。"
+                                                ),
+                                            )),
+                                        ),
+                                        None => (
+                                            "独立临时登录沙盒已就绪并完成重载，现在可以直接点击「开始登录」。"
+                                                .to_string(),
+                                            None,
+                                        ),
+                                    })
+                            }
                             "create-box" => {
                                 let bn = bn_owned.as_deref().unwrap_or("");
                                 let col = col_owned.as_deref().unwrap_or("#00cc66");
@@ -1880,6 +1948,27 @@ impl BoxManagerApp {
         self.change_binding(ctx, box_name, BindingChange::ResetGpt);
     }
 
+    fn trigger_ensure_temp_codex_login_box(&mut self, ctx: &egui::Context) {
+        if self.is_config_locked() || self.reject_if_in_sandbox("初始化临时登录沙盒") {
+            return;
+        }
+        if !winapi::is_sbie_service_running() {
+            self.modal = ModalState::ConfirmStartSbieSvc;
+            return;
+        }
+        self.run_privileged_action(
+            ctx,
+            PrivilegedActionReq {
+                action: "ensure-codex-login-box",
+                box_name: None,
+                new_name: None,
+                border_color: None,
+                delete_files: false,
+                close_running: false,
+            },
+        );
+    }
+
     fn trigger_start_vault_codex_login(&mut self, ctx: &egui::Context) {
         if self.is_config_locked() || self.reject_if_in_sandbox("登录新增 Codex 账号") {
             return;
@@ -1901,24 +1990,31 @@ impl BoxManagerApp {
                 "当前存在未完成的登录或无效恢复记录，请先处理顶部登录恢复栏。".to_string();
             return;
         }
-        self.is_busy = true;
-        self.busy_label = "正在自动选择隔离沙盒并发起 Codex 登录...".to_string();
-        let cfg = self.cfg.clone();
-        let sandboxes = self.sandboxes.clone();
-        let login_prof = {
-            let p = self.vault_login_chrome_prof.trim().to_string();
-            if p.is_empty() { None } else { Some(p) }
+        let browser = match &self.vault_login_browser {
+            sandboxie::CodexLoginBrowser::TemporaryChrome => {
+                sandboxie::CodexLoginBrowser::TemporaryChrome
+            }
+            sandboxie::CodexLoginBrowser::SystemDefault => {
+                sandboxie::CodexLoginBrowser::SystemDefault
+            }
+            sandboxie::CodexLoginBrowser::ChromeProfile(_) => {
+                let p = self.vault_login_chrome_prof_choice.trim().to_string();
+                if p.is_empty() {
+                    self.status_text = "请先选择要使用的 Chrome Profile。".to_string();
+                    return;
+                }
+                sandboxie::CodexLoginBrowser::ChromeProfile(p)
+            }
         };
+        self.is_busy = true;
+        self.busy_label = "正在独立临时沙盒中启动 Codex 登录...".to_string();
+        let cfg = self.cfg.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
             let guard = WorkerPanicGuard::new(tx, ctx_clone, false, "登录新增 Codex 账号");
-            let ev = match sandboxie::start_vault_codex_login(
-                &cfg,
-                &sandboxes,
-                login_prof.as_deref(),
-            ) {
+            let ev = match sandboxie::start_vault_codex_login(&cfg, browser) {
                 Ok(session) => WorkerEvent::VaultCodexLoginStarted {
                     session: Box::new(session),
                 },
@@ -1929,35 +2025,92 @@ impl BoxManagerApp {
     }
 
     fn finish_login(&mut self, ctx: &egui::Context, import: bool) {
-        let Some(session) = self.pending_vault_codex_login.clone() else {
+        let Some(pending) = self.pending_vault_codex_login.clone() else {
             return;
         };
         self.is_busy = true;
-        self.busy_label = format!("正在处理沙盒 [{}] 的登录结果...", session.runner_box);
+        let label = match &pending {
+            sandboxie::PendingCodexLogin::Temporary(_) => "临时登录沙盒".to_string(),
+            sandboxie::PendingCodexLogin::LegacyBorrowed(s) => format!("沙盒 [{}]", s.runner_box),
+        };
+        self.busy_label = format!("正在处理 {label} 的登录结果...");
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
             let guard = WorkerPanicGuard::new(tx, ctx, false, "处理登录结果");
-            let (message, restore_error, import_failed) = if import {
-                match sandboxie::finalize_vault_codex_login(&cfg, &session) {
-                    Ok(result) => (
-                        format!("档案 [{}] 已入库", result.imported.id),
-                        result.restore_error,
-                        false,
-                    ),
-                    Err(e) => (format!("入库失败：{e}，可重新接管检测或还原"), None, true),
+            let (message, restore_error, import_failed, updated_pending) = match pending {
+                sandboxie::PendingCodexLogin::Temporary(session) => {
+                    if import {
+                        match sandboxie::finalize_temp_codex_login(&cfg, &session) {
+                            Ok(res) => {
+                                let mut msg = match res.imported_profile_id {
+                                    Some(id) => format!("档案 [{id}] 已入库"),
+                                    None => "登录结果已处理".to_string(),
+                                };
+                                if res.cleanup_error.is_none()
+                                    && let Some(ref note) = res.deferred_browser_note
+                                {
+                                    msg.push_str(&format!("（{note}）"));
+                                }
+                                (
+                                    msg,
+                                    res.cleanup_error,
+                                    false,
+                                    res.updated_session
+                                        .map(|s| Box::new(sandboxie::PendingCodexLogin::Temporary(s))),
+                                )
+                            }
+                            Err(e) => (
+                                format!("入库失败：{e}，可重新接管检测或取消清理"),
+                                None,
+                                true,
+                                None,
+                            ),
+                        }
+                    } else {
+                        let error = sandboxie::cancel_temp_codex_login(&cfg, &session).err();
+                        let updated = if error.is_some() {
+                            let mut s = session;
+                            s.phase = sandboxie::TempLoginPhase::CleanupPending;
+                            Some(Box::new(sandboxie::PendingCodexLogin::Temporary(s)))
+                        } else {
+                            None
+                        };
+                        ("已停止等待".into(), error, false, updated)
+                    }
                 }
-            } else {
-                let error = sandboxie::restore_codex_login_runner_box(&cfg, &session).err();
-                ("已停止等待".into(), error, false)
+                sandboxie::PendingCodexLogin::LegacyBorrowed(session) => {
+                    if import {
+                        match sandboxie::finalize_vault_codex_login(&cfg, &session) {
+                            Ok(result) => (
+                                format!("档案 [{}] 已入库", result.imported.id),
+                                result.restore_error,
+                                false,
+                                None,
+                            ),
+                            Err(e) => {
+                                (format!("入库失败：{e}，可重新接管检测或还原"), None, true, None)
+                            }
+                        }
+                    } else {
+                        let error =
+                            sandboxie::restore_codex_login_runner_box(&cfg, &session).err();
+                        ("已停止等待".into(), error, false, None)
+                    }
+                }
             };
             let message = if !import_failed && restore_error.is_none() {
-                format!("{message}，沙盒 [{}] 已还原。", session.runner_box)
+                format!("{message}，{label} 已清理/还原。")
             } else {
                 message
             };
-            guard.send(WorkerEvent::LoginFinished { message, restore_error, import_failed });
+            guard.send(WorkerEvent::LoginFinished {
+                message,
+                restore_error,
+                import_failed,
+                updated_pending,
+            });
         });
     }
 
@@ -1969,9 +2122,13 @@ impl BoxManagerApp {
                     ui.colored_label(ERROR_TEXT, format!("登录恢复失败：{err_msg}"));
                     if ui_btn(ui, "清理无效记录", BtnVariant::DangerSubtle).clicked() {
                         match sandboxie::clear_invalid_pending_login(&self.cfg) {
-                            Ok(()) => {
+                            Ok(kept_backup) => {
                                 self.login_state = LoginState::Waiting;
-                                self.status_text = "已清理损坏的 Codex 登录恢复记录。".into();
+                                self.status_text = if kept_backup {
+                                    "已清理损坏的恢复记录（已保留原 pending_login.bak 备份文件）。".into()
+                                } else {
+                                    "已清理损坏的 Codex 登录恢复记录。".into()
+                                };
                             }
                             Err(clear_err) => {
                                 self.status_text = clear_err.clone();
@@ -1986,34 +2143,63 @@ impl BoxManagerApp {
             });
             return;
         }
-        let Some(session) = &self.pending_vault_codex_login else {
+        let Some(pending) = self.pending_vault_codex_login.clone() else {
             return;
         };
-        let name = session.runner_box.clone();
+        let (is_temp, cleanup_only, cleanup_imported, name) = match &pending {
+            sandboxie::PendingCodexLogin::Temporary(s) => (
+                true,
+                matches!(
+                    s.phase,
+                    sandboxie::TempLoginPhase::Imported | sandboxie::TempLoginPhase::CleanupPending
+                ),
+                s.imported_profile_id.is_some(),
+                "临时登录沙盒".to_string(),
+            ),
+            sandboxie::PendingCodexLogin::LegacyBorrowed(s) => {
+                (false, false, false, s.runner_box.clone())
+            }
+        };
         ui.add_enabled_ui(!self.is_config_locked() && !self.in_sandbox, |ui| {
             ui.horizontal_wrapped(|ui| {
+                let mut finish_import = None;
                 let cancel = match &self.login_state {
                     LoginState::Interrupted => {
-                        ui.colored_label(ERROR_TEXT, format!("[{name}] 存在未完成的 Codex 登录"));
-                        if ui_btn(ui, "重新接管检测", BtnVariant::Secondary).clicked() {
-                            self.wait_since = sandboxie::login_timestamp();
-                            self.login_state = LoginState::Waiting;
+                        if cleanup_only {
+                            let label = if cleanup_imported {
+                                format!("[{name}] 档案已入库，仍有临时目录待清理")
+                            } else {
+                                format!("[{name}] 登录已取消，仍有临时目录待清理")
+                            };
+                            ui.colored_label(ERROR_TEXT, label);
+                            finish_import = Some(true);
+                            "重试清理"
+                        } else {
+                            ui.colored_label(ERROR_TEXT, format!("[{name}] 存在未完成的 Codex 登录"));
+                            if ui_btn(ui, "重新接管检测", BtnVariant::Secondary).clicked() {
+                                self.wait_since = sandboxie::login_timestamp();
+                                self.login_state = LoginState::Waiting;
+                            }
+                            if is_temp { "取消并清理" } else { "尝试恢复并清理" }
                         }
-                        "尝试恢复并清理"
                     }
                     LoginState::RestoreFailed(e) => {
                         ui.colored_label(ERROR_TEXT, format!("[{name}] {e}"));
                         if ui_btn(ui, "强制清理恢复记录", BtnVariant::DangerSubtle)
-                            .on_hover_text("若原沙盒配置已变更或备份丢失导致无法自动还原，可清理本地恢复记录以解除占用锁")
+                            .on_hover_text("仅清理本地恢复记录以解除占用锁（绝不删除 pending_login.bak 备份）")
                             .clicked()
                         {
                             match sandboxie::clear_invalid_pending_login(&self.cfg) {
-                                Ok(()) => {
+                                Ok(kept_backup) => {
                                     self.pending_vault_codex_login = None;
+                                    self.opened_oauth_session_id = None;
+                                    self.active_oauth_url = None;
                                     self.login_state = LoginState::Waiting;
-                                    self.status_text = format!(
-                                        "已强制清理 [{name}] 的登录恢复记录并解除占用（请按需手动核查该沙盒的 .codex\\auth.json）。"
-                                    );
+                                    self.status_text = if kept_backup {
+                                        format!("已清理 [{name}] 的恢复记录（已保留原 pending_login.bak 备份）。")
+                                    } else {
+                                        format!("已清理 [{name}] 的恢复记录并解除占用。")
+                                    };
                                 }
                                 Err(clear_err) => {
                                     self.status_text = clear_err.clone();
@@ -2025,7 +2211,14 @@ impl BoxManagerApp {
                             }
                             return;
                         }
-                        "重试还原"
+                        if cleanup_only {
+                            finish_import = Some(true);
+                            "重试清理"
+                        } else if is_temp {
+                            "重试清理"
+                        } else {
+                            "重试还原"
+                        }
                     }
                     LoginState::Waiting => {
                         let now = sandboxie::login_timestamp();
@@ -2038,12 +2231,31 @@ impl BoxManagerApp {
                             ui.spinner();
                             ui.label(format!("[{name}] 正在等待 Codex 登录授权"));
                         }
-                        "取消并还原"
+                        if is_temp
+                            && let Some(url) = self.active_oauth_url.clone()
+                            && let sandboxie::PendingCodexLogin::Temporary(ref s) = pending
+                        {
+                            if ui_btn(ui, "重新打开授权页", BtnVariant::Secondary).clicked() {
+                                if let Err(e) = sandboxie::launch_temp_login_browser(
+                                    &self.cfg,
+                                    &s.session_id,
+                                    &s.browser,
+                                    &url,
+                                ) {
+                                    self.status_text = format!("重新打开授权页失败：{e}");
+                                }
+                            }
+                            if ui_btn(ui, "复制授权链接", BtnVariant::Secondary).clicked() {
+                                ctx.copy_text(url);
+                                self.status_text = "已复制授权链接到剪贴板。".to_string();
+                            }
+                        }
+                        if is_temp { "取消并清理" } else { "取消并还原" }
                     }
                     LoginState::Invalid(_) => return,
                 };
                 if ui_btn(ui, cancel, BtnVariant::Secondary).clicked() {
-                    self.finish_login(ctx, false);
+                    self.finish_login(ctx, finish_import.unwrap_or(false));
                 }
             });
         });
@@ -3184,37 +3396,48 @@ impl BoxManagerApp {
             });
     }
 
-    fn add_account_blocker(&self, mode: AddAccountMode) -> Option<&'static str> {
+    fn add_account_blocker(&self, mode: AddAccountMode) -> Option<String> {
         if self.is_config_locked() || self.in_sandbox || self.cfg.load_error.is_some() {
-            return Some("当前无法修改账号");
+            return Some("当前无法修改账号".to_string());
         }
         if mode == AddAccountMode::Login {
             if self.last_reload_error.is_some() {
-                return Some("上次 Sandboxie 重载失败，请先点击右上角「重新同步并重载」");
+                return Some("上次 Sandboxie 重载失败，请先点击右上角「重新同步并重载」".to_string());
             }
             if self.pending_vault_codex_login.is_some()
                 || matches!(self.login_state, LoginState::Invalid(_))
             {
-                return Some("请先处理顶部的登录恢复记录");
+                return Some("请先处理顶部的登录恢复记录".to_string());
             }
             if !self.cfg.is_agent_enabled("codex") || !self.target_detected("codex_cli") {
-                return Some(
-                    "请启用 Codex，设置 CLI 路径，并准备已停止、未登录 Codex 的托管沙盒。",
-                );
+                return Some("请先在「管理」页启用 Codex 并确认 CLI 路径已检测到。".to_string());
             }
-            if sandboxie::pick_codex_login_runner_box(&self.sandboxes, |name| {
-                self.login_ready_boxes.iter().any(|n| n == name)
-            })
-            .is_none()
+            match &self.temp_login_box_status {
+                sandboxie::TempCodexLoginBoxStatus::Ready => {}
+                sandboxie::TempCodexLoginBoxStatus::Missing => {
+                    return Some("独立临时登录沙盒尚未初始化，请点击「初始化登录环境」。".to_string());
+                }
+                sandboxie::TempCodexLoginBoxStatus::Outdated(why) => {
+                    return Some(format!("独立临时登录沙盒规则需要更新（{why}），请点击「初始化登录环境」。"));
+                }
+                sandboxie::TempCodexLoginBoxStatus::OwnershipConflict(why) => {
+                    return Some(why.clone());
+                }
+                sandboxie::TempCodexLoginBoxStatus::Unsafe(why) => {
+                    return Some(why.clone());
+                }
+            }
+            if matches!(
+                self.vault_login_browser,
+                sandboxie::CodexLoginBrowser::ChromeProfile(_)
+            ) && self.vault_login_chrome_prof_choice.trim().is_empty()
             {
-                return Some(
-                    "没有符合条件的登录沙盒。请准备已停止、未登录 Codex 的托管沙盒，并同步隔离规则。",
-                );
+                return Some("请选择要使用的 Chrome Profile，或切换为「独立临时窗口」。".to_string());
             }
         } else {
             let id = self.new_codex_profile_id.trim();
             if !id.is_empty() && !sandboxie::is_valid_codex_profile_id(id) {
-                return Some("档案名仅支持 1–48 位英文字母、数字、下划线或短横线");
+                return Some("档案名仅支持 1–48 位英文字母、数字、下划线或短横线".to_string());
             }
             if mode == AddAccountMode::Box
                 && (self.login_occupies(&self.import_codex_from_box)
@@ -3223,10 +3446,24 @@ impl BoxManagerApp {
                         .iter()
                         .any(|s| s.name == self.import_codex_from_box))
             {
-                return Some("请选择未被登录占用的托管沙盒");
+                return Some("请选择未被登录占用的托管沙盒".to_string());
             }
         }
         None
+    }
+
+    fn can_init_temp_login_box(&self) -> bool {
+        !self.is_config_locked()
+            && !self.in_sandbox
+            && self.cfg.load_error.is_none()
+            && self.pending_vault_codex_login.is_none()
+            && !matches!(self.login_state, LoginState::Invalid(_))
+            && self.cfg.is_agent_enabled("codex")
+            && matches!(
+                self.temp_login_box_status,
+                sandboxie::TempCodexLoginBoxStatus::Missing
+                    | sandboxie::TempCodexLoginBoxStatus::Outdated(_)
+            )
     }
 
     fn add_account_panel(
@@ -3247,17 +3484,68 @@ impl BoxManagerApp {
             ],
         );
         self.add_account_mode = Some(mode);
+        let need_init = mode == Login
+            && matches!(
+                self.temp_login_box_status,
+                sandboxie::TempCodexLoginBoxStatus::Missing
+                    | sandboxie::TempCodexLoginBoxStatus::Outdated(_)
+            );
+        let mut login_hint: Option<(&'static str, Color32)> = None;
         if mode == Login {
+            let env_text = match &self.temp_login_box_status {
+                sandboxie::TempCodexLoginBoxStatus::Ready => ("已就绪", RUNNING.text),
+                sandboxie::TempCodexLoginBoxStatus::Missing => ("尚未初始化", WARNING_TEXT),
+                sandboxie::TempCodexLoginBoxStatus::Outdated(_) => ("需更新规则", WARNING_TEXT),
+                sandboxie::TempCodexLoginBoxStatus::OwnershipConflict(_) => ("名称/所有权冲突", ERROR_TEXT),
+                sandboxie::TempCodexLoginBoxStatus::Unsafe(_) => ("隔离异常", ERROR_TEXT),
+            };
+            let mut bmode = match self.vault_login_browser {
+                sandboxie::CodexLoginBrowser::TemporaryChrome => 0u8,
+                sandboxie::CodexLoginBrowser::SystemDefault => 1u8,
+                sandboxie::CodexLoginBrowser::ChromeProfile(_) => 2u8,
+            };
             ui.horizontal(|ui| {
                 ui.label("登录浏览器");
-                chrome_combo(
+                segments(
                     ui,
-                    &self.chrome_profiles,
-                    &mut self.vault_login_chrome_prof,
-                    "优先跟随登录沙盒绑定，未绑定时使用默认 Chrome",
+                    &mut bmode,
+                    &[
+                        (0, "独立临时窗口"),
+                        (1, "系统默认"),
+                        (2, "指定 Profile"),
+                    ],
                 );
+                ui.colored_label(env_text.1, format!("· 临时沙盒 {}", env_text.0));
             });
-            ui.weak("授权后自动保存账号档案，并尝试还原临时使用的沙盒。");
+            self.vault_login_browser = match bmode {
+                1 => sandboxie::CodexLoginBrowser::SystemDefault,
+                2 => sandboxie::CodexLoginBrowser::ChromeProfile(
+                    self.vault_login_chrome_prof_choice.clone(),
+                ),
+                _ => sandboxie::CodexLoginBrowser::TemporaryChrome,
+            };
+            match &self.vault_login_browser {
+                sandboxie::CodexLoginBrowser::TemporaryChrome => {
+                    login_hint = Some(("独立无痕窗口，完成后自动销毁。", TEXT_MUTED));
+                }
+                sandboxie::CodexLoginBrowser::SystemDefault => {
+                    login_hint = Some(("可能复用已登录账号。", WARNING_TEXT));
+                }
+                sandboxie::CodexLoginBrowser::ChromeProfile(_) => {
+                    ui.horizontal(|ui| {
+                        ui.label("选择 Profile");
+                        chrome_combo(
+                            ui,
+                            &self.chrome_profiles,
+                            &mut self.vault_login_chrome_prof_choice,
+                            "请选择 Chrome Profile（仅本次生效）",
+                        );
+                    });
+                    self.vault_login_browser = sandboxie::CodexLoginBrowser::ChromeProfile(
+                        self.vault_login_chrome_prof_choice.clone(),
+                    );
+                }
+            }
         } else {
             ui.horizontal(|ui| {
                 if mode == Box {
@@ -3297,16 +3585,9 @@ impl BoxManagerApp {
             });
         }
         let blocker = self.add_account_blocker(mode);
-        if let Some(reason) = blocker {
+        if let Some(ref reason) = blocker {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(WARNING_TEXT, reason);
-                if mode == Login
-                    && self.pending_vault_codex_login.is_none()
-                    && !matches!(self.login_state, LoginState::Invalid(_))
-                    && ui_btn(ui, "前往管理", BtnVariant::Secondary).clicked()
-                {
-                    self.active_tab = ActiveTab::ManageBoxes;
-                }
             });
         }
         ui.horizontal(|ui| {
@@ -3315,12 +3596,22 @@ impl BoxManagerApp {
                 self.new_codex_profile_id.clear();
                 return;
             }
+            if need_init {
+                let can_init = self.can_init_temp_login_box();
+                if ui_btn_enabled(ui, "初始化登录环境", BtnVariant::Primary, can_init).clicked() {
+                    self.trigger_ensure_temp_codex_login_box(ctx);
+                }
+                return;
+            }
             let action = match mode {
                 Login => "开始登录",
                 File => "选择文件并导入...",
                 Host | Box => "导入",
             };
             if !ui_btn_enabled(ui, action, BtnVariant::Primary, blocker.is_none()).clicked() {
+                if let Some((hint, color)) = login_hint {
+                    ui.colored_label(color, hint);
+                }
                 return;
             }
             let source = match mode {
@@ -5231,10 +5522,10 @@ impl BoxManagerApp {
             is_admin: self.is_admin,
             ini_read_error: self.ini_read_error.clone(),
             last_reload_error: self.last_reload_error.clone(),
-            active_login_box: self
-                .pending_vault_codex_login
-                .as_ref()
-                .map(|s| s.runner_box.clone()),
+            active_login_box: match self.pending_vault_codex_login.as_ref() {
+                Some(sandboxie::PendingCodexLogin::LegacyBorrowed(s)) => Some(s.runner_box.clone()),
+                _ => None,
+            },
             security_epoch: self.quota_security_epoch.clone(),
             expected_security_epoch: self.quota_security_epoch.load(Ordering::Acquire),
         };
@@ -7104,7 +7395,7 @@ mod ui_tests {
             chrome_profile: None,
             codex_auth_profile: None,
         });
-        app.login_ready_boxes.push("Work".into());
+        app.temp_login_box_status = sandboxie::TempCodexLoginBoxStatus::Ready;
         app.selected_box = Some("Work".into());
         app.import_codex_from_box = "Work".into();
         app.resolved_target_exes
@@ -7112,8 +7403,8 @@ mod ui_tests {
         app
     }
 
-    fn session() -> sandboxie::VaultCodexLoginSession {
-        sandboxie::VaultCodexLoginSession {
+    fn session() -> sandboxie::PendingCodexLogin {
+        sandboxie::PendingCodexLogin::LegacyBorrowed(sandboxie::VaultCodexLoginSession {
             runner_box: "WORK".into(),
             login_chrome_profile: None,
             box_user_dir: PathBuf::new(),
@@ -7122,7 +7413,19 @@ mod ui_tests {
             started_at: sandboxie::login_timestamp(),
             status_note: String::new(),
             isolation_failed: false,
-        }
+        })
+    }
+
+    fn temp_session() -> sandboxie::PendingCodexLogin {
+        sandboxie::PendingCodexLogin::Temporary(sandboxie::TempCodexLoginSession {
+            version: 2,
+            session_id: "1700000000-1234-abcd".into(),
+            started_at: sandboxie::login_timestamp(),
+            phase: sandboxie::TempLoginPhase::Waiting,
+            browser: sandboxie::CodexLoginBrowser::TemporaryChrome,
+            imported_profile_id: None,
+            status_note: String::new(),
+        })
     }
 
     #[test]
@@ -7136,8 +7439,13 @@ mod ui_tests {
         }
         assert!(app.add_account_blocker(Login).is_none());
         app.new_codex_profile_id.clear();
+        // Zero managed boxes or probe errors on working boxes MUST NOT block temp login!
+        let saved_boxes = app.sandboxes.clone();
+        app.sandboxes.clear();
+        assert!(app.add_account_blocker(Login).is_none());
+        app.sandboxes = saved_boxes;
         app.sandboxes[0].probe_error = Some("unknown".into());
-        assert!(app.add_account_blocker(Login).is_some());
+        assert!(app.add_account_blocker(Login).is_none());
         app.sandboxes[0].probe_error = None;
         app.login_state = LoginState::Invalid("invalid".into());
         assert!(app.add_account_blocker(Login).is_some());
@@ -7147,12 +7455,78 @@ mod ui_tests {
         assert!(app.add_account_blocker(Box).is_some());
         assert!(app.add_account_blocker(Host).is_none());
         assert!(app.add_account_blocker(File).is_none());
+        // Temporary pending login must NOT lock working box imports!
+        app.pending_vault_codex_login = Some(temp_session());
+        assert!(app.add_account_blocker(Login).is_some());
+        assert!(app.add_account_blocker(Box).is_none());
         app.pending_vault_codex_login = None;
         assert!(app.add_account_blocker(Box).is_none());
         app.pending_config_reload = true;
         for mode in [Login, Host, File, Box] {
             assert!(app.add_account_blocker(mode).is_some());
         }
+    }
+
+    #[test]
+    fn add_account_temp_login_box_status_controls_init_and_blocker() {
+        let mut app = app();
+        app.temp_login_box_status = sandboxie::TempCodexLoginBoxStatus::Missing;
+        assert!(app.can_init_temp_login_box());
+        assert!(app.add_account_blocker(AddAccountMode::Login).unwrap().contains("初始化"));
+
+        app.temp_login_box_status = sandboxie::TempCodexLoginBoxStatus::Outdated("stale".into());
+        assert!(app.can_init_temp_login_box());
+
+        app.temp_login_box_status =
+            sandboxie::TempCodexLoginBoxStatus::OwnershipConflict("冲突".into());
+        assert!(!app.can_init_temp_login_box());
+        assert!(app.add_account_blocker(AddAccountMode::Login).unwrap().contains("冲突"));
+
+        app.temp_login_box_status = sandboxie::TempCodexLoginBoxStatus::Ready;
+        assert!(!app.can_init_temp_login_box());
+        assert!(app.add_account_blocker(AddAccountMode::Login).is_none());
+    }
+
+    #[test]
+    fn cleanup_pending_banner_distinguishes_imported_vs_canceled() {
+        let mut app = app();
+        app.login_state = LoginState::Interrupted;
+
+        app.pending_vault_codex_login = Some(sandboxie::PendingCodexLogin::Temporary(
+            sandboxie::TempCodexLoginSession {
+                version: 2,
+                session_id: "1700000000-imp-1111".into(),
+                started_at: sandboxie::login_timestamp(),
+                phase: sandboxie::TempLoginPhase::CleanupPending,
+                browser: sandboxie::CodexLoginBrowser::TemporaryChrome,
+                imported_profile_id: Some("nice_leafier_6a_plus".into()),
+                status_note: String::new(),
+            },
+        ));
+        let rows = labels(&mut app, egui::vec2(960.0, 650.0));
+        assert!(
+            rows.iter()
+                .any(|(s, _, _)| s.contains("档案已入库，仍有临时目录待清理")),
+            "expected imported cleanup banner"
+        );
+
+        app.pending_vault_codex_login = Some(sandboxie::PendingCodexLogin::Temporary(
+            sandboxie::TempCodexLoginSession {
+                version: 2,
+                session_id: "1700000000-can-2222".into(),
+                started_at: sandboxie::login_timestamp(),
+                phase: sandboxie::TempLoginPhase::CleanupPending,
+                browser: sandboxie::CodexLoginBrowser::TemporaryChrome,
+                imported_profile_id: None,
+                status_note: String::new(),
+            },
+        ));
+        let rows = labels(&mut app, egui::vec2(960.0, 650.0));
+        assert!(
+            rows.iter()
+                .any(|(s, _, _)| s.contains("登录已取消，仍有临时目录待清理")),
+            "expected canceled cleanup banner"
+        );
     }
 
     #[test]
@@ -7447,7 +7821,10 @@ mod ui_tests {
         app.add_account_mode = Some(AddAccountMode::Login);
         app.tx
             .send(WorkerEvent::VaultCodexLoginStarted {
-                session: Box::new(session()),
+                session: Box::new(match temp_session() {
+                    sandboxie::PendingCodexLogin::Temporary(s) => s,
+                    _ => unreachable!(),
+                }),
             })
             .unwrap();
         app.drain_worker_events(&egui::Context::default());
@@ -7462,13 +7839,10 @@ mod ui_tests {
         ] {
             app.active_tab = tab;
             let rows = labels(&mut app, egui::vec2(960.0, 650.0));
-            assert!(rows.iter().any(|(s, _, _)| s == "取消并还原"));
+            assert!(rows.iter().any(|(s, _, _)| s == "取消并清理"));
             if tab == ActiveTab::Launch {
-                assert!(
-                    !rows
-                        .iter()
-                        .any(|(s, _, _)| matches!(s.as_str(), "应用" | "结束沙盒" | "更多 ▾" | "CLI"))
-                );
+                // Temporary login does not borrow or lock any user working sandbox.
+                assert!(rows.iter().any(|(s, _, _)| s == "CLI"));
             }
         }
     }
@@ -7685,7 +8059,7 @@ mod ui_tests {
                         managed: app.sandboxes.clone(),
                         unmanaged_names: vec![],
                     },
-                    login_ready_boxes: vec![],
+                    temp_login_box_status: sandboxie::TempCodexLoginBoxStatus::Ready,
                     chrome_profiles: vec![],
                     chrome_extensions: vec![],
                     chrome_external_ext_ids: vec![],
@@ -8737,7 +9111,7 @@ mod ui_tests {
                         managed: Vec::new(),
                         unmanaged_names: Vec::new(),
                     },
-                    login_ready_boxes: Vec::new(),
+                    temp_login_box_status: sandboxie::TempCodexLoginBoxStatus::Ready,
                     chrome_profiles: Vec::new(),
                     chrome_extensions: Vec::new(),
                     chrome_external_ext_ids: Vec::new(),

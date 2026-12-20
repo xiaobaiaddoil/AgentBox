@@ -18,3 +18,5 @@
 - [2026-12-17 - 本机 AI Agent 程序更新中心架构与安全边界](./notes/2026-12-17-agent-updater.md)：新增第四标签页「更新」与零新增第三方 crate 的原生 WinHTTP/BCrypt/WinTrust 更新引擎，确立 9 项内置目录、生效副本探测、精确冲突关闭、独立状态机互锁与自定义条目逐条容错约定。
 - [2026-12-17 - 更正全盘直通下的 Antigravity 状态保存](./notes/2026-12-17-sandbox-full-host-access.md)：保留文件通配隔离，精确匹配重命名所需的父目录，维持会话和锁目录共享。
 - [2026-12-19 - 各账号只读额度查询看板（Antigravity / Codex / Claude Code）](./notes/2026-12-19-account-quota-dashboard.md)：新增第 5 标签页「额度」与零新增依赖只读额度引擎，确立纯只读不刷新 OAuth、Google LLC 签名锁定、沙盒读前隔离预检、单协调线程与账号指纹失效约定。
+- [2026-12-20 - Codex 0.179.0 原子认证保存与精确 `NormalFilePath` 父目录（方案 D1）](./notes/2026-12-20-codex-atomic-auth-save.md)：将 Codex 父目录规则定为 `NormalFilePath=|<user_home>\.codex` 配合 `WriteFilePath=<user_home>\.codex\.auth-*`，记录 `.codex\.tmp` 隐式通配限制、`.auth-*` 仅删普通文件、借用登录盒排除已绑定档案空盒，以及不可把精确 `WriteFilePath=|<dir>` 泛化到所有应用。
+- [2026-12-20 - Codex 独立临时登录沙盒架构（`AgentBox_CodexLogin`）](./notes/2026-12-20-codex-temporary-login-box.md)：新增账号彻底解耦工作沙盒与现有 Chrome Profile 绑定，采用持久最小隔离配置段 + 每次销毁物理容器 + 受控宿主机 OAuth URL 转发（默认独立无痕窗口）+ V2 Pending（保留 V1 兼容恢复与日常工作盒 D1）。

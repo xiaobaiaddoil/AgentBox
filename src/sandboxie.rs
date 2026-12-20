@@ -345,6 +345,87 @@ pub struct SyncResult {
     pub reload_error: Option<String>,
 }
 
+pub const CODEX_LOGIN_BOX: &str = "AgentBox_CodexLogin";
+pub const CODEX_LOGIN_RULE_VERSION: u32 = 1;
+const CODEX_LOGIN_OWNER_MARKER: &str = "# AgentBox managed internal Codex login box";
+const CODEX_LOGIN_OWNER_ROLE: &str = "codex-login-v1";
+const SANDBOX_CODEX_LOGIN_SESSION_VAL: &str = "CodexLoginSessionId";
+const OAUTH_REQUEST_REL_DIR: &str = r".codex\.agentbox-login";
+const OAUTH_REQUEST_FILE_NAME: &str = "oauth-request.json";
+const MAX_OAUTH_REQUEST_BYTES: u64 = 16_384;
+const MAX_CODEX_OAUTH_URL_LEN: usize = 8192;
+
+pub fn is_internal_codex_login_box(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(CODEX_LOGIN_BOX)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CodexLoginBoxOwner {
+    pub version: u32,
+    pub role: String,
+    pub box_name: String,
+    pub sandbox_root: String,
+    pub box_root: String,
+    pub rule_version: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TempCodexLoginBoxStatus {
+    Ready,
+    Missing,
+    Outdated(String),
+    OwnershipConflict(String),
+    Unsafe(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "mode", content = "profile", rename_all = "camelCase")]
+pub enum CodexLoginBrowser {
+    #[default]
+    TemporaryChrome,
+    SystemDefault,
+    ChromeProfile(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TempLoginPhase {
+    Preparing,
+    Waiting,
+    Importing,
+    Imported,
+    CleanupPending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TempCodexLoginSession {
+    pub version: u32,
+    pub session_id: String,
+    pub started_at: u64,
+    pub phase: TempLoginPhase,
+    pub browser: CodexLoginBrowser,
+    pub imported_profile_id: Option<String>,
+    #[serde(skip)]
+    pub status_note: String,
+}
+
+pub type LegacyVaultCodexLoginSession = VaultCodexLoginSession;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingCodexLogin {
+    Temporary(TempCodexLoginSession),
+    LegacyBorrowed(LegacyVaultCodexLoginSession),
+}
+
+impl PendingCodexLogin {
+    pub fn session_key(&self) -> String {
+        match self {
+            PendingCodexLogin::Temporary(s) => format!("v2:{}", s.session_id),
+            PendingCodexLogin::LegacyBorrowed(s) => format!("v1:{}:{}", s.runner_box, s.started_at),
+        }
+    }
+}
+
 pub fn is_valid_box_name(name: &str) -> bool {
     let len = name.len();
     (2..=32).contains(&len)
@@ -373,6 +454,11 @@ pub fn validate_box_name_for_manage(name: &str) -> Result<(), String> {
     if is_system_section(trimmed) {
         return Err(format!(
             "名称 [{trimmed}] 为 Sandboxie 系统保留段名，不能用于新建或重命名托管沙盒。"
+        ));
+    }
+    if is_internal_codex_login_box(trimmed) {
+        return Err(format!(
+            "名称 [{trimmed}] 为 AgentBox 内部临时登录沙盒保留名，不能用于新建、纳管或重命名托管沙盒。"
         ));
     }
     Ok(())
@@ -568,6 +654,10 @@ fn antigravity_state_parent(user_home: &str) -> String {
     format!(r"|{user_home}\.gemini\antigravity")
 }
 
+fn codex_state_parent(user_home: &str) -> String {
+    format!(r"|{user_home}\.codex")
+}
+
 pub fn required_write_paths(cfg: &AppConfig) -> Vec<String> {
     let u = cfg.user_home.trim().trim_end_matches('\\');
     let home_safe = !u.is_empty() && !u.chars().any(|c| c.is_control());
@@ -601,6 +691,19 @@ pub fn required_write_paths(cfg: &AppConfig) -> Vec<String> {
     list
 }
 
+pub fn required_normal_paths(cfg: &AppConfig) -> Vec<String> {
+    let u = cfg.user_home.trim().trim_end_matches('\\');
+    let home_safe = !u.is_empty() && !u.chars().any(|c| c.is_control());
+    let mut list = Vec::new();
+    if home_safe && enabled_presets(cfg).iter().any(|p| p.id == "codex") {
+        let parent = codex_state_parent(u);
+        if is_safe_ini_line(&parent) {
+            list.push(parent);
+        }
+    }
+    list
+}
+
 pub fn required_linger_processes(cfg: &AppConfig) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -618,9 +721,11 @@ fn conflicting_rule_keys(
     req_open: &[String],
     req_write: &[String],
     req_read: &[String],
+    req_normal: &[String],
 ) -> HashSet<String> {
-    let mut keys =
-        HashSet::with_capacity(req_open.len() + req_write.len() * 2 + req_read.len() * 3);
+    let mut keys = HashSet::with_capacity(
+        req_open.len() + req_write.len() * 2 + req_read.len() * 3 + req_normal.len() * 7,
+    );
     for p in req_open {
         keys.insert(normalize_rule_key(&format!("WriteFilePath={p}")));
     }
@@ -639,6 +744,17 @@ fn conflicting_rule_keys(
         keys.insert(normalize_rule_key(&format!("OpenFilePath={p}")));
         keys.insert(normalize_rule_key(&format!("OpenPipePath={p}")));
         keys.insert(normalize_rule_key(&format!("WriteFilePath={p}")));
+    }
+    for p in req_normal {
+        keys.insert(normalize_rule_key(&format!("WriteFilePath={p}")));
+        keys.insert(normalize_rule_key(&format!("OpenFilePath={p}")));
+        keys.insert(normalize_rule_key(&format!("OpenPipePath={p}")));
+        keys.insert(normalize_rule_key(&format!("ReadFilePath={p}")));
+        if let Some(base) = p.strip_prefix('|') {
+            keys.insert(normalize_rule_key(&format!("OpenFilePath={base}")));
+            keys.insert(normalize_rule_key(&format!("OpenPipePath={base}")));
+            keys.insert(normalize_rule_key(&format!("ReadFilePath={base}")));
+        }
     }
     keys
 }
@@ -945,6 +1061,23 @@ fn collect_sandbox_root_closed_rules_with_status(
                         }
                         let concrete =
                             normalize_windows_dir_path(&expand_file_root_vars(cfg, raw_val, Some(&sec)));
+                        // Skip the internal temp login box's own FileRootPath when it already sits
+                        // directly under the already-closed global or configured sandbox root.
+                        if is_internal_codex_login_box(&sec)
+                            && !concrete.is_empty()
+                            && !concrete.contains('%')
+                        {
+                            let concrete_norm = norm_cmp_path_str(&concrete);
+                            let expected_under_global = extract_global_sandbox_root_dir(cfg, lines)
+                                .map(|r| norm_cmp_path_str(&PathBuf::from(r).join(CODEX_LOGIN_BOX).to_string_lossy()));
+                            let expected_under_cfg = (!cfg.sandbox_root_dir.trim().is_empty())
+                                .then(|| norm_cmp_path_str(&PathBuf::from(cfg.sandbox_root_dir.trim()).join(CODEX_LOGIN_BOX).to_string_lossy()));
+                            if expected_under_global.as_deref() == Some(concrete_norm.as_str())
+                                || expected_under_cfg.as_deref() == Some(concrete_norm.as_str())
+                            {
+                                continue;
+                            }
+                        }
                         if !concrete.is_empty() && !concrete.contains('%') {
                             push_root(&concrete);
                         } else {
@@ -997,11 +1130,13 @@ fn required_closed_paths_with_ini(cfg: &AppConfig, ini_lines: Option<&[String]>)
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn stale_managed_rule_keys(
     cfg: &AppConfig,
     req_open: &[String],
     req_write: &[String],
     req_read: &[String],
+    req_normal: &[String],
     req_closed: &[String],
     req_linger: &[String],
 ) -> HashSet<String> {
@@ -1014,6 +1149,7 @@ fn stale_managed_rule_keys(
         req_policy,
         req_write,
         req_read,
+        req_normal,
         req_closed,
         req_linger,
     )
@@ -1027,6 +1163,7 @@ fn stale_managed_rule_keys_with_ini(
     req_policy: &[&str],
     req_write: &[String],
     req_read: &[String],
+    req_normal: &[String],
     req_closed: &[String],
     req_linger: &[String],
 ) -> HashSet<String> {
@@ -1045,6 +1182,9 @@ fn stale_managed_rule_keys_with_ini(
     }
     for p in req_read {
         active_keys.insert(normalize_rule_key(&format!("ReadFilePath={p}")));
+    }
+    for p in req_normal {
+        active_keys.insert(normalize_rule_key(&format!("NormalFilePath={p}")));
     }
     for p in req_closed {
         active_keys.insert(normalize_rule_key(&format!("ClosedFilePath={p}")));
@@ -1085,6 +1225,8 @@ fn stale_managed_rule_keys_with_ini(
     let u = cfg.user_home.trim().trim_end_matches('\\');
     if !u.is_empty() {
         insert_if_inactive(format!("WriteFilePath={}", antigravity_state_parent(u)));
+        insert_if_inactive(format!("WriteFilePath={}", codex_state_parent(u)));
+        insert_if_inactive(format!("NormalFilePath={}", codex_state_parent(u)));
     }
     let enabled_ids: HashSet<&str> = enabled_presets(cfg).into_iter().map(|p| p.id).collect();
     for preset in BUILTIN_PRESETS {
@@ -1231,7 +1373,11 @@ pub fn write_ini_lines_atomic(ini_path: &Path, lines: &[String]) -> Result<(), S
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("写入临时 INI 失败 ({}): {e}", tmp_path.display()));
     }
-    let _ = f.sync_all();
+    if let Err(e) = f.sync_all() {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("刷新临时文件到磁盘失败: {e}"));
+    }
     drop(f);
 
     if let Err(e) = winapi::atomic_replace_file(&tmp_path, ini_path) {
@@ -1360,7 +1506,10 @@ fn collect_all_non_system_sections(lines: &[String]) -> Vec<String> {
 
 pub fn ensure_managed_boxes_migrated(cfg: &mut AppConfig, cfg_path: &Path, lines: &[String]) {
     if cfg.managed_boxes.is_none() {
-        let existing = collect_all_non_system_sections(lines);
+        let existing: Vec<String> = collect_all_non_system_sections(lines)
+            .into_iter()
+            .filter(|sec| !is_internal_codex_login_box(sec))
+            .collect();
         cfg.managed_boxes = Some(existing);
         if cfg.load_error.is_none() {
             let _ = cfg.save(cfg_path);
@@ -1508,6 +1657,14 @@ pub fn process_owners(cfg: &AppConfig, pids: &[u32]) -> Result<Vec<ProcessOwner>
     // DefaultBox is excluded from management but may still own a process.
     if lines.iter().any(|s| s.trim().eq_ignore_ascii_case("[DefaultBox]")) {
         names.push("DefaultBox".into());
+    }
+    // Internal temp login box is hidden from managed UI lists, but its PIDs must never look like Host.
+    if lines
+        .iter()
+        .any(|s| s.trim().eq_ignore_ascii_case(&format!("[{CODEX_LOGIN_BOX}]")))
+        && !names.iter().any(|n| is_internal_codex_login_box(n))
+    {
+        names.push(CODEX_LOGIN_BOX.into());
     }
     let boxes: Vec<_> = names.into_iter().map(|name| {
         let probe = probe_box_pids(cfg, &name);
@@ -2220,6 +2377,9 @@ pub fn check_preset_auth_isolation_error(
         .iter()
         .map(|p| format!("WriteFilePath={p}"))
         .collect();
+    if is_codex {
+        required.push(format!("NormalFilePath={}", codex_state_parent(u)));
+    }
     required.push(format!("ClosedFilePath={AGENTBOX_LOCAL_DATA_CLOSED_RULE}"));
 
     let (closed_roots, unsafe_roots) =
@@ -2264,6 +2424,10 @@ pub fn check_preset_auth_isolation_error(
         }
     }
 
+    let codex_parent_norm = format!(r"|{u_norm}\.codex");
+    let expected_codex_normal_key =
+        normalize_rule_key(&format!("NormalFilePath={}", codex_state_parent(u)));
+
     for sec in collect_inherited_sections(&lines, &["GlobalSettings", box_name]) {
         for (s_start, s_end) in find_all_section_bounds(&lines, &sec) {
             for l in &lines[s_start + 1..s_end] {
@@ -2272,6 +2436,15 @@ pub fn check_preset_auth_isolation_error(
                     let key_trimmed = key.trim();
                     let key = key_trimmed.to_ascii_lowercase();
                     let value = rest.trim();
+                    if is_codex
+                        && key == "writefilepath"
+                        && expand_sandboxie_path_for_check(rest, &u_norm).trim_end_matches('\\')
+                            == codex_parent_norm
+                    {
+                        return Some(format!(
+                            "安全保护：[{sec}] 中的 {key_trimmed} 规则（{trimmed_line}）与 {label} 隔离冲突（残留精确 Write 父目录规则会在经典模式下压过 NormalFilePath），已中止操作。请移除冲突规则。{sync}"
+                        ));
+                    }
                     if (key == "template" && value.eq_ignore_ascii_case("OpenProtectedStorage"))
                         || (matches!(key.as_str(), "nosecurityisolation" | "openprotectedstorage")
                             && is_truthy_ini_val(value))
@@ -2319,12 +2492,19 @@ pub fn check_preset_auth_isolation_error(
                         {
                             continue;
                         }
+                        if is_codex
+                            && sec.eq_ignore_ascii_case(box_name)
+                            && normalize_rule_key(trimmed_line) == expected_codex_normal_key
+                        {
+                            continue;
+                        }
                         if drive_root
                             || path.starts_with(r"\device\harddisk")
                             || has_unexpanded_env_var(&path)
                             || protected
                                 .iter()
                                 .any(|target| overlaps_isolated_path(&path, target))
+                            || (is_codex && path.trim_end_matches('\\') == codex_parent_norm)
                             || (is_codex && open_file_path_conflicts_with_gpt_auth(&path, &u_norm))
                         {
                             return Some(format!(
@@ -2403,9 +2583,10 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
     let req_policy = required_full_host_policy_rules();
     let req_write = required_write_paths(cfg);
     let req_read = required_read_paths(cfg);
+    let req_normal = required_normal_paths(cfg);
     let req_closed = required_closed_paths_with_ini(cfg, Some(&lines));
     let req_linger = required_linger_processes(cfg);
-    let conflict_keys = conflicting_rule_keys(&req_open, &req_write, &req_read);
+    let conflict_keys = conflicting_rule_keys(&req_open, &req_write, &req_read, &req_normal);
     let stale_keys = stale_managed_rule_keys_with_ini(
         cfg,
         &req_open,
@@ -2413,6 +2594,7 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
         req_policy,
         &req_write,
         &req_read,
+        &req_normal,
         &req_closed,
         &req_linger,
     );
@@ -2421,8 +2603,12 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
     let mut managed = Vec::new();
     let mut unmanaged_names = Vec::new();
 
+    let hide_internal_login_box = is_owned_codex_login_box(cfg, &lines);
     for name in section_order {
         if is_system_section(&name) {
+            continue;
+        }
+        if hide_internal_login_box && is_internal_codex_login_box(&name) {
             continue;
         }
         let is_managed = match &cfg.managed_boxes {
@@ -2486,6 +2672,11 @@ pub fn get_sandbox_snapshot(cfg: &AppConfig) -> SandboxSnapshot {
         }
         for p in &req_read {
             if !norm_set.contains(&normalize_rule_key(&format!("ReadFilePath={p}"))) {
+                missing_count += 1;
+            }
+        }
+        for p in &req_normal {
+            if !norm_set.contains(&normalize_rule_key(&format!("NormalFilePath={p}"))) {
                 missing_count += 1;
             }
         }
@@ -3233,9 +3424,10 @@ fn apply_sync_rules_in_memory(
     let req_policy = required_full_host_policy_rules();
     let req_write = required_write_paths(cfg);
     let req_read = required_read_paths(cfg);
+    let req_normal = required_normal_paths(cfg);
     let req_closed = required_closed_paths_with_ini(cfg, Some(lines));
     let req_linger = required_linger_processes(cfg);
-    let conflict_keys = conflicting_rule_keys(&req_open, &req_write, &req_read);
+    let conflict_keys = conflicting_rule_keys(&req_open, &req_write, &req_read, &req_normal);
     let stale_keys = stale_managed_rule_keys_with_ini(
         cfg,
         &req_open,
@@ -3243,6 +3435,7 @@ fn apply_sync_rules_in_memory(
         req_policy,
         &req_write,
         &req_read,
+        &req_normal,
         &req_closed,
         &req_linger,
     );
@@ -3263,6 +3456,9 @@ fn apply_sync_rules_in_memory(
     }
     for p in &req_read {
         req_entries.push(format!("ReadFilePath={p}"));
+    }
+    for p in &req_normal {
+        req_entries.push(format!("NormalFilePath={p}"));
     }
     for p in &req_closed {
         req_entries.push(format!("ClosedFilePath={p}"));
@@ -3409,11 +3605,39 @@ pub(crate) fn sync_all_sandboxes_with_ops(
 
     let managed_names: Vec<String> = collect_all_non_system_sections(&lines)
         .into_iter()
-        .filter(|sec| cfg.is_box_managed(sec))
+        .filter(|sec| !is_internal_codex_login_box(sec) && cfg.is_box_managed(sec))
         .collect();
 
     apply_sync_rules_in_memory(&mut lines, cfg, &managed_names);
+
+    let mut owner_to_write: Option<CodexLoginBoxOwner> = None;
+    let mut remove_owner_after_write = false;
+    if cfg.is_agent_enabled("codex") {
+        let cur_status = inspect_temp_codex_login_box(cfg, Some(&lines));
+        if !matches!(cur_status, TempCodexLoginBoxStatus::OwnershipConflict(_)) {
+            if let Ok((spec_lines, owner)) = build_temp_codex_login_section_and_owner(cfg, &lines) {
+                replace_temp_codex_login_section_in_lines(&mut lines, &spec_lines);
+                owner_to_write = Some(owner);
+            }
+        }
+    } else if is_owned_codex_login_box(cfg, &lines)
+        && matches!(load_pending_login(cfg), Ok(None))
+    {
+        if let Ok((_, box_root)) = resolve_expected_temp_login_box_root(cfg, &lines) {
+            if clear_temp_codex_login_box_with_ops(cfg, Some(&lines), &box_root, ops).is_ok() {
+                remove_all_sections_by_name(&mut lines, CODEX_LOGIN_BOX);
+                remove_box_from_grouping(&mut lines, CODEX_LOGIN_BOX);
+                remove_owner_after_write = true;
+            }
+        }
+    }
+
     write_ini_lines_atomic(&ini_path, &lines)?;
+    if let Some(ref owner) = owner_to_write {
+        let _ = write_codex_login_owner_record(cfg, owner);
+    } else if remove_owner_after_write {
+        let _ = fs::remove_file(cfg.codex_login_owner_path());
+    }
 
     if !cfg.removed_project_dirs.is_empty()
         || !cfg.removed_conflict_dll_dirs.is_empty()
@@ -3482,6 +3706,10 @@ pub(crate) fn update_existing_sandbox_with_ops(
 
     let mut lines = read_ini_lines_auto(&ini_path)?;
     ensure_managed_boxes_migrated(cfg, cfg_path, &lines);
+
+    if is_internal_codex_login_box(target_box) {
+        return Err("内部临时登录沙盒由 AgentBox 自动维护，不能通过常规管理入口编辑或重命名。".to_string());
+    }
 
     let (start_idx, end_idx) = find_section_bounds(&lines, target_box)
         .ok_or_else(|| format!("未找到沙箱 [{target_box}]"))?;
@@ -3729,6 +3957,9 @@ pub(crate) fn remove_existing_sandbox_with_ops(
     ops: &dyn BoxRuntimeOps,
 ) -> Result<Option<String>, String> {
     let target_box = target_box.trim();
+    if is_internal_codex_login_box(target_box) {
+        return Err("内部临时登录沙盒由 AgentBox 自动维护，不能通过常规管理入口删除。".to_string());
+    }
     validate_box_name_for_manage(target_box)?;
 
     let ini_path = cfg.ini_path();
@@ -4339,6 +4570,64 @@ fn safe_remove_sandbox_path(box_user: &Path, target: &Path, label: &str, notes: 
     }
 }
 
+fn clean_codex_auth_temp_files(user_root: &Path, notes: &mut Vec<String>) {
+    let codex_dir = user_root.join(".codex");
+    match path_has_reparse_point_between(user_root, &codex_dir) {
+        Ok(true) => {
+            notes.push("安全拦截：.codex 或其上级目录含符号链接/Junction，已跳过 .auth-* 清理".to_string());
+            return;
+        }
+        Err(e) => {
+            notes.push(e);
+            return;
+        }
+        Ok(false) => {}
+    }
+    let entries = match fs::read_dir(&codex_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            notes.push(format!("枚举 .codex 目录失败: {e}"));
+            return;
+        }
+    };
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                notes.push(format!("读取 .codex 目录项失败: {e}"));
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.to_ascii_lowercase().starts_with(".auth-") {
+            continue;
+        }
+        let target = entry.path();
+        let label = format!(r".codex\{name}");
+        match fs::symlink_metadata(&target) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                notes.push(format!("读取 {label} 元数据失败: {e}"));
+                continue;
+            }
+            Ok(meta) => {
+                if is_reparse_point_or_symlink(&meta) {
+                    notes.push(format!("安全拦截：{label} 为重解析点，已跳过清理"));
+                    continue;
+                }
+                if meta.is_file() {
+                    if let Err(e) = fs::remove_file(&target)
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        notes.push(format!("删除 {label} 失败: {e}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Cleans OpenAI GPT / Codex Desktop & CLI account auth and per-instance runtime state strictly under
 /// `user_root` (either `<box_data_dir>\user\current` in offline tests or `%USERPROFILE%` strictly inside
 /// an active Sandboxie sandbox so SbieDrv writes native deletion tombstones blocking host account bleed).
@@ -4370,6 +4659,8 @@ pub fn clean_sandbox_gpt_auth_files(user_root: &Path) -> Vec<String> {
         let p = user_root.join(rel);
         safe_remove_sandbox_path(user_root, &p, rel, &mut notes);
     }
+
+    clean_codex_auth_temp_files(user_root, &mut notes);
 
     let desktop_state_dirs = [
         r"AppData\Roaming\Codex",
@@ -4571,7 +4862,11 @@ fn write_file_atomic_checked(
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("写入临时文件失败: {e}"));
     }
-    let _ = f.sync_all();
+    if let Err(e) = f.sync_all() {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("刷新临时文件到磁盘失败: {e}"));
+    }
     drop(f);
     if let Err(e) = winapi::atomic_replace_file(&tmp_path, target_path) {
         let _ = fs::remove_file(&tmp_path);
@@ -4899,13 +5194,23 @@ fn box_has_codex_auth_write_isolation_rule(cfg: &AppConfig, box_name: &str) -> b
     let Ok(lines) = read_ini_lines_auto(&cfg.ini_path()) else {
         return false;
     };
-    let Some((b_start, b_end)) = find_section_bounds(&lines, box_name) else {
+    let bounds = find_all_section_bounds(&lines, box_name);
+    if bounds.is_empty() {
         return false;
-    };
-    let target_key = normalize_rule_key(&format!(r"WriteFilePath={u}\.codex\auth.json"));
-    lines[b_start + 1..b_end]
-        .iter()
-        .any(|l| normalize_rule_key(l) == target_key)
+    }
+    let required_keys = [
+        normalize_rule_key(&format!(r"WriteFilePath={u}\.codex\auth.json")),
+        normalize_rule_key(&format!(r"WriteFilePath={u}\.codex\.auth-*")),
+        normalize_rule_key(&format!("NormalFilePath={}", codex_state_parent(u))),
+    ];
+    let forbidden_key = normalize_rule_key(&format!("WriteFilePath={}", codex_state_parent(u)));
+    let mut box_keys: HashSet<String> = HashSet::new();
+    for (b_start, b_end) in bounds {
+        for l in &lines[b_start + 1..b_end] {
+            box_keys.insert(normalize_rule_key(l));
+        }
+    }
+    required_keys.iter().all(|k| box_keys.contains(k)) && !box_keys.contains(&forbidden_key)
 }
 
 /// Before injecting `profile_id` into a sandbox or host, scan other managed sandboxes and host
@@ -5519,6 +5824,7 @@ pub fn build_powershell_encoded_command(
     encode_base64(&utf16le)
 }
 
+#[cfg(test)]
 pub fn build_powershell_codex_login_command(
     box_name: &str,
     workdir: &Path,
@@ -6002,7 +6308,7 @@ pub fn launch_target_in_box(
     Ok((msg, false))
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VaultCodexLoginSession {
     pub runner_box: String,
     pub login_chrome_profile: Option<String>,
@@ -6023,8 +6329,1202 @@ pub fn login_timestamp() -> u64 {
         .as_secs()
 }
 
+fn remove_all_sections_by_name(lines: &mut Vec<String>, section: &str) {
+    let mut bounds = find_all_section_bounds(lines, section);
+    bounds.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+    for (start, end) in bounds {
+        lines.drain(start..end);
+    }
+}
+
+fn replace_temp_codex_login_section_in_lines(lines: &mut Vec<String>, spec_lines: &[String]) {
+    remove_all_sections_by_name(lines, CODEX_LOGIN_BOX);
+    remove_box_from_grouping(lines, CODEX_LOGIN_BOX);
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    if !lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines.extend(spec_lines.iter().cloned());
+    lines.push(String::new());
+}
+
+fn resolve_expected_temp_login_box_root(
+    cfg: &AppConfig,
+    ini_lines: &[String],
+) -> Result<(String, PathBuf), String> {
+    let u = cfg.user_home.trim().trim_end_matches('\\');
+    if u.is_empty() || u.chars().any(|c| c.is_control()) {
+        return Err("用户目录 (user_home) 为空或含非法字符，无法解析临时登录沙盒路径。".into());
+    }
+    let root_raw = extract_global_sandbox_root_dir(cfg, ini_lines)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| cfg.sandbox_root_dir.trim().to_string());
+    let root_norm = normalize_windows_dir_path(&root_raw);
+    if root_norm.is_empty() || !is_safe_closed_sandbox_root(&root_norm, cfg) {
+        return Err(format!(
+            "安全保护：沙盒根目录 ({root_raw}) 无法安全使用（可能为空、盘符根或与用户/系统目录重合）。"
+        ));
+    }
+    let box_root = PathBuf::from(&root_norm).join(CODEX_LOGIN_BOX);
+    Ok((root_norm, box_root))
+}
+
+fn read_codex_login_owner_record(cfg: &AppConfig) -> Option<CodexLoginBoxOwner> {
+    let path = cfg.codex_login_owner_path();
+    if path_has_any_reparse_point_from_root(&path) {
+        return None;
+    }
+    let raw = fs::read(&path).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn write_codex_login_owner_record(
+    cfg: &AppConfig,
+    owner: &CodexLoginBoxOwner,
+) -> Result<(), String> {
+    let home = Path::new(cfg.user_home.trim());
+    let bytes = serde_json::to_vec_pretty(owner)
+        .map_err(|e| format!("序列化临时登录沙盒所有权记录失败: {e}"))?;
+    write_file_atomic_checked(home, &cfg.codex_login_owner_path(), &bytes)
+}
+
+fn is_owned_codex_login_box(cfg: &AppConfig, lines: &[String]) -> bool {
+    if cfg
+        .managed_boxes
+        .as_deref()
+        .is_some_and(|list| list.iter().any(|b| is_internal_codex_login_box(b)))
+        || cfg.get_box_chrome_profile(CODEX_LOGIN_BOX).is_some()
+        || cfg.get_box_codex_auth_profile(CODEX_LOGIN_BOX).is_some()
+    {
+        return false;
+    }
+    let bounds = find_all_section_bounds(lines, CODEX_LOGIN_BOX);
+    if bounds.len() != 1 {
+        return false;
+    }
+    let (start, end) = bounds[0];
+    let has_marker = lines[start + 1..end]
+        .iter()
+        .any(|l| l.trim().eq_ignore_ascii_case(CODEX_LOGIN_OWNER_MARKER));
+    if !has_marker {
+        return false;
+    }
+    let Ok((expected_root, expected_box_root)) = resolve_expected_temp_login_box_root(cfg, lines)
+    else {
+        return false;
+    };
+    let Some(owner) = read_codex_login_owner_record(cfg) else {
+        return false;
+    };
+    owner.version == 1
+        && owner.role == CODEX_LOGIN_OWNER_ROLE
+        && owner.box_name.eq_ignore_ascii_case(CODEX_LOGIN_BOX)
+        && owner.rule_version >= 1
+        && norm_cmp_path_str(&owner.sandbox_root) == norm_cmp_path_str(&expected_root)
+        && norm_cmp_path_str(&owner.box_root)
+            == norm_cmp_path_str(&expected_box_root.to_string_lossy())
+        && !path_has_any_reparse_point_from_root(&expected_box_root)
+}
+
+fn build_temp_codex_login_section_and_owner(
+    cfg: &AppConfig,
+    ini_lines: &[String],
+) -> Result<(Vec<String>, CodexLoginBoxOwner), String> {
+    let u = cfg.user_home.trim().trim_end_matches('\\');
+    if u.is_empty() || u.chars().any(|c| c.is_control()) {
+        return Err("用户目录 (user_home) 为空或含非法字符。".into());
+    }
+    let (sandbox_root, box_root) = resolve_expected_temp_login_box_root(cfg, ini_lines)?;
+    let (closed_roots, unsafe_roots) =
+        collect_sandbox_root_closed_rules_with_status(cfg, Some(ini_lines));
+    if !unsafe_roots.is_empty() {
+        return Err(format!(
+            "安全保护：沙盒目录 ({}) 无法安全封闭，已拒绝创建临时登录沙盒。",
+            unsafe_roots.join("、")
+        ));
+    }
+    let box_root_str = box_root.to_string_lossy().into_owned();
+    if !is_safe_ini_line(&box_root_str) {
+        return Err("临时登录沙盒目录包含非法字符。".into());
+    }
+    let mut lines = vec![
+        format!("[{CODEX_LOGIN_BOX}]"),
+        CODEX_LOGIN_OWNER_MARKER.to_string(),
+        "Enabled=y".to_string(),
+        "ConfigLevel=10".to_string(),
+        "BoxNameTitle=y".to_string(),
+        format!("FileRootPath={box_root_str}"),
+        "SeparateUserFolders=y".to_string(),
+        "UseFileDeleteV2=y".to_string(),
+        "UseRegDeleteV2=y".to_string(),
+        "AutoRecover=n".to_string(),
+        "AutoDelete=n".to_string(),
+        "OriginalToken=n".to_string(),
+        "DontOpenForBoxed=y".to_string(),
+        "BlockNetworkFiles=y".to_string(),
+        format!(r"WriteFilePath={u}\.codex"),
+    ];
+    for p in CREDENTIAL_PATHS {
+        lines.push(format!("WriteFilePath={p}"));
+    }
+    for p in [
+        r"%AppData%\Codex",
+        r"%AppData%\ChatGPT",
+        r"%AppData%\OpenAI",
+        r"%LocalAppData%\OpenAI\Codex",
+        r"%LocalAppData%\Packages\OpenAI.*",
+    ] {
+        lines.push(format!("WriteFilePath={p}"));
+    }
+    let mut seen_closed = HashSet::new();
+    let mut push_closed = |rule: &str| {
+        if is_safe_ini_line(rule) && seen_closed.insert(rule.to_ascii_lowercase()) {
+            lines.push(format!("ClosedFilePath={rule}"));
+        }
+    };
+    push_closed(AGENTBOX_LOCAL_DATA_CLOSED_RULE);
+    for rule in &closed_roots {
+        push_closed(rule);
+    }
+    for dir in crate::config::detect_mactype_dll_dirs() {
+        if let Some(rule) = normalize_closed_dll_rule(&dir) {
+            push_closed(&rule);
+        }
+    }
+    if let Some(ini_read) = managed_sandboxie_ini_read_path(cfg) {
+        if is_safe_ini_line(&ini_read) {
+            lines.push(format!("ReadFilePath={ini_read}"));
+        }
+    }
+    if let Some(cfg_read) = managed_agentbox_config_read_path(cfg) {
+        if is_safe_ini_line(&cfg_read) {
+            lines.push(format!("ReadFilePath={cfg_read}"));
+        }
+    }
+    let owner = CodexLoginBoxOwner {
+        version: 1,
+        role: CODEX_LOGIN_OWNER_ROLE.to_string(),
+        box_name: CODEX_LOGIN_BOX.to_string(),
+        sandbox_root,
+        box_root: box_root_str,
+        rule_version: CODEX_LOGIN_RULE_VERSION,
+    };
+    Ok((lines, owner))
+}
+
+#[cfg(test)]
+pub(crate) fn build_temp_codex_login_section_lines(
+    cfg: &AppConfig,
+    ini_lines: &[String],
+) -> Result<Vec<String>, String> {
+    build_temp_codex_login_section_and_owner(cfg, ini_lines).map(|(l, _)| l)
+}
+
+fn collect_inherited_sections_with_source(
+    ini_lines: &[String],
+    tpl_lines: &[String],
+    seed_sections: &[&str],
+) -> Vec<(String, bool)> {
+    // Returns `(section_name, from_official_templates_ini)`
+    let mut out = Vec::new();
+    let mut seen_sec: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = Vec::new();
+    let mut visited_tpl: HashSet<String> = HashSet::new();
+
+    let mut push_from = |src: &[String], from_tpl: bool, name: &str, out: &mut Vec<(String, bool)>, queue: &mut Vec<String>| {
+        if find_section_bounds(src, name).is_some()
+            && seen_sec.insert(format!("{from_tpl}:{}", name.to_ascii_lowercase()))
+        {
+            out.push((name.to_string(), from_tpl));
+            for tpl in section_referenced_templates(src, name) {
+                queue.push(tpl);
+            }
+        }
+    };
+
+    push_from(ini_lines, false, "TemplateSettings", &mut out, &mut queue);
+    push_from(tpl_lines, true, "DefaultTemplates", &mut out, &mut queue);
+    for &sec in seed_sections {
+        push_from(ini_lines, false, sec, &mut out, &mut queue);
+    }
+
+    while let Some(tpl) = queue.pop() {
+        let key = tpl.to_ascii_lowercase();
+        if !visited_tpl.insert(key) {
+            continue;
+        }
+        let candidates = [
+            format!("Template_{tpl}"),
+            format!("Template_Local_{tpl}"),
+            tpl.clone(),
+        ];
+        for cand in &candidates {
+            push_from(ini_lines, false, cand, &mut out, &mut queue);
+            if !tpl_lines.is_empty() {
+                push_from(tpl_lines, true, cand, &mut out, &mut queue);
+            }
+        }
+    }
+    out
+}
+
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn ipc_rule_matches_protected_storage(raw_rule: &str) -> bool {
+    let target = r"\rpc control\protected_storage";
+    let norm = raw_rule
+        .trim()
+        .trim_start_matches('|')
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    if norm.contains('*') || norm.contains('?') {
+        let trimmed_star = norm.trim_end_matches('*').trim_end_matches('\\');
+        wildcard_matches(&norm, target)
+            || (!trimmed_star.is_empty()
+                && !trimmed_star.contains(['*', '?'])
+                && is_same_or_ancestor_norm(trimmed_star, target))
+    } else {
+        overlaps_isolated_path(&norm, target)
+    }
+}
+
+fn normalize_temp_login_key_path(raw_val: &str, u_norm: &str) -> Option<String> {
+    let mut path = normalize_openkey_path_for_check(raw_val, u_norm)?;
+    if let Some(rest) = path.strip_prefix(r"hkcr\") {
+        path = format!(r"hkcu\software\classes\{rest}");
+    } else if path == "hkcr" {
+        path = r"hkcu\software\classes".to_string();
+    } else if let Some(rest) = path.strip_prefix(r"hklm\software\classes\") {
+        path = format!(r"hkcu\software\classes\{rest}");
+    } else if path == r"hklm\software\classes" {
+        path = r"hkcu\software\classes".to_string();
+    }
+    Some(path)
+}
+
+pub fn check_temp_codex_login_box_isolation_error(
+    cfg: &AppConfig,
+    lines: &[String],
+) -> Option<String> {
+    let u = cfg.user_home.trim().trim_end_matches('\\');
+    if u.is_empty() || u.chars().any(|c| c.is_control()) {
+        return Some("安全保护：用户目录 (user_home) 为空或含非法字符。".to_string());
+    }
+    let u_norm = u.replace('/', "\\").to_ascii_lowercase();
+    let bounds = find_all_section_bounds(lines, CODEX_LOGIN_BOX);
+    if bounds.len() != 1 {
+        return Some("安全保护：临时登录沙盒配置段缺失或重复。".to_string());
+    }
+    let (b_start, b_end) = bounds[0];
+    let box_slice = &lines[b_start + 1..b_end];
+
+    let exact_codex_pipe = format!(r"|{u_norm}\.codex");
+    for raw in box_slice {
+        let trimmed = raw.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        let val_expanded = expand_sandboxie_path_for_check(val, &u_norm);
+        let val_no_slash = val_expanded.trim_end_matches('\\');
+        if matches!(
+            key.as_str(),
+            "breakoutprocess" | "openfilepath" | "openpipepath" | "normalfilepath" | "recoverfolder"
+        ) {
+            return Some(format!(
+                "安全保护：临时登录沙盒禁止出现规则 {trimmed}。"
+            ));
+        }
+        if key == "writefilepath" && val_no_slash == exact_codex_pipe {
+            return Some(format!(
+                "安全保护：临时登录沙盒禁止使用精确父目录规则 {trimmed}，必须整目录 Box-Only。"
+            ));
+        }
+        if (matches!(
+            key.as_str(),
+            "autodelete"
+                | "autorecover"
+                | "originaltoken"
+                | "userulespecificity"
+                | "nosecurityisolation"
+                | "opencredentials"
+                | "openprotectedstorage"
+        ) && is_truthy_ini_val(val))
+        {
+            return Some(format!("安全保护：临时登录沙盒禁止启用 {trimmed}。"));
+        }
+    }
+
+    let protected_raw: Vec<String> = {
+        let mut v = vec![format!(r"{u}\.codex")];
+        v.extend(CREDENTIAL_PATHS.iter().map(|s| (*s).to_string()));
+        v.extend(
+            [
+                r"%AppData%\Codex",
+                r"%AppData%\ChatGPT",
+                r"%AppData%\OpenAI",
+                r"%LocalAppData%\OpenAI\Codex",
+                r"%LocalAppData%\Packages\OpenAI.*",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        v
+    };
+    let protected_norm: Vec<String> = protected_raw
+        .iter()
+        .map(|p| expand_sandboxie_path_for_check(p, &u_norm))
+        .collect();
+
+    let mut key_targets: Vec<String> = vec![
+        r"hkcu\software\agentbox".to_string(),
+        r"hkcu\software\classes\http".to_string(),
+        r"hkcu\software\classes\https".to_string(),
+        r"hkcu\software\classes\chromehtml".to_string(),
+    ];
+    for pid in winapi::detect_url_progids() {
+        let lower = format!(r"hkcu\software\classes\{}", pid.trim().to_ascii_lowercase());
+        if !key_targets.contains(&lower) {
+            key_targets.push(lower);
+        }
+    }
+
+    let tpl_path = Path::new(cfg.sandboxie_dir.trim()).join("Templates.ini");
+    let tpl_lines = read_ini_lines_auto(&tpl_path).unwrap_or_default();
+
+    for (sec, from_tpl) in
+        collect_inherited_sections_with_source(lines, &tpl_lines, &["GlobalSettings", CODEX_LOGIN_BOX])
+    {
+        let src = if from_tpl { &tpl_lines } else { lines };
+        for (s_start, s_end) in find_all_section_bounds(src, &sec) {
+            for l in &src[s_start + 1..s_end] {
+                let trimmed = l.trim();
+                let Some((k, rest)) = trimmed.split_once('=') else {
+                    continue;
+                };
+                let key_trimmed = k.trim();
+                let key = key_trimmed.to_ascii_lowercase();
+                let value = rest.trim();
+                let scope_tag = if from_tpl {
+                    format!("Templates.ini:{sec}")
+                } else {
+                    sec.clone()
+                };
+                if (key == "template" && value.eq_ignore_ascii_case("OpenProtectedStorage"))
+                    || (matches!(
+                        key.as_str(),
+                        "nosecurityisolation"
+                            | "openprotectedstorage"
+                            | "opencredentials"
+                            | "userulespecificity"
+                    ) && is_truthy_ini_val(value))
+                    || (key == "openipcpath"
+                        && ipc_rule_matches_protected_storage(&expand_sandboxie_path_for_check(
+                            value, &u_norm,
+                        )))
+                {
+                    return Some(format!(
+                        "安全保护：[{scope_tag}] 中的 {trimmed} 与临时登录沙盒隔离冲突。"
+                    ));
+                }
+                if key == "openkeypath" {
+                    let conflicts = match normalize_temp_login_key_path(value, &u_norm) {
+                        None => !from_tpl,
+                        Some(path) => {
+                            (!from_tpl && has_unexpanded_env_var(&path))
+                                || key_targets
+                                    .iter()
+                                    .any(|target| overlaps_isolated_path(&path, target))
+                        }
+                    };
+                    if conflicts {
+                        return Some(format!(
+                            "安全保护：[{scope_tag}] 中的 {trimmed} 与临时登录沙盒注册表/URL 路由冲突。"
+                        ));
+                    }
+                }
+                if matches!(
+                    key.as_str(),
+                    "openfilepath" | "openpipepath" | "normalfilepath" | "readfilepath"
+                ) {
+                    let path = expand_sandboxie_path_for_check(rest, &u_norm);
+                    let drive_root = is_unscoped_bare_drive_root(
+                        &normalize_windows_dir_path(path.trim_end_matches('*')),
+                    );
+                    let is_wildcard_all = path == "*" || path == r"\*";
+                    let is_mup = path.starts_with(r"\device\mup");
+                    let is_harddisk = path.starts_with(r"\device\harddisk");
+                    let bad_env = !from_tpl && has_unexpanded_env_var(&path);
+                    let overlaps_prot = protected_norm
+                        .iter()
+                        .any(|target| overlaps_isolated_path(&path, target));
+                    if drive_root
+                        || is_wildcard_all
+                        || is_mup
+                        || is_harddisk
+                        || bad_env
+                        || overlaps_prot
+                    {
+                        return Some(format!(
+                            "安全保护：[{scope_tag}] 中的 {key_trimmed} 规则（{trimmed}）破坏临时登录沙盒隔离。"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn inspect_temp_codex_login_box(
+    cfg: &AppConfig,
+    ini_lines_opt: Option<&[String]>,
+) -> TempCodexLoginBoxStatus {
+    let owned_lines;
+    let lines = match ini_lines_opt {
+        Some(l) => l,
+        None => match read_ini_lines_auto(&cfg.ini_path()) {
+            Ok(l) => {
+                owned_lines = l;
+                &owned_lines
+            }
+            Err(e) => {
+                return TempCodexLoginBoxStatus::Unsafe(format!("无法读取 Sandboxie.ini: {e}"));
+            }
+        },
+    };
+    let bounds = find_all_section_bounds(lines, CODEX_LOGIN_BOX);
+    let in_managed_or_bound = cfg
+        .managed_boxes
+        .as_deref()
+        .is_some_and(|list| list.iter().any(|b| is_internal_codex_login_box(b)))
+        || cfg.get_box_chrome_profile(CODEX_LOGIN_BOX).is_some()
+        || cfg.get_box_codex_auth_profile(CODEX_LOGIN_BOX).is_some();
+    if in_managed_or_bound {
+        return TempCodexLoginBoxStatus::OwnershipConflict(
+            "内部保留名 AgentBox_CodexLogin 被写入托管名单或绑定配置，已拒绝接管。".to_string(),
+        );
+    }
+    if bounds.len() > 1 {
+        return TempCodexLoginBoxStatus::OwnershipConflict(
+            "Sandboxie.ini 中存在重复的 [AgentBox_CodexLogin] 配置段，请人工排查。".to_string(),
+        );
+    }
+    let expected_root_res = resolve_expected_temp_login_box_root(cfg, lines);
+    if bounds.is_empty() {
+        if let Ok((_, ref box_root)) = expected_root_res {
+            if box_root.exists() {
+                return TempCodexLoginBoxStatus::OwnershipConflict(format!(
+                    "物理目录 {} 已存在但缺少受管配置段与所有权记录，已拒绝自动接管或清空。",
+                    box_root.display()
+                ));
+            }
+        }
+        return TempCodexLoginBoxStatus::Missing;
+    }
+    if !is_owned_codex_login_box(cfg, lines) {
+        return TempCodexLoginBoxStatus::OwnershipConflict(
+            "检测到同名的 [AgentBox_CodexLogin] 段但缺少有效 AgentBox 所有权证明，已拒绝接管或覆盖。"
+                .to_string(),
+        );
+    }
+    let (expected_lines, _) = match build_temp_codex_login_section_and_owner(cfg, lines) {
+        Ok(pair) => pair,
+        Err(e) => return TempCodexLoginBoxStatus::Unsafe(e),
+    };
+    if let Some(err) = check_temp_codex_login_box_isolation_error(cfg, lines) {
+        return TempCodexLoginBoxStatus::Unsafe(err);
+    }
+    let (start, end) = bounds[0];
+    let present: HashSet<String> = lines[start + 1..end]
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(normalize_rule_key)
+        .collect();
+    for req in &expected_lines[1..] {
+        let t = req.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if !present.contains(&normalize_rule_key(t)) {
+            return TempCodexLoginBoxStatus::Outdated(format!("缺少或已变更规则：{t}"));
+        }
+    }
+    if let Some(owner) = read_codex_login_owner_record(cfg) {
+        if owner.rule_version < CODEX_LOGIN_RULE_VERSION {
+            return TempCodexLoginBoxStatus::Outdated("临时登录沙盒规则版本已升级。".to_string());
+        }
+    }
+    TempCodexLoginBoxStatus::Ready
+}
+
+pub(crate) fn ensure_temp_codex_login_box_with_ops(
+    cfg: &AppConfig,
+    ops: &dyn BoxRuntimeOps,
+) -> Result<Option<String>, String> {
+    let ini_path = cfg.ini_path();
+    if !ini_path.exists() {
+        return Err(format!("找不到 Sandboxie.ini: {}", ini_path.display()));
+    }
+    let mut lines = read_ini_lines_auto(&ini_path)?;
+    if let TempCodexLoginBoxStatus::OwnershipConflict(msg) =
+        inspect_temp_codex_login_box(cfg, Some(&lines))
+    {
+        return Err(msg);
+    }
+    let (spec_lines, owner) = build_temp_codex_login_section_and_owner(cfg, &lines)?;
+    let _backup = backup_ini_timestamped(&ini_path)?;
+    replace_temp_codex_login_section_in_lines(&mut lines, &spec_lines);
+    write_ini_lines_atomic(&ini_path, &lines)?;
+    write_codex_login_owner_record(cfg, &owner)?;
+    Ok(ops.reload(cfg).err())
+}
+
+pub fn ensure_temp_codex_login_box(cfg: &AppConfig) -> Result<Option<String>, String> {
+    ensure_temp_codex_login_box_with_ops(cfg, &RealStartExeOps)
+}
+
+fn remove_dir_tree_no_follow(root: &Path, expected_exact_dir: &Path) -> Result<(), String> {
+    if norm_cmp_path_str(&root.to_string_lossy())
+        != norm_cmp_path_str(&expected_exact_dir.to_string_lossy())
+    {
+        return Err("安全拦截：待清理目录与预期精确路径不一致。".to_string());
+    }
+    // Check existing ancestors and root for reparse points BEFORE treating NotFound as success.
+    if path_has_any_reparse_point_from_root(root) {
+        return Err(format!(
+            "安全拦截：待清理目录或其祖先目录含重解析点 ({})",
+            root.display()
+        ));
+    }
+    match fs::symlink_metadata(root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("读取目录元数据失败 ({}): {e}", root.display())),
+        Ok(meta) => {
+            if is_reparse_point_or_symlink(&meta) {
+                return Err(format!("安全拦截：待清理根目录含重解析点 ({})", root.display()));
+            }
+            if !meta.is_dir() {
+                return Err(format!("安全拦截：待清理路径不是目录 ({})", root.display()));
+            }
+        }
+    }
+
+    const RETRY_BACKOFF_MS: [u64; 4] = [100, 200, 400, 800];
+    let deadline = Instant::now() + Duration::from_millis(4000);
+
+    fn delete_entry_with_retry(
+        path: &Path,
+        expect_dir: bool,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let mut re_enumerated = false;
+        let mut attempt = 0usize;
+        loop {
+            match winapi::delete_file_or_empty_dir_no_follow(path, expect_dir) {
+                Ok(()) => return Ok(()),
+                Err(winapi::SafeDeleteError::NotFound) => {
+                    if path_has_any_reparse_point_from_root(path) {
+                        return Err(format!(
+                            "安全拦截：目标路径或其祖先目录出现重解析点 ({})",
+                            path.display()
+                        ));
+                    }
+                    return Ok(());
+                }
+                Err(winapi::SafeDeleteError::Security(msg)) => return Err(msg),
+                Err(winapi::SafeDeleteError::Io(e)) => {
+                    let raw = e.raw_os_error();
+                    if expect_dir && raw == Some(145) && !re_enumerated {
+                        re_enumerated = true;
+                        if path_has_any_reparse_point_from_root(path) {
+                            return Err(format!(
+                                "安全拦截：目录或其祖先目录含重解析点 ({})",
+                                path.display()
+                            ));
+                        }
+                        walk_delete_children(path, deadline)?;
+                        continue;
+                    }
+                    let transient = matches!(raw, Some(5 | 32 | 33));
+                    if transient && attempt < RETRY_BACKOFF_MS.len() {
+                        let now = Instant::now();
+                        if now < deadline {
+                            let rem = deadline.duration_since(now);
+                            let wait = Duration::from_millis(RETRY_BACKOFF_MS[attempt]).min(rem);
+                            thread::sleep(wait);
+                            attempt += 1;
+                            continue;
+                        }
+                    }
+                    let kind = if expect_dir { "目录" } else { "文件" };
+                    return Err(format!("删除{kind}失败 ({}): {e}", path.display()));
+                }
+            }
+        }
+    }
+
+    fn walk_delete_children(dir: &Path, deadline: Instant) -> Result<(), String> {
+        // Collect paths inside a scoped block so the directory enumeration handle is dropped
+        // before deleting any child or the directory itself.
+        let children: Vec<(PathBuf, bool)> = {
+            let entries = fs::read_dir(dir)
+                .map_err(|e| format!("枚举目录失败 ({}): {e}", dir.display()))?;
+            let mut out = Vec::new();
+            for entry_res in entries {
+                let entry = entry_res.map_err(|e| format!("读取目录项失败: {e}"))?;
+                let path = entry.path();
+                let meta = match fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(format!("读取路径元数据失败 ({}): {e}", path.display())),
+                    Ok(m) => m,
+                };
+                if is_reparse_point_or_symlink(&meta) {
+                    return Err(format!(
+                        "安全拦截：目录树内包含符号链接/Junction ({})，已中止清理。",
+                        path.display()
+                    ));
+                }
+                out.push((path, meta.is_dir()));
+            }
+            out
+        };
+
+        for (path, is_dir) in children {
+            if is_dir {
+                walk_delete(&path, deadline)?;
+            } else {
+                delete_entry_with_retry(&path, false, deadline)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_delete(dir: &Path, deadline: Instant) -> Result<(), String> {
+        walk_delete_children(dir, deadline)?;
+        delete_entry_with_retry(dir, true, deadline)
+    }
+
+    walk_delete(root, deadline)?;
+
+    let verify_deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+    loop {
+        match fs::symlink_metadata(root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(format!(
+                    "验证目录清理结果失败 ({}): {e}",
+                    root.display()
+                ));
+            }
+            Ok(_) => {
+                if Instant::now() < verify_deadline {
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                return Err(format!("清理后目录仍然存在：{}", root.display()));
+            }
+        }
+    }
+}
+
+pub(crate) fn clear_temp_codex_login_box_with_ops(
+    cfg: &AppConfig,
+    ini_lines_opt: Option<&[String]>,
+    expected_box_root: &Path,
+    ops: &dyn BoxRuntimeOps,
+) -> Result<(), String> {
+    let owned_lines;
+    let lines = match ini_lines_opt {
+        Some(l) => l,
+        None => {
+            owned_lines = read_ini_lines_auto(&cfg.ini_path())?;
+            &owned_lines
+        }
+    };
+    if !is_owned_codex_login_box(cfg, lines) {
+        return Err("安全拦截：临时登录沙盒缺少有效所有权证明，已拒绝销毁物理目录。".to_string());
+    }
+    let (_, actual_box_root) = resolve_expected_temp_login_box_root(cfg, lines)?;
+    if norm_cmp_path_str(&actual_box_root.to_string_lossy())
+        != norm_cmp_path_str(&expected_box_root.to_string_lossy())
+    {
+        return Err("安全拦截：临时登录沙盒物理目录与当前配置不一致，已拒绝销毁。".to_string());
+    }
+    match ops.probe_pids(cfg, CODEX_LOGIN_BOX) {
+        BoxPidProbe::Stopped => {}
+        BoxPidProbe::Running { .. } => {
+            match stop_box_and_wait_with_ops(cfg, CODEX_LOGIN_BOX, 4000, ops) {
+                StopBoxOutcome::Stopped => {}
+                StopBoxOutcome::StillRunning => {
+                    return Err(
+                        "临时登录沙盒仍有进程在运行，请关闭登录终端后重试清理。".to_string(),
+                    );
+                }
+                StopBoxOutcome::ProbeFailed(err) => {
+                    return Err(format!("停止临时登录沙盒后无法确认状态：{err}"));
+                }
+            }
+        }
+        BoxPidProbe::Unknown(err) => {
+            return Err(format!(
+                "无法确认临时登录沙盒运行状态（{err}），已中止清理。"
+            ));
+        }
+    }
+    remove_dir_tree_no_follow(&actual_box_root, &actual_box_root)
+}
+
+pub fn is_valid_login_session_id(id: &str) -> bool {
+    (8..=80).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn generate_login_session_id() -> String {
+    let ts = login_timestamp();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let pid = std::process::id();
+    let seq = winapi::unique_temp_path(Path::new("s"))
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|s| s.rsplit('.').next())
+        .unwrap_or("0")
+        .to_string();
+    format!("{ts}-{pid}-{nanos:08x}-{seq}")
+}
+
+pub fn clean_temp_codex_login_browser_dir(
+    cfg: &AppConfig,
+    session_id: &str,
+) -> Result<(), String> {
+    if !is_valid_login_session_id(session_id) {
+        return Err(format!("非法登录会话 ID: {session_id}"));
+    }
+    let root = cfg.codex_login_browser_root();
+    if path_has_any_reparse_point_from_root(&root) {
+        return Err(format!(
+            "安全拦截：临时浏览器根目录包含重解析点 ({})",
+            root.display()
+        ));
+    }
+    let dir = root.join(session_id);
+    remove_dir_tree_no_follow(&dir, &dir)
+}
+
+/// Best-effort cleanup of stale temporary Chrome directories under `codex_login_browser\`.
+/// Skips `keep_session_id`, directories still locked by an open browser window, and any entry
+/// containing reparse points (never follows symlinks/junctions).
+pub fn sweep_stale_temp_login_browser_dirs(cfg: &AppConfig, keep_session_id: Option<&str>) {
+    let root = cfg.codex_login_browser_root();
+    if path_has_any_reparse_point_from_root(&root) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_valid_login_session_id(&name) {
+            continue;
+        }
+        if keep_session_id.is_some_and(|k| k.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        let dir = entry.path();
+        if fs::symlink_metadata(&dir)
+            .map(|m| m.is_dir() && !is_reparse_point_or_symlink(&m))
+            .unwrap_or(false)
+        {
+            let _ = remove_dir_tree_no_follow(&dir, &dir);
+        }
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16)?;
+                let lo = (bytes[i + 2] as char).to_digit(16)?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Strict allowlist check for OpenAI Codex OAuth browser authorization URLs forwarded out of
+/// `AgentBox_CodexLogin`.
+pub fn validate_codex_oauth_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CODEX_OAUTH_URL_LEN
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\'))
+    {
+        return Err("拒绝无效或含非法字符的 OAuth 授权 URL。".to_string());
+    }
+    let Some(after_scheme) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+    else {
+        return Err("OAuth 授权链接必须使用 HTTPS。".to_string());
+    };
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return Err("OAuth 授权链接域名格式不安全。".to_string());
+    }
+    let host_lower = authority.to_ascii_lowercase();
+    if !matches!(host_lower.as_str(), "auth.openai.com" | "chatgpt.com") {
+        return Err(format!("拒绝非 OpenAI 官方授权域名: {authority}"));
+    }
+    let rest = &after_scheme[auth_end..];
+    let Some((_, query_with_frag)) = rest.split_once('?') else {
+        return Err("OAuth 授权链接缺少查询参数。".to_string());
+    };
+    let query = query_with_frag.split('#').next().unwrap_or("");
+    let mut redirect_uri: Option<String> = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "redirect_uri"
+        {
+            redirect_uri = percent_decode_utf8(v);
+            break;
+        }
+    }
+    let Some(redir) = redirect_uri else {
+        return Err("OAuth 授权链接缺少有效的 redirect_uri。".to_string());
+    };
+    let redir_lower = redir.to_ascii_lowercase();
+    let Some(after_cb) = redir_lower
+        .strip_prefix("http://localhost:")
+        .or_else(|| redir_lower.strip_prefix("http://127.0.0.1:"))
+    else {
+        return Err("OAuth redirect_uri 必须指向本机 localhost/127.0.0.1 回调。".to_string());
+    };
+    let Some((port_str, path)) = after_cb.split_once('/') else {
+        return Err("OAuth redirect_uri 缺少回调路径。".to_string());
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "OAuth redirect_uri 回调端口无效。".to_string())?;
+    if port < 1024 || !path.eq_ignore_ascii_case("auth/callback") {
+        return Err("OAuth redirect_uri 回调路径或端口不符合预期。".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn build_temp_codex_login_command(cli_exe: &Path, codex_home: &Path) -> String {
+    let home_esc = escape_ps_single_quoted(&codex_home.to_string_lossy());
+    let cli_esc = escape_ps_single_quoted(&cli_exe.to_string_lossy());
+    let ps_cmd = format!(
+        "$Host.UI.RawUI.WindowTitle = '[临时隔离登录] Codex OAuth 登录'; \
+         $env:CODEX_HOME = '{home_esc}'; \
+         Remove-Item Env:OPENAI_API_KEY,Env:CODEX_ACCESS_TOKEN,Env:OPENAI_FEDERATION_RULE_ID,Env:OPENAI_IDENTITY_TOKEN_FILE -ErrorAction SilentlyContinue; \
+         New-Item -ItemType Directory -Force -Path '{home_esc}' | Out-Null; \
+         Set-Location -LiteralPath '{home_esc}'; \
+         Write-Host '正在独立临时沙盒 [{CODEX_LOGIN_BOX}] 中执行 Codex 登录（不绑定已有工作沙盒或 Chrome Profile）。' -ForegroundColor Cyan; \
+         Write-Host '授权链接将自动交由宿主机打开；也可直接复制下方 auth.openai.com 链接手动打开。' -ForegroundColor DarkGray; \
+         & '{cli_esc}' -c 'cli_auth_credentials_store=file' login"
+    );
+    let mut utf16le = Vec::with_capacity(ps_cmd.len() * 2);
+    for unit in ps_cmd.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_base64(&utf16le)
+}
+
+pub fn prepare_temp_codex_login_with_guard(
+    current_box: Option<&str>,
+    session_id: &str,
+    progids: &[String],
+    launch_exe: &str,
+    launch_args: &[String],
+) -> u8 {
+    if !current_box.is_some_and(is_internal_codex_login_box) {
+        return PREPARE_EXIT_NOT_IN_SANDBOX;
+    }
+    if !is_valid_login_session_id(session_id) {
+        return PREPARE_EXIT_LAUNCH_FAILED;
+    }
+    if winapi::set_hkcu_named_str(AGENTBOX_REG_KEY, SANDBOX_CODEX_LOGIN_SESSION_VAL, session_id)
+        .is_err()
+    {
+        return PREPARE_PARTIAL_BASE | PREPARE_BIT_CHROME_FAILED;
+    }
+    let handler_exe = match std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.trim().to_string()))
+        .filter(|s| is_safe_exe_path_str(s) && Path::new(s).is_file())
+    {
+        Some(p) => p,
+        None => return PREPARE_PARTIAL_BASE | PREPARE_BIT_CHROME_FAILED,
+    };
+    let cmd_val = sandbox_url_handler_command_value(&handler_exe);
+    for pid in chrome_profile_target_progids(progids) {
+        let subkey = format!(r"{pid}\shell\open\command");
+        if winapi::set_sandbox_classes_default_str(&subkey, &cmd_val).is_err() {
+            return PREPARE_PARTIAL_BASE | PREPARE_BIT_CHROME_FAILED;
+        }
+    }
+    if let Some(user_profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        let _ = fs::create_dir_all(user_profile.join(".codex"));
+    }
+    let exe_trimmed = launch_exe.trim();
+    if exe_trimmed.is_empty() {
+        return PREPARE_EXIT_LAUNCH_FAILED;
+    }
+    let mut cmd = Command::new(exe_trimmed);
+    cmd.args(launch_args);
+    if cmd.spawn().is_err() {
+        return PREPARE_EXIT_LAUNCH_FAILED;
+    }
+    PREPARE_EXIT_OK
+}
+
+pub fn prepare_temp_codex_login_in_current_process(
+    session_id: &str,
+    progids: &[String],
+    launch_exe: &str,
+    launch_args: &[String],
+) -> u8 {
+    let cur_box = winapi::current_sandbox_name();
+    prepare_temp_codex_login_with_guard(
+        cur_box.as_deref(),
+        session_id,
+        progids,
+        launch_exe,
+        launch_args,
+    )
+}
+
+pub fn handle_temp_codex_login_url_with_guard(
+    current_box: Option<&str>,
+    user_root: &Path,
+    session_id: &str,
+    url: &str,
+) -> Result<(), String> {
+    if !current_box.is_some_and(is_internal_codex_login_box) {
+        return Err("安全保护：临时登录 URL 路由仅允许在 AgentBox_CodexLogin 内执行。".to_string());
+    }
+    if !is_valid_login_session_id(session_id) {
+        return Err("安全保护：临时登录会话 ID 无效。".to_string());
+    }
+    let clean_url = validate_codex_oauth_url(url)?;
+    let target = user_root
+        .join(OAUTH_REQUEST_REL_DIR)
+        .join(session_id)
+        .join(OAUTH_REQUEST_FILE_NAME);
+    let payload = serde_json::json!({
+        "version": 1,
+        "sessionId": session_id,
+        "url": clean_url,
+    });
+    let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    write_file_atomic_checked(user_root, &target, &bytes)
+}
+
+pub fn handle_temp_codex_login_url_in_sandbox(url: &str) -> Result<(), String> {
+    let cur_box = winapi::current_sandbox_name();
+    let session_id = winapi::read_hkcu_named_str(AGENTBOX_REG_KEY, SANDBOX_CODEX_LOGIN_SESSION_VAL)
+        .ok_or_else(|| "找不到临时登录会话 ID。".to_string())?;
+    let user_root = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .ok_or_else(|| "找不到 USERPROFILE 环境变量。".to_string())?;
+    handle_temp_codex_login_url_with_guard(cur_box.as_deref(), &user_root, session_id.trim(), url)
+}
+
+pub fn read_temp_codex_login_oauth_url(
+    cfg: &AppConfig,
+    session: &TempCodexLoginSession,
+) -> Result<Option<String>, String> {
+    if !is_valid_login_session_id(&session.session_id) {
+        return Err("非法临时登录会话 ID。".to_string());
+    }
+    let lines = read_ini_lines_auto(&cfg.ini_path())?;
+    let (_, box_root) = resolve_expected_temp_login_box_root(cfg, &lines)?;
+    let box_user = box_root.join("user").join("current");
+    let path = box_user
+        .join(OAUTH_REQUEST_REL_DIR)
+        .join(&session.session_id)
+        .join(OAUTH_REQUEST_FILE_NAME);
+    if path_has_reparse_point_between(&box_user, &path)? {
+        return Err("安全拦截：oauth-request.json 路径含重解析点。".to_string());
+    }
+    let meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("读取 OAuth 请求元数据失败：{e}")),
+        Ok(m) => m,
+    };
+    if !meta.is_file() || is_reparse_point_or_symlink(&meta) || meta.len() > MAX_OAUTH_REQUEST_BYTES
+    {
+        return Err("安全拦截：oauth-request.json 文件类型或大小异常。".to_string());
+    }
+    let raw = fs::read(&path).map_err(|e| format!("读取 OAuth 请求失败：{e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("解析 OAuth 请求失败：{e}"))?;
+    let version = v.get("version").and_then(|x| x.as_u64()).unwrap_or(0);
+    let sid = v.get("sessionId").and_then(|x| x.as_str()).unwrap_or("");
+    let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
+    if version != 1 || sid != session.session_id {
+        return Err("OAuth 请求会话不匹配。".to_string());
+    }
+    validate_codex_oauth_url(url).map(Some)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserLaunchPlan {
+    Chrome { exe: String, args: Vec<String> },
+    SystemDefault { url: String },
+}
+
+pub fn build_temp_login_browser_launch(
+    cfg: &AppConfig,
+    session_id: &str,
+    browser: &CodexLoginBrowser,
+    url: &str,
+) -> Result<BrowserLaunchPlan, String> {
+    if !is_valid_login_session_id(session_id) {
+        return Err("非法临时登录会话 ID。".to_string());
+    }
+    let clean_url = validate_codex_oauth_url(url)?;
+    match browser {
+        CodexLoginBrowser::SystemDefault => Ok(BrowserLaunchPlan::SystemDefault { url: clean_url }),
+        CodexLoginBrowser::TemporaryChrome => {
+            let chrome = cfg.chrome_exe.trim();
+            if !is_safe_exe_path_str(chrome) || !Path::new(chrome).is_file() {
+                return Err(
+                    "未检测到 Chrome 可执行文件，无法启动「独立临时窗口」。请在「管理」页指定 Chrome 路径，或改选「系统默认浏览器」。"
+                        .to_string(),
+                );
+            }
+            let root = cfg.codex_login_browser_root();
+            if path_has_any_reparse_point_from_root(&root) {
+                return Err("安全拦截：临时浏览器目录包含重解析点。".to_string());
+            }
+            let dir = root.join(session_id);
+            Ok(BrowserLaunchPlan::Chrome {
+                exe: chrome.to_string(),
+                args: vec![
+                    format!("--user-data-dir={}", dir.display()),
+                    "--incognito".to_string(),
+                    "--no-first-run".to_string(),
+                    "--no-default-browser-check".to_string(),
+                    "--new-window".to_string(),
+                    "--".to_string(),
+                    clean_url,
+                ],
+            })
+        }
+        CodexLoginBrowser::ChromeProfile(prof) => {
+            let chrome = cfg.chrome_exe.trim();
+            if !is_safe_exe_path_str(chrome) || !Path::new(chrome).is_file() {
+                return Err(
+                    "未检测到 Chrome 可执行文件，无法打开指定 Profile。请在「管理」页指定 Chrome 路径。"
+                        .to_string(),
+                );
+            }
+            let p = prof.trim();
+            if !is_valid_chrome_profile_dir(p) {
+                return Err(format!("非法 Chrome Profile 目录名: {p}"));
+            }
+            Ok(BrowserLaunchPlan::Chrome {
+                exe: chrome.to_string(),
+                args: vec![
+                    format!("--profile-directory={p}"),
+                    "--new-window".to_string(),
+                    "--".to_string(),
+                    clean_url,
+                ],
+            })
+        }
+    }
+}
+
+pub fn launch_temp_login_browser(
+    cfg: &AppConfig,
+    session_id: &str,
+    browser: &CodexLoginBrowser,
+    url: &str,
+) -> Result<(), String> {
+    let plan = build_temp_login_browser_launch(cfg, session_id, browser, url)?;
+    match plan {
+        BrowserLaunchPlan::SystemDefault { url } => winapi::open_http_url_via_shell(&url),
+        BrowserLaunchPlan::Chrome { exe, args } => {
+            if matches!(browser, CodexLoginBrowser::TemporaryChrome) {
+                let root = cfg.codex_login_browser_root();
+                let dir = root.join(session_id);
+                fs::create_dir_all(&dir)
+                    .map_err(|e| format!("创建临时 Chrome 数据目录失败：{e}"))?;
+                if path_has_any_reparse_point_from_root(&dir) {
+                    return Err("安全拦截：临时 Chrome 数据目录含重解析点。".to_string());
+                }
+            }
+            Command::new(&exe)
+                .args(&args)
+                .spawn()
+                .map_err(|e| format!("启动登录浏览器失败：{e}"))?;
+            Ok(())
+        }
+    }
+}
+
 fn pending_login_path(cfg: &AppConfig) -> PathBuf {
-    cfg.codex_auth_profiles_dir().with_file_name("pending_vault_codex_login.json")
+    cfg.pending_vault_codex_login_path()
 }
 
 fn login_backup_path(cfg: &AppConfig) -> PathBuf {
@@ -6047,41 +7547,87 @@ fn validate_login_session(cfg: &AppConfig, session: &VaultCodexLoginSession) -> 
     Ok(())
 }
 
-pub fn load_pending_login(cfg: &AppConfig) -> Result<Option<VaultCodexLoginSession>, String> {
+fn validate_temp_login_session(
+    cfg: &AppConfig,
+    session: &TempCodexLoginSession,
+) -> Result<(), String> {
+    if cfg.user_home.trim().is_empty()
+        || session.version != 2
+        || !is_valid_login_session_id(&session.session_id)
+        || path_has_any_reparse_point_from_root(&pending_login_path(cfg))
+    {
+        return Err("临时登录恢复记录无效或包含重解析点。".into());
+    }
+    if let CodexLoginBrowser::ChromeProfile(ref prof) = session.browser
+        && !is_valid_chrome_profile_dir(prof)
+    {
+        return Err("临时登录恢复记录中的 Chrome Profile 目录名非法。".into());
+    }
+    Ok(())
+}
+
+pub fn load_pending_login(cfg: &AppConfig) -> Result<Option<PendingCodexLogin>, String> {
     let raw = match fs::read(pending_login_path(cfg)) {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("无法读取登录恢复记录：{e}")),
     };
-    let session = serde_json::from_slice(&raw).map_err(|e| format!("登录恢复记录损坏：{e}"))?;
-    validate_login_session(cfg, &session)?;
-    Ok(Some(session))
+    let val: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("登录恢复记录损坏：{e}"))?;
+    let Some(obj) = val.as_object() else {
+        return Err("登录恢复记录格式错误：根节点必须是 JSON 对象。".into());
+    };
+    match obj.get("version") {
+        Some(v) if v.as_u64() == Some(2) => {
+            let session: TempCodexLoginSession =
+                serde_json::from_value(val).map_err(|e| format!("V2 登录恢复记录损坏：{e}"))?;
+            validate_temp_login_session(cfg, &session)?;
+            Ok(Some(PendingCodexLogin::Temporary(session)))
+        }
+        Some(v) => Err(format!("不支持的登录恢复记录版本：{v}")),
+        None => {
+            let session: LegacyVaultCodexLoginSession =
+                serde_json::from_value(val).map_err(|e| format!("V1 登录恢复记录损坏：{e}"))?;
+            validate_login_session(cfg, &session)?;
+            Ok(Some(PendingCodexLogin::LegacyBorrowed(session)))
+        }
+    }
 }
 
-pub fn clear_invalid_pending_login(cfg: &AppConfig) -> Result<(), String> {
+/// Clears a corrupted `pending_vault_codex_login.json` while NEVER deleting `pending_login.bak`.
+/// Returns `Ok(true)` if an existing backup file was preserved on disk.
+pub fn clear_invalid_pending_login(cfg: &AppConfig) -> Result<bool, String> {
     if cfg.user_home.trim().is_empty() {
         return Err("用户目录 (user_home) 为空，无法清理登录恢复记录。".into());
     }
     let pending = pending_login_path(cfg);
     let backup = login_backup_path(cfg);
-    if path_has_any_reparse_point_from_root(&pending)
-        || path_has_any_reparse_point_from_root(&backup)
-    {
+    if path_has_any_reparse_point_from_root(&pending) {
         return Err("安全拦截：登录恢复记录路径包含重解析点，已拒绝自动清理。".into());
-    }
-    if let Err(e) = fs::remove_file(&backup) {
-        if e.kind() != io::ErrorKind::NotFound {
-            return Err(format!("清理登录备份失败：{e}"));
-        }
     }
     if let Err(e) = fs::remove_file(&pending) {
         if e.kind() != io::ErrorKind::NotFound {
             return Err(format!("清理登录恢复记录失败：{e}"));
         }
     }
-    Ok(())
+    Ok(backup.is_file())
 }
 
+fn save_temp_pending_login(
+    cfg: &AppConfig,
+    session: &TempCodexLoginSession,
+    allow_overwrite: bool,
+) -> Result<(), String> {
+    validate_temp_login_session(cfg, session)?;
+    let path = pending_login_path(cfg);
+    if !allow_overwrite && path.try_exists().map_err(|e| e.to_string())? {
+        return Err("存在未完成的登录，请先处理顶部恢复提示。".into());
+    }
+    let data = serde_json::to_vec(session).map_err(|e| e.to_string())?;
+    write_file_atomic_checked(Path::new(&cfg.user_home), &path, &data)
+}
+
+#[cfg(test)]
 fn save_pending_login(
     cfg: &AppConfig,
     session: &VaultCodexLoginSession,
@@ -6111,23 +7657,38 @@ fn save_pending_login(
     Ok(())
 }
 
-/// Only borrow a confirmed idle, signed-out managed sandbox.
-pub fn pick_codex_login_runner_box(
-    sandboxes: &[SandboxInfo],
-    eligible: impl Fn(&str) -> bool,
-) -> Option<String> {
-    sandboxes
-        .iter()
-        .find(|s| {
-            s.running_pids == 0
-                && s.probe_error.is_none()
-                && !s.preset_accounts.contains_key("codex")
-                && eligible(&s.name)
-        })
-        .map(|s| s.name.clone())
+/// Checks whether a valid OAuth `.codex\auth.json` has appeared in the temporary login sandbox.
+pub fn is_temp_codex_login_auth_ready(cfg: &AppConfig, session: &TempCodexLoginSession) -> bool {
+    if !is_valid_login_session_id(&session.session_id) {
+        return false;
+    }
+    let Ok(lines) = read_ini_lines_auto(&cfg.ini_path()) else {
+        return false;
+    };
+    let Ok((_, box_root)) = resolve_expected_temp_login_box_root(cfg, &lines) else {
+        return false;
+    };
+    let box_user = box_root.join("user").join("current");
+    let auth_path = box_user.join(r".codex\auth.json");
+    if !matches!(
+        path_has_reparse_point_between(&box_user, &auth_path),
+        Ok(false)
+    ) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(&auth_path) else {
+        return false;
+    };
+    if !meta.is_file() || is_reparse_point_or_symlink(&meta) || meta.len() < 20 {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&auth_path) else {
+        return false;
+    };
+    agents::has_valid_codex_oauth_credentials(&raw)
 }
 
-/// Checks whether a newly-written valid `.codex\auth.json` has appeared for an active vault login session.
+/// Legacy V1 auth readiness helper kept strictly for recovering existing `LegacyBorrowed` pending records.
 pub fn is_vault_codex_login_auth_ready(session: &VaultCodexLoginSession) -> bool {
     if !matches!(
         path_has_reparse_point_between(&session.box_user_dir, &session.auth_file_path),
@@ -6138,23 +7699,16 @@ pub fn is_vault_codex_login_auth_ready(session: &VaultCodexLoginSession) -> bool
     let Ok(meta) = fs::symlink_metadata(&session.auth_file_path) else {
         return false;
     };
-    if !meta.is_file() || is_reparse_point_or_symlink(&meta) {
-        return false;
-    }
-    let len = meta.len();
-    if len < 20 {
+    if !meta.is_file() || is_reparse_point_or_symlink(&meta) || meta.len() < 20 {
         return false;
     }
     let Ok(raw) = fs::read_to_string(&session.auth_file_path) else {
         return false;
     };
-    !raw.trim().is_empty()
-        && agents::has_valid_codex_auth_credentials(&raw)
-        && agents::probe_codex_auth_json_display(&raw).is_some()
+    agents::has_valid_codex_oauth_credentials(&raw)
 }
 
-/// Restores the temporary runner sandbox's original `.codex\auth.json` and Chrome Profile binding
-/// so vault login never pollutes an existing sandbox.
+/// Restores a legacy V1 borrowed runner sandbox (NEVER deletes the whole working box).
 pub fn restore_codex_login_runner_box(
     cfg: &AppConfig,
     session: &VaultCodexLoginSession,
@@ -6181,8 +7735,6 @@ pub(crate) fn restore_codex_login_runner_box_with_ops(
         ));
     }
     validate_login_session(cfg, session)?;
-    // Fail closed unless the runner sandbox is confirmed stopped so a running login process
-    // cannot race or write auth.json back after cleanup.
     match ops.probe_pids(cfg, &session.runner_box) {
         BoxPidProbe::Stopped => {}
         BoxPidProbe::Running { .. } => {
@@ -6221,9 +7773,16 @@ pub(crate) fn restore_codex_login_runner_box_with_ops(
                 return Err(format!("清理临时登录文件失败：{e}"));
             }
         }
-        // Removing sandbox auth.json also removes its Sandboxie deletion tombstone, so clear the
-        // auth-files tombstone marker to ensure the next fresh login / GPT launch re-isolates host auth.
         remove_wincred_marker_file(&session.box_user_dir, OPENAI_AUTH_FILES_TOMBSTONE_MARKER_FILE);
+    }
+    let mut cleanup_notes = Vec::new();
+    clean_codex_auth_temp_files(&session.box_user_dir, &mut cleanup_notes);
+    if !cleanup_notes.is_empty() {
+        return Err(format!(
+            "清理登录沙盒 [{}] 残留临时认证文件失败：{}",
+            session.runner_box,
+            cleanup_notes.join("；")
+        ));
     }
     let original_prof = cfg.get_box_chrome_profile(&session.runner_box);
     let chrome = cfg.chrome_exe.trim();
@@ -6235,8 +7794,6 @@ pub(crate) fn restore_codex_login_runner_box_with_ops(
     {
         apply_box_chrome_profile_smart(cfg, &session.runner_box, original_prof)?;
     }
-    // Remove pending record first so a crash before removing the backup never leaves a dangling
-    // pending record pointing at a missing backup file.
     let path = pending_login_path(cfg);
     if let Err(e) = fs::remove_file(&path) {
         if e.kind() != io::ErrorKind::NotFound {
@@ -6253,13 +7810,229 @@ pub(crate) fn restore_codex_login_runner_box_with_ops(
     Ok(())
 }
 
+pub struct TempCodexLoginFinalizeResult {
+    pub imported_profile_id: Option<String>,
+    pub cleanup_error: Option<String>,
+    pub deferred_browser_note: Option<String>,
+    pub updated_session: Option<TempCodexLoginSession>,
+}
+
+fn cleanup_temp_login_artifacts(
+    cfg: &AppConfig,
+    session: &TempCodexLoginSession,
+    ini_lines: &[String],
+    ops: &dyn BoxRuntimeOps,
+) -> (Option<String>, Option<String>) {
+    let mut fatal_errs = Vec::new();
+    let mut deferred_browser_note = None;
+    match resolve_expected_temp_login_box_root(cfg, ini_lines) {
+        Ok((_, box_root)) => {
+            if let Err(e) =
+                clear_temp_codex_login_box_with_ops(cfg, Some(ini_lines), &box_root, ops)
+            {
+                fatal_errs.push(e);
+            }
+        }
+        Err(e) => fatal_errs.push(e),
+    }
+    if let Err(e) = clean_temp_codex_login_browser_dir(cfg, &session.session_id) {
+        if e.contains("安全拦截") || e.contains("非法") {
+            fatal_errs.push(e);
+        } else {
+            deferred_browser_note = Some(
+                "临时浏览器窗口仍打开，关闭后下次启动登录将自动清理其临时目录".to_string(),
+            );
+        }
+    }
+    sweep_stale_temp_login_browser_dirs(cfg, Some(&session.session_id));
+    let fatal = if fatal_errs.is_empty() {
+        None
+    } else {
+        Some(fatal_errs.join("；"))
+    };
+    (fatal, deferred_browser_note)
+}
+
+pub fn finalize_temp_codex_login(
+    cfg: &AppConfig,
+    session: &TempCodexLoginSession,
+) -> Result<TempCodexLoginFinalizeResult, String> {
+    finalize_temp_codex_login_with_ops(cfg, session, &RealStartExeOps)
+}
+
+pub(crate) fn finalize_temp_codex_login_with_ops(
+    cfg: &AppConfig,
+    session: &TempCodexLoginSession,
+    ops: &dyn BoxRuntimeOps,
+) -> Result<TempCodexLoginFinalizeResult, String> {
+    validate_temp_login_session(cfg, session)?;
+    let ini_lines = read_ini_lines_auto(&cfg.ini_path())?;
+    let mut current = session.clone();
+
+    // Already imported: NEVER re-import, only retry cleanup!
+    if matches!(
+        current.phase,
+        TempLoginPhase::Imported | TempLoginPhase::CleanupPending
+    ) {
+        let (cleanup_error, deferred_browser_note) =
+            cleanup_temp_login_artifacts(cfg, &current, &ini_lines, ops);
+        if cleanup_error.is_none() {
+            if let Err(e) = fs::remove_file(pending_login_path(cfg))
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Ok(TempCodexLoginFinalizeResult {
+                    imported_profile_id: current.imported_profile_id.clone(),
+                    cleanup_error: Some(format!("清理登录恢复记录失败：{e}")),
+                    deferred_browser_note,
+                    updated_session: Some(current),
+                });
+            }
+            return Ok(TempCodexLoginFinalizeResult {
+                imported_profile_id: current.imported_profile_id,
+                cleanup_error: None,
+                deferred_browser_note,
+                updated_session: None,
+            });
+        }
+        return Ok(TempCodexLoginFinalizeResult {
+            imported_profile_id: current.imported_profile_id.clone(),
+            cleanup_error,
+            deferred_browser_note,
+            updated_session: Some(current),
+        });
+    }
+
+    // Wait briefly so Codex finishes serving the localhost success response page before stop.
+    if matches!(ops.probe_pids(cfg, CODEX_LOGIN_BOX), BoxPidProbe::Running { .. }) {
+        let grace_deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < grace_deadline {
+            if matches!(ops.probe_pids(cfg, CODEX_LOGIN_BOX), BoxPidProbe::Stopped) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+    }
+    match ops.probe_pids(cfg, CODEX_LOGIN_BOX) {
+        BoxPidProbe::Stopped => {}
+        BoxPidProbe::Running { .. } => {
+            match stop_box_and_wait_with_ops(cfg, CODEX_LOGIN_BOX, 4000, ops) {
+                StopBoxOutcome::Stopped => {}
+                StopBoxOutcome::StillRunning => {
+                    return Err(
+                        "无法停止临时登录沙盒，请关闭登录窗口后重试入库（认证文件尚未销毁）。"
+                            .to_string(),
+                    );
+                }
+                StopBoxOutcome::ProbeFailed(err) => {
+                    return Err(format!("停止临时登录沙盒后无法确认状态：{err}"));
+                }
+            }
+        }
+        BoxPidProbe::Unknown(err) => {
+            return Err(format!(
+                "无法确认临时登录沙盒状态（{err}），已中止入库以防竞争读取。"
+            ));
+        }
+    }
+
+    let (_, box_root) = resolve_expected_temp_login_box_root(cfg, &ini_lines)?;
+    let box_user = box_root.join("user").join("current");
+    let auth_path = box_user.join(r".codex\auth.json");
+    if path_has_reparse_point_between(&box_user, &auth_path)? {
+        return Err("安全拦截：临时登录沙盒 auth.json 路径包含重解析点。".to_string());
+    }
+    let meta = fs::symlink_metadata(&auth_path)
+        .map_err(|e| format!("读取临时登录沙盒 auth.json 失败：{e}"))?;
+    if !meta.is_file() || is_reparse_point_or_symlink(&meta) {
+        return Err("安全拦截：auth.json 不是普通文件。".to_string());
+    }
+    let raw_bytes = fs::read(&auth_path).map_err(|e| format!("读取 auth.json 失败：{e}"))?;
+    let raw_str =
+        std::str::from_utf8(&raw_bytes).map_err(|_| "auth.json 不是有效 UTF-8。".to_string())?;
+    if !agents::has_valid_codex_oauth_credentials(raw_str) {
+        return Err("未检测到有效的 Codex OAuth 令牌（拒绝导入占位文件或纯 API Key）。".to_string());
+    }
+
+    let display = agents::probe_codex_auth_json_display(raw_str).unwrap_or_default();
+    let existing = list_codex_auth_profiles(cfg);
+    let existing_ids: Vec<String> = existing.iter().map(|p| p.id.clone()).collect();
+    let target_id = suggest_codex_profile_id("codex", &display, &existing_ids);
+
+    current.phase = TempLoginPhase::Importing;
+    current.imported_profile_id = Some(target_id.clone());
+    save_temp_pending_login(cfg, &current, true)?;
+
+    let vault_dir = cfg.codex_auth_profiles_dir();
+    let target_file = codex_profile_file_path(cfg, &target_id)?;
+    write_file_atomic_checked(&vault_dir, &target_file, &raw_bytes)?;
+
+    current.phase = TempLoginPhase::CleanupPending;
+    save_temp_pending_login(cfg, &current, true)?;
+
+    let (cleanup_error, deferred_browser_note) =
+        cleanup_temp_login_artifacts(cfg, &current, &ini_lines, ops);
+    if cleanup_error.is_none() {
+        if let Err(e) = fs::remove_file(pending_login_path(cfg))
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Ok(TempCodexLoginFinalizeResult {
+                imported_profile_id: Some(target_id),
+                cleanup_error: Some(format!("清理登录恢复记录失败：{e}")),
+                deferred_browser_note,
+                updated_session: Some(current),
+            });
+        }
+        Ok(TempCodexLoginFinalizeResult {
+            imported_profile_id: Some(target_id),
+            cleanup_error: None,
+            deferred_browser_note,
+            updated_session: None,
+        })
+    } else {
+        Ok(TempCodexLoginFinalizeResult {
+            imported_profile_id: Some(target_id),
+            cleanup_error,
+            deferred_browser_note,
+            updated_session: Some(current),
+        })
+    }
+}
+
+pub fn cancel_temp_codex_login(
+    cfg: &AppConfig,
+    session: &TempCodexLoginSession,
+) -> Result<(), String> {
+    cancel_temp_codex_login_with_ops(cfg, session, &RealStartExeOps)
+}
+
+pub(crate) fn cancel_temp_codex_login_with_ops(
+    cfg: &AppConfig,
+    session: &TempCodexLoginSession,
+    ops: &dyn BoxRuntimeOps,
+) -> Result<(), String> {
+    validate_temp_login_session(cfg, session)?;
+    let ini_lines = read_ini_lines_auto(&cfg.ini_path())?;
+    let (fatal_err, _deferred_note) = cleanup_temp_login_artifacts(cfg, session, &ini_lines, ops);
+    if let Some(err) = fatal_err {
+        let mut pending = session.clone();
+        pending.phase = TempLoginPhase::CleanupPending;
+        let _ = save_temp_pending_login(cfg, &pending, true);
+        return Err(err);
+    }
+    if let Err(e) = fs::remove_file(pending_login_path(cfg))
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(format!("清理登录恢复记录失败：{e}"));
+    }
+    Ok(())
+}
+
 pub struct VaultCodexLoginFinalizeResult {
     pub imported: crate::config::CodexAuthProfileInfo,
     pub restore_error: Option<String>,
 }
 
-/// Imports the newly completed login from `session` into the Codex Auth Vault with auto-naming,
-/// then restores the temporary runner sandbox cleanly.
+/// Legacy V1 finalize helper kept strictly for recovering existing `LegacyBorrowed` pending records.
 pub fn finalize_vault_codex_login(
     cfg: &AppConfig,
     session: &VaultCodexLoginSession,
@@ -6282,186 +8055,161 @@ pub(crate) fn finalize_vault_codex_login_with_ops(
     Ok(VaultCodexLoginFinalizeResult { imported, restore_error })
 }
 
-/// Starts an isolated `codex login` in an auto-selected managed sandbox for adding a new Codex
-/// profile to the vault without polluting any existing sandbox's `.codex\auth.json` or Chrome binding.
+/// Starts an isolated `codex login` in the dedicated internal temporary sandbox `AgentBox_CodexLogin`.
+/// Does not depend on any managed working sandbox or existing Chrome Profile binding.
 pub fn start_vault_codex_login(
     cfg: &AppConfig,
-    sandboxes: &[SandboxInfo],
-    login_chrome_profile: Option<&str>,
-) -> Result<VaultCodexLoginSession, String> {
-    let clean_login_prof = match login_chrome_profile.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => {
-            if !is_valid_chrome_profile_dir(p) {
-                return Err(format!("非法 Chrome Profile 目录名: {p}"));
-            }
-            Some(p.to_string())
-        }
-        None => None,
-    };
-    let runner_box = pick_codex_login_runner_box(sandboxes, |bn| {
-        cfg.is_box_managed(bn)
-            && check_gpt_auth_isolation_error(cfg, bn).is_none()
-            && matches!(probe_box_pids(cfg, bn), BoxPidProbe::Stopped)
-    })
-    .ok_or_else(|| {
-        "没有确认已停止、无 Codex 账号且隔离规则合格的托管沙盒。请在「管理」页新建空闲或登录专用沙盒，启用 Codex 并点击右上角「同步配置」。不会借用运行中、状态未知或已有账号的沙盒。".to_string()
-    })?;
-
+    browser: CodexLoginBrowser,
+) -> Result<TempCodexLoginSession, String> {
+    if winapi::is_in_sandbox() {
+        return Err("安全保护：不能在沙盒内发起临时登录。".to_string());
+    }
     if !cfg.start_exe().is_file() {
         return Err(format!("找不到 Start.exe: {}", cfg.start_exe().display()));
-    }
-    if cfg.resolve_target_exe("codex_cli").is_none() {
-        return Err(
-            "未在本机检测到 Codex CLI (codex.exe / codex.cmd)，请先在「管理」页手动指定路径。"
-                .to_string(),
-        );
-    }
-
-    let box_user = resolve_box_data_dir_best_effort(cfg, &runner_box).join("user").join("current");
-    let auth_file_path = box_user.join(r".codex\auth.json");
-    if path_has_reparse_point_between(&box_user, &auth_file_path)? {
-        return Err(format!(
-            "安全拦截：沙盒 [{runner_box}] 的 .codex\\auth.json 路径包含重解析点。"
-        ));
-    }
-
-    // Recheck the file after selection in case the UI snapshot is stale.
-    let prev_auth_bytes = match fs::read(&auth_file_path) {
-        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Some(bytes),
-        Ok(_) => return Err(format!("沙盒 [{runner_box}] 已有认证文件，请使用空闲的登录专用沙盒。")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("无法确认沙盒 [{runner_box}] 登录状态：{e}")),
-    };
-
-    let mut session = VaultCodexLoginSession {
-        runner_box,
-        login_chrome_profile: clean_login_prof,
-        box_user_dir: box_user,
-        auth_file_path,
-        prev_auth_backup_path: prev_auth_bytes.as_ref().map(|_| login_backup_path(cfg)),
-        started_at: login_timestamp(),
-        status_note: String::new(),
-        isolation_failed: false,
-    };
-    save_pending_login(cfg, &session, prev_auth_bytes.as_deref())?;
-    match launch_codex_login_in_box_with_override(
-        cfg,
-        &session.runner_box,
-        session.login_chrome_profile.as_deref(),
-    ) {
-        Ok((note, isolation_failed)) => {
-            session.status_note = note;
-            session.isolation_failed = isolation_failed;
-            Ok(session)
-        }
-        Err(e) => match restore_codex_login_runner_box(cfg, &session) {
-            Ok(()) => Err(e),
-            Err(restore) => Err(format!("{e}，还原失败：{restore}")),
-        },
-    }
-}
-
-/// Launches `codex login` inside an isolated sandboxed PowerShell terminal after applying
-/// the box's Chrome Profile binding (or explicit override) and OpenAI WinCred isolation.
-fn launch_codex_login_in_box_with_override(
-    cfg: &AppConfig,
-    box_name: &str,
-    chrome_profile_override: Option<&str>,
-) -> Result<(String, bool), String> {
-    if !is_valid_box_name(box_name) {
-        return Err(format!("非法沙盒名称: {box_name}"));
-    }
-    if let Some(err) = check_gpt_auth_isolation_error(cfg, box_name) {
-        return Err(err);
-    }
-    let start_exe = cfg.start_exe();
-    if !start_exe.is_file() {
-        return Err(format!("找不到 Start.exe: {}", start_exe.display()));
     }
     let cli_exe = cfg.resolve_target_exe("codex_cli").ok_or_else(|| {
         "未在本机检测到 Codex CLI (codex.exe / codex.cmd)，请先在「管理」页手动指定路径。"
             .to_string()
     })?;
-
-    let box_data_dir = resolve_box_data_dir_best_effort(cfg, box_name);
-    let box_user = box_data_dir.join(r"user\current");
-    let chrome = cfg.chrome_exe.trim();
-    let apply_chrome = is_safe_exe_path_str(chrome) && Path::new(chrome).is_file();
-
-    let clear_wincred = antigravity_launch_isolation(cfg, box_name, "codex_cli", &box_user)?;
-    let mut preflight_warns: Vec<String> = Vec::new();
-    let no_codex_acc = agents::probe_preset_account("codex", &box_user).is_none();
-    let clear_openai_wincred =
-        no_codex_acc && !box_user.join(OPENAI_WINCRED_TOMBSTONE_MARKER_FILE).is_file();
-    let clear_openai_auth_files =
-        no_codex_acc && !box_user.join(OPENAI_AUTH_FILES_TOMBSTONE_MARKER_FILE).is_file();
-
-    let effective_chrome_prof = chrome_profile_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| cfg.get_box_chrome_profile(box_name));
-    if !apply_chrome && effective_chrome_prof.is_some() {
-        return Err("无法应用登录所需的 Chrome Profile，请在「管理」核对 Chrome 路径。".into());
+    if !is_safe_exe_path_str(&cli_exe.to_string_lossy()) {
+        return Err("Codex CLI 路径包含非法字符。".to_string());
     }
-    let workdir = cfg.default_cli_workdir();
-    let encoded =
-        build_powershell_codex_login_command(box_name, &workdir, &cli_exe, effective_chrome_prof);
-    let launch_args = vec![
+    let cli_norm = cli_exe.to_string_lossy().to_ascii_lowercase();
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let isolated_desktop_dir = format!(r"{}\openai\codex", local_app.trim_end_matches('\\'))
+            .to_ascii_lowercase();
+        if cli_norm.starts_with(&isolated_desktop_dir) {
+            return Err(
+                "Codex CLI 路径位于临时登录盒隔离目录 %LocalAppData%\\OpenAI\\Codex 内，请改用 npm/独立安装的 codex.exe。"
+                    .to_string(),
+            );
+        }
+    }
+    match &browser {
+        CodexLoginBrowser::TemporaryChrome => {
+            let chrome = cfg.chrome_exe.trim();
+            if !is_safe_exe_path_str(chrome) || !Path::new(chrome).is_file() {
+                return Err(
+                    "未检测到 Chrome 可执行文件，无法使用「独立临时窗口」。请在「管理」页指定 Chrome 路径，或改选「系统默认浏览器」。"
+                        .to_string(),
+                );
+            }
+        }
+        CodexLoginBrowser::ChromeProfile(prof) => {
+            let chrome = cfg.chrome_exe.trim();
+            if !is_safe_exe_path_str(chrome) || !Path::new(chrome).is_file() {
+                return Err("未检测到 Chrome 可执行文件，请在「管理」页指定路径。".to_string());
+            }
+            if !is_valid_chrome_profile_dir(prof.trim()) {
+                return Err(format!("非法 Chrome Profile 目录名: {prof}"));
+            }
+        }
+        CodexLoginBrowser::SystemDefault => {}
+    }
+
+    if load_pending_login(cfg)?.is_some() {
+        return Err("存在未完成的登录记录，请先处理顶部恢复栏。".to_string());
+    }
+
+    let ini_lines = read_ini_lines_auto(&cfg.ini_path())?;
+    match inspect_temp_codex_login_box(cfg, Some(&ini_lines)) {
+        TempCodexLoginBoxStatus::Ready => {}
+        TempCodexLoginBoxStatus::Missing => {
+            return Err("临时登录环境尚未初始化，请先点击「初始化登录环境」。".to_string());
+        }
+        TempCodexLoginBoxStatus::Outdated(why) => {
+            return Err(format!("临时登录环境规则需要更新（{why}），请点击「初始化登录环境」。"));
+        }
+        TempCodexLoginBoxStatus::OwnershipConflict(why) => return Err(why),
+        TempCodexLoginBoxStatus::Unsafe(why) => return Err(why),
+    }
+
+    // Non-destructively check that callback port 1455 is free before starting login.
+    if let Err(e) = std::net::TcpListener::bind("127.0.0.1:1455") {
+        if e.kind() == io::ErrorKind::AddrInUse {
+            return Err(
+                "检测到本机 1455 登录回调端口已被占用，请先关闭其他正在进行的 Codex 登录。"
+                    .to_string(),
+            );
+        }
+    }
+
+    let (_, box_root) = resolve_expected_temp_login_box_root(cfg, &ini_lines)?;
+    let session_id = generate_login_session_id();
+    let mut session = TempCodexLoginSession {
+        version: 2,
+        session_id: session_id.clone(),
+        started_at: login_timestamp(),
+        phase: TempLoginPhase::Preparing,
+        browser,
+        imported_profile_id: None,
+        status_note: String::new(),
+    };
+    save_temp_pending_login(cfg, &session, false)?;
+
+    if let Err(e) = clear_temp_codex_login_box_with_ops(cfg, Some(&ini_lines), &box_root, &RealStartExeOps) {
+        let _ = fs::remove_file(pending_login_path(cfg));
+        return Err(e);
+    }
+    sweep_stale_temp_login_browser_dirs(cfg, Some(&session_id));
+
+    let self_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    let codex_home = Path::new(cfg.user_home.trim()).join(".codex");
+    let encoded = build_temp_codex_login_command(&cli_exe, &codex_home);
+    let progids = chrome_profile_target_progids(&winapi::detect_url_progids());
+    let mut args = vec![
+        format!("/box:{CODEX_LOGIN_BOX}"),
+        "/wait".to_string(),
+        self_exe.to_string_lossy().into_owned(),
+        "--action".to_string(),
+        "prepare-codex-login-in-box".to_string(),
+        "--session-id".to_string(),
+        session_id,
+    ];
+    if !progids.is_empty() {
+        args.push("--progids".to_string());
+        args.push(progids.join(","));
+    }
+    args.extend([
+        "--launch-exe".to_string(),
+        "powershell.exe".to_string(),
+        "--".to_string(),
+        "-NoLogo".to_string(),
+        "-NoProfile".to_string(),
         "-NoExit".to_string(),
         "-EncodedCommand".to_string(),
         encoded,
-    ];
+    ]);
 
-    if apply_chrome || clear_wincred.is_some() || clear_openai_wincred || clear_openai_auth_files {
-        let progids = if apply_chrome {
-            chrome_profile_target_progids(&winapi::detect_url_progids())
-        } else {
-            Vec::new()
-        };
-        let req = PrepareBoxRequest {
-            apply_chrome,
-            chrome_exe: chrome.to_string(),
-            chrome_profile: effective_chrome_prof.map(|s| s.to_string()),
-            progids,
-            clear_wincred,
-            clear_openai_wincred,
-            clear_openai_auth_files,
-            launch_exe: Some("powershell.exe".to_string()),
-            launch_args,
-            theme_vbs: None,
-        };
-        let warn_bits = spawn_in_box_prepare(cfg, box_name, &req, 6000)?;
-        if (warn_bits & PREPARE_BIT_CHROME_FAILED) != 0 {
-            preflight_warns.push("Chrome Profile 预写入失败".to_string());
-        }
-        if let Some(scope) = clear_wincred {
-            if let Err(e) = record_antigravity_isolation(&box_user, scope) {
-                preflight_warns.push(format!("隔断已完成，但保存本地标记失败：{e}"));
+    let spawn_res = Command::new(cfg.start_exe())
+        .args(&args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("在临时登录沙盒内拉起登录终端失败：{e}"))
+        .and_then(|mut child| {
+            let code =
+                wait_for_in_box_worker_code(&mut child, CODEX_LOGIN_BOX, "临时登录启动器", 8000)?
+                    .unwrap_or(-1);
+            if code == PREPARE_EXIT_OK as i32 {
+                Ok(())
+            } else if code == PREPARE_EXIT_NOT_IN_SANDBOX as i32 {
+                Err("安全保护：临时登录启动器未处于 AgentBox_CodexLogin 沙盒内。".to_string())
+            } else {
+                Err(format!("临时登录启动器返回错误码：{code}"))
             }
-        }
-        if clear_openai_wincred {
-            write_openai_wincred_tombstone_marker(&box_user);
-        }
-        if clear_openai_auth_files {
-            write_openai_auth_files_tombstone_marker(&box_user);
-        }
-    } else {
-        let mut cmd = Command::new(&start_exe);
-        cmd.arg(format!("/box:{box_name}"))
-            .arg("powershell.exe")
-            .args(&launch_args);
-        cmd.spawn()
-            .map_err(|e| format!("在沙箱 [{box_name}] 中启动 codex login 失败: {e}"))?;
+        });
+
+    if let Err(e) = spawn_res {
+        let _ = cancel_temp_codex_login_with_ops(cfg, &session, &RealStartExeOps);
+        return Err(e);
     }
 
-    let prof_desc = effective_chrome_prof.unwrap_or("默认 Chrome");
-    let mut msg = format!(
-        "已通过隔离沙盒 [{box_name}] 发起 Codex 登录（浏览器: {prof_desc}），完成授权后将自动提取入库并还原沙盒状态。"
-    );
-    if !preflight_warns.is_empty() {
-        msg.push_str(&format!("（{}）", preflight_warns.join("；")));
-    }
-    Ok((msg, false))
+    session.phase = TempLoginPhase::Waiting;
+    session.status_note =
+        "已在独立临时沙盒启动 Codex 登录，授权完成后将自动校验、入库并销毁临时目录。"
+            .to_string();
+    save_temp_pending_login(cfg, &session, true)?;
+    Ok(session)
 }
 
 pub fn wake_target_in_box(
@@ -7033,7 +8781,7 @@ mod tests {
     fn updater_stale_history_preserves_still_active_read_rules() {
         let mut cfg = AppConfig::default();
         cfg.managed_install_dir_history = vec![r"D:\Apps\Old".into(), r"D:\Apps\Shared".into()];
-        let stale = stale_managed_rule_keys(&cfg, &[], &[], &[r"D:\Apps\Shared".into()], &[], &[]);
+        let stale = stale_managed_rule_keys(&cfg, &[], &[], &[r"D:\Apps\Shared".into()], &[], &[], &[]);
         assert!(stale.contains(&normalize_rule_key(r"ReadFilePath=D:\Apps\Old")));
         assert!(!stale.contains(&normalize_rule_key(r"ReadFilePath=D:\Apps\Shared")));
     }
@@ -9380,6 +11128,885 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    fn make_codex_sync_fixture(tag: &str, enabled_agents: &[&str]) -> (PathBuf, AppConfig, Vec<String>, Vec<String>) {
+        let tmp = make_temp_test_dir(tag);
+        let cfg = AppConfig {
+            user_home: r"C:\Users\demo".into(),
+            sandboxie_dir: tmp.display().to_string(),
+            sandbox_root_dir: tmp.join("boxes").display().to_string(),
+            managed_boxes: Some(vec!["box1".into()]),
+            enabled_agents: enabled_agents.iter().map(|s| (*s).into()).collect(),
+            ..AppConfig::default()
+        };
+        let boxes = vec!["box1".into()];
+        let mut lines = vec!["[box1]".into(), "Enabled=y".into()];
+        apply_sync_rules_in_memory(&mut lines, &cfg, &boxes);
+        fs::write(cfg.ini_path(), lines.join("\r\n")).unwrap();
+        (tmp, cfg, boxes, lines)
+    }
+
+    #[test]
+    fn codex_auth_temp_prefix_is_isolated() {
+        let (tmp, cfg, _boxes, lines) = make_codex_sync_fixture("codex_auth_tmp", &["codex"]);
+        let temp_pat = r"WriteFilePath=C:\Users\demo\.codex\.auth-*";
+        assert!(required_write_paths(&cfg).iter().any(|p| p == r"C:\Users\demo\.codex\.auth-*"));
+        assert!(lines.iter().any(|l| l == temp_pat));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_parent_uses_exact_normal_rule() {
+        let (tmp, cfg, _boxes, lines) = make_codex_sync_fixture("codex_normal_parent", &["codex"]);
+        let normal_parent = r"NormalFilePath=|C:\Users\demo\.codex";
+        let write_parent = r"WriteFilePath=|C:\Users\demo\.codex";
+        assert_eq!(required_normal_paths(&cfg), vec![r"|C:\Users\demo\.codex".to_string()]);
+        assert!(!required_write_paths(&cfg).iter().any(|p| p.eq_ignore_ascii_case(r"|C:\Users\demo\.codex")));
+        assert!(lines.iter().any(|l| l == normal_parent));
+        assert!(!lines.iter().any(|l| l == write_parent));
+        assert!(!lines.iter().any(|l| l == r"WriteFilePath=C:\Users\demo\.codex"));
+        assert!(lines.iter().any(|l| l == r"OpenPipePath=C:\"));
+        assert_eq!(check_gpt_auth_isolation_error(&cfg, "box1"), None);
+        assert!(box_has_codex_auth_write_isolation_rule(&cfg, "box1"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_shared_paths_remain_open() {
+        let (tmp, cfg, _boxes, lines) = make_codex_sync_fixture("codex_shared_open", &["codex"]);
+        for shared in [
+            r"OpenFilePath=C:\Users\demo\.codex\AGENTS.md",
+            r"OpenFilePath=C:\Users\demo\.codex\config.toml",
+            r"OpenFilePath=C:\Users\demo\.codex\skills",
+            r"OpenFilePath=C:\Users\demo\.codex\rules",
+            r"OpenFilePath=C:\Users\demo\.codex\plugins",
+        ] {
+            assert!(lines.iter().any(|l| l == shared), "missing shared rule {shared}");
+        }
+        for shared in required_open_paths(&cfg) {
+            assert!(
+                !required_write_paths(&cfg)
+                    .iter()
+                    .any(|p| overlaps_isolated_path(&shared, p)),
+                "shared path covered by WriteFilePath: {shared}"
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_and_antigravity_coexist_in_preflight() {
+        let (tmp, cfg, _boxes, lines) =
+            make_codex_sync_fixture("codex_ag_coexist", &["antigravity", "codex"]);
+        assert!(lines.iter().any(|l| l == r"NormalFilePath=|C:\Users\demo\.codex"));
+        assert!(lines.iter().any(|l| l == r"WriteFilePath=|C:\Users\demo\.gemini\antigravity"));
+        assert!(!lines.iter().any(|l| l == r"WriteFilePath=|C:\Users\demo\.codex"));
+        assert_eq!(check_gpt_auth_isolation_error(&cfg, "box1"), None);
+        assert_eq!(check_antigravity_auth_isolation_error(&cfg, "box1"), None);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_missing_normal_parent_and_auth_temp_block_preflight() {
+        let (tmp, cfg, _boxes, synced) = make_codex_sync_fixture("codex_missing_rules", &["codex"]);
+        for missing in [
+            r"NormalFilePath=|C:\Users\demo\.codex",
+            r"WriteFilePath=C:\Users\demo\.codex\.auth-*",
+        ] {
+            let mut stale_lines = synced.clone();
+            stale_lines.retain(|l| l != missing);
+            fs::write(cfg.ini_path(), stale_lines.join("\r\n")).unwrap();
+            assert_eq!(get_sandbox_snapshot(&cfg).managed[0].missing_count, 1);
+            assert!(
+                check_gpt_auth_isolation_error(&cfg, "box1")
+                    .unwrap()
+                    .contains(missing),
+                "preflight must report missing {missing}"
+            );
+            assert!(!box_has_codex_auth_write_isolation_rule(&cfg, "box1"));
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_legacy_write_parent_is_retired() {
+        let (tmp, cfg, boxes, synced) = make_codex_sync_fixture("codex_retire_legacy", &["codex"]);
+        let legacy = r"WriteFilePath=|C:\Users\demo\.codex";
+        let mut with_legacy = synced.clone();
+        with_legacy.push(legacy.into());
+        fs::write(cfg.ini_path(), with_legacy.join("\r\n")).unwrap();
+        assert!(
+            check_gpt_auth_isolation_error(&cfg, "box1").is_some(),
+            "legacy WriteFilePath=|.codex must fail preflight"
+        );
+        assert!(!box_has_codex_auth_write_isolation_rule(&cfg, "box1"));
+
+        apply_sync_rules_in_memory(&mut with_legacy, &cfg, &boxes);
+        assert!(!with_legacy.iter().any(|l| l == legacy));
+        assert_eq!(
+            with_legacy
+                .iter()
+                .filter(|l| *l == r"NormalFilePath=|C:\Users\demo\.codex")
+                .count(),
+            1
+        );
+        fs::write(cfg.ini_path(), with_legacy.join("\r\n")).unwrap();
+        assert_eq!(check_gpt_auth_isolation_error(&cfg, "box1"), None);
+        assert!(box_has_codex_auth_write_isolation_rule(&cfg, "box1"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_sync_is_idempotent_and_disabled_retires_managed_rules() {
+        let (tmp, mut cfg, boxes, synced) =
+            make_codex_sync_fixture("codex_idempotent_retire", &["codex"]);
+        let parent = r"NormalFilePath=|C:\Users\demo\.codex";
+        let temp_pat = r"WriteFilePath=C:\Users\demo\.codex\.auth-*";
+        let mut resynced = synced.clone();
+        resynced.retain(|l| l != parent && l != temp_pat);
+        apply_sync_rules_in_memory(&mut resynced, &cfg, &boxes);
+        assert_eq!(resynced.iter().filter(|l| *l == parent).count(), 1);
+        assert_eq!(resynced.iter().filter(|l| *l == temp_pat).count(), 1);
+        let once = resynced.clone();
+        apply_sync_rules_in_memory(&mut resynced, &cfg, &boxes);
+        assert_eq!(resynced, once);
+
+        cfg.enabled_agents = vec!["antigravity".into()];
+        let mut retired = synced;
+        apply_sync_rules_in_memory(&mut retired, &cfg, &boxes);
+        assert!(!retired.iter().any(|l| l == parent));
+        assert!(!retired.iter().any(|l| l == temp_pat));
+        assert!(required_normal_paths(&cfg).is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_inherited_and_process_scoped_conflicts_fail_closed() {
+        let (tmp, cfg, _boxes, synced) = make_codex_sync_fixture("codex_conflicts", &["codex"]);
+
+        // Direct conflicts in [box1]
+        for bad in [
+            r"OpenFilePath=|C:\Users\demo\.codex",
+            r"OpenFilePath=|C:\Users\demo\.codex\",
+            r"OpenPipePath=|C:\Users\demo\.codex",
+            r"ReadFilePath=|C:\Users\demo\.codex",
+            r"NormalFilePath=codex.exe,|C:\Users\demo\.codex",
+            r"WriteFilePath=|C:\Users\demo\.codex",
+            r"WriteFilePath=|C:\Users\demo\.codex\",
+            r"OpenFilePath=C:\Users\demo\.codex\.auth-abc123",
+        ] {
+            let mut bad_lines = synced.clone();
+            bad_lines.push(bad.into());
+            fs::write(cfg.ini_path(), bad_lines.join("\r\n")).unwrap();
+            assert!(
+                check_gpt_auth_isolation_error(&cfg, "box1").is_some(),
+                "must reject conflicting rule: {bad}"
+            );
+        }
+
+        // GlobalSettings inheritance conflict
+        let mut global_lines = vec![
+            "[GlobalSettings]".into(),
+            r"NormalFilePath=|C:\Users\demo\.codex".into(),
+        ];
+        global_lines.extend(synced.clone());
+        fs::write(cfg.ini_path(), global_lines.join("\r\n")).unwrap();
+        assert!(
+            check_gpt_auth_isolation_error(&cfg, "box1").is_some(),
+            "must reject GlobalSettings NormalFilePath=|.codex"
+        );
+
+        // Recursive Template inheritance conflict
+        let mut tpl_lines = vec![
+            "[Template_Outer]".into(),
+            "Template=Inner".into(),
+            "[Template_Inner]".into(),
+            r"NormalFilePath=|C:\Users\demo\.codex".into(),
+        ];
+        tpl_lines.extend(synced);
+        tpl_lines.push("Template=Outer".into());
+        fs::write(cfg.ini_path(), tpl_lines.join("\r\n")).unwrap();
+        assert!(
+            check_gpt_auth_isolation_error(&cfg, "box1").is_some(),
+            "must reject recursive Template NormalFilePath=|.codex"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_auth_temp_cleanup_preserves_directories_and_rejects_reparse_points() {
+        let tmp = make_temp_test_dir("codex_auth_cleanup");
+        let root = tmp.join("clean_root");
+        let codex_dir = root.join(".codex");
+        let auth_dir = codex_dir.join(".auth-backup");
+        let auth_dir_file = auth_dir.join("keep.txt");
+        let victim = tmp.join("external_victim");
+        let victim_file = victim.join("secret.txt");
+        fs::create_dir_all(&auth_dir).unwrap();
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(codex_dir.join(".auth-stale01"), b"secret").unwrap();
+        fs::write(&auth_dir_file, b"keep-dir").unwrap();
+        fs::write(codex_dir.join("config.toml"), b"model = \"gpt\"").unwrap();
+        fs::write(&victim_file, b"victim").unwrap();
+
+        let junction = codex_dir.join(".auth-linkdir");
+        let status = Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &victim.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let notes = clean_sandbox_gpt_auth_files(&root);
+        assert!(
+            notes.iter().any(|n| n.contains("安全拦截") && n.contains(".auth-linkdir")),
+            "expected reparse point intercept note, got: {notes:?}"
+        );
+        assert!(!codex_dir.join(".auth-stale01").exists());
+        assert!(auth_dir.is_dir(), ".auth-* directory must be preserved");
+        assert!(auth_dir_file.is_file());
+        assert!(codex_dir.join("config.toml").is_file());
+        assert!(victim_file.is_file(), "reparse target must not be deleted");
+
+        let _ = fs::remove_dir(&junction);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_temp_login_box_rules_isolation_and_ownership() {
+        let tmp = make_temp_test_dir("codex_temp_rules");
+        let host_home = tmp.join("HostHome");
+        let sb_root = tmp.join("Sandboxes");
+        let sbie_dir = tmp.join("Sbie");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::create_dir_all(&sbie_dir).unwrap();
+        let cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: sbie_dir.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec![]),
+            enabled_agents: vec!["codex".into()],
+            ..AppConfig::default()
+        };
+        let ini_path = cfg.ini_path();
+        fs::write(&ini_path, "[GlobalSettings]\r\n").unwrap();
+        assert_eq!(
+            inspect_temp_codex_login_box(&cfg, None),
+            TempCodexLoginBoxStatus::Missing
+        );
+        // Reserved name cannot be used for managed boxes
+        assert!(validate_box_name_for_manage(CODEX_LOGIN_BOX).is_err());
+
+        // Official ensure writes minimal standard-isolation section and owner record
+        let mock = MockRuntimeOps::stopped();
+        assert!(ensure_temp_codex_login_box_with_ops(&cfg, &mock).unwrap().is_none());
+        assert_eq!(
+            inspect_temp_codex_login_box(&cfg, None),
+            TempCodexLoginBoxStatus::Ready
+        );
+        let lines = read_ini_lines_auto(&ini_path).unwrap();
+        let spec = build_temp_codex_login_section_lines(&cfg, &lines).unwrap();
+        assert!(!spec.iter().any(|l| l.starts_with("OpenPipePath=")));
+        assert!(!spec.iter().any(|l| l.starts_with("OpenFilePath=")));
+        assert!(!spec.iter().any(|l| l.starts_with("NormalFilePath=")));
+        assert!(!spec.iter().any(|l| l.starts_with("BreakoutProcess=")));
+        assert!(!spec.iter().any(|l| l.starts_with("RecoverFolder=")));
+        assert!(spec.iter().any(|l| l == "OriginalToken=n"));
+        assert!(spec.iter().any(|l| l == "DontOpenForBoxed=y"));
+        assert!(spec.iter().any(|l| l == "BlockNetworkFiles=y"));
+        assert!(spec.iter().any(|l| l == "AutoRecover=n"));
+        assert!(spec.iter().any(|l| l == "AutoDelete=n"));
+        assert!(spec.iter().any(|l| l == &format!(r"WriteFilePath={}\.codex", host_home.display())));
+        assert!(!spec.iter().any(|l| l == &format!(r"WriteFilePath=|{}\.codex", host_home.display())));
+        assert!(spec.iter().any(|l| l == &format!("ClosedFilePath={AGENTBOX_LOCAL_DATA_CLOSED_RULE}")));
+
+        // Hidden from managed & unmanaged snapshot lists once owned
+        let snap = get_sandbox_snapshot(&cfg);
+        assert!(snap.managed.is_empty());
+        assert!(!snap.unmanaged_names.iter().any(|n| is_internal_codex_login_box(n)));
+
+        // Legacy edit/remove must reject internal box
+        let mut cfg_mut = cfg.clone();
+        let cfg_path = tmp.join("config.json");
+        assert!(update_existing_sandbox_with_ops(&mut cfg_mut, &cfg_path, CODEX_LOGIN_BOX, "Other", "#00cc66", &mock).is_err());
+        assert!(remove_existing_sandbox_with_ops(&mut cfg_mut, &cfg_path, CODEX_LOGIN_BOX, false, &mock).is_err());
+
+        // Inheritance / process-scoped / OpenCredentials / OpenKeyPath conflicts fail closed
+        for bad_line in [
+            "OpenCredentials=y",
+            "OpenProtectedStorage=y",
+            "UseRuleSpecificity=y",
+            "NoSecurityIsolation=y",
+            r"OpenPipePath=C:\",
+            r"OpenPipePath=codex.exe,C:\",
+            r"OpenPipePath=\Device\Mup\*",
+            r"OpenFilePath=%USERPROFILE%\.codex",
+            r"OpenIpcPath=\RPC Control\protected_storage",
+            r"OpenKeyPath=HKCR\http",
+            r"OpenKeyPath=HKCU\Software\AgentBox",
+        ] {
+            let mut bad_ini = vec!["[GlobalSettings]".to_string(), bad_line.to_string()];
+            bad_ini.extend(lines[1..].iter().cloned());
+            assert!(
+                check_temp_codex_login_box_isolation_error(&cfg, &bad_ini).is_some(),
+                "expected conflict for {bad_line}"
+            );
+        }
+
+        // Realistic Sandboxie-Plus Templates.ini (including BaseNamedObjects OpenIpcPath wildcards)
+        // must NOT trigger false-positive Unsafe on \RPC Control\protected_storage.
+        fs::write(
+            sbie_dir.join("Templates.ini"),
+            concat!(
+                "[DefaultTemplates]\r\n",
+                "Template=OpenWinInetCache\r\n",
+                "Template=OnScreenKeyboard\r\n",
+                "Template=WeTypeIME\r\n",
+                "Template=Edge_Fix\r\n",
+                "Template=OfficeClickToRun\r\n",
+                "Template=WindowsLive\r\n",
+                "[Template_OpenWinInetCache]\r\n",
+                "OpenIpcPath=*\\BaseNamedObjects\\windows_webcache_counters_*\r\n",
+                "[Template_OnScreenKeyboard]\r\n",
+                "OpenIpcPath=*\\BaseNamedObjects*\\UIA_CONNECT_EVENT_*\r\n",
+                "[Template_WeTypeIME]\r\n",
+                "OpenFilePath=%LocalAppData%\\WeType\\cache\r\n",
+                "[Template_Edge_Fix]\r\n",
+                "OpenFilePath=%LocalAppData%\\Microsoft\\Edge\\User Data\\Crashpad\r\n",
+                "[Template_OfficeClickToRun]\r\n",
+                "OpenIpcPath=*\\BaseNamedObjects\\ClickToRun_*\r\n",
+                "[Template_WindowsLive]\r\n",
+                "OpenFilePath=%LocalAppData%\\Microsoft\\Windows Live\\cache\r\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_temp_codex_login_box(&cfg, Some(&lines)),
+            TempCodexLoginBoxStatus::Ready
+        );
+        assert!(!ipc_rule_matches_protected_storage(
+            r"*\BaseNamedObjects\windows_webcache_counters_*"
+        ));
+        assert!(!ipc_rule_matches_protected_storage(
+            r"*\BaseNamedObjects*\UIA_CONNECT_EVENT_*"
+        ));
+        for bad_ipc in [
+            "*",
+            r"*\*",
+            r"*\protected_storage",
+            r"*\protected*",
+            r"\RPC Control\*",
+            r"\RPC Control\protected_storage",
+        ] {
+            assert!(
+                ipc_rule_matches_protected_storage(bad_ipc),
+                "expected IPC rule to match protected_storage: {bad_ipc}"
+            );
+            let mut bad_ini = vec!["[GlobalSettings]".to_string(), format!("OpenIpcPath={bad_ipc}")];
+            bad_ini.extend(lines[1..].iter().cloned());
+            assert!(
+                matches!(
+                    inspect_temp_codex_login_box(&cfg, Some(&bad_ini)),
+                    TempCodexLoginBoxStatus::Unsafe(_)
+                ),
+                "expected Unsafe for OpenIpcPath={bad_ipc}"
+            );
+        }
+
+        // Removing owner file turns section into OwnershipConflict (never auto-adopted)
+        fs::remove_file(cfg.codex_login_owner_path()).unwrap();
+        assert!(matches!(
+            inspect_temp_codex_login_box(&cfg, None),
+            TempCodexLoginBoxStatus::OwnershipConflict(_)
+        ));
+        let snap2 = get_sandbox_snapshot(&cfg);
+        assert!(snap2.unmanaged_names.iter().any(|n| is_internal_codex_login_box(n)));
+
+        // Re-ensure refuses to overwrite OwnershipConflict
+        assert!(ensure_temp_codex_login_box_with_ops(&cfg, &mock).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_temp_login_oauth_url_and_browser_plans() {
+        let valid = "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_123&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid";
+        assert_eq!(validate_codex_oauth_url(valid).as_deref(), Ok(valid));
+        for bad in [
+            "http://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback",
+            "https://evil.example/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback",
+            "https://auth.openai.com/oauth/authorize?redirect_uri=https%3A%2F%2Fevil.example%2Fauth%2Fcallback",
+            "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A80%2Fauth%2Fcallback",
+            "https://auth.openai.com/oauth/authorize?a=\"b&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback",
+            "https://user@auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback",
+        ] {
+            assert!(validate_codex_oauth_url(bad).is_err(), "should reject {bad}");
+        }
+
+        let tmp = make_temp_test_dir("codex_browser_plan");
+        let fake_chrome = tmp.join("chrome.exe");
+        fs::write(&fake_chrome, b"MZ").unwrap();
+        let mut cfg = AppConfig {
+            user_home: tmp.join("Home").to_string_lossy().into_owned(),
+            chrome_exe: fake_chrome.to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        };
+        let sid = "1700000000-1234-abcdef01";
+
+        // TemporaryChrome uses isolated --user-data-dir + --incognito and NO --profile-directory
+        match build_temp_login_browser_launch(&cfg, sid, &CodexLoginBrowser::TemporaryChrome, valid)
+            .unwrap()
+        {
+            BrowserLaunchPlan::Chrome { args, .. } => {
+                assert!(args.iter().any(|a| a.starts_with("--user-data-dir=")));
+                assert!(args.iter().any(|a| a == "--incognito"));
+                assert!(!args.iter().any(|a| a.starts_with("--profile-directory=")));
+                assert!(!args.iter().any(|a| a == "--no-sandbox"));
+            }
+            _ => panic!("expected Chrome launch plan"),
+        }
+
+        // SystemDefault works even when Chrome is missing
+        cfg.chrome_exe.clear();
+        assert!(matches!(
+            build_temp_login_browser_launch(&cfg, sid, &CodexLoginBrowser::SystemDefault, valid),
+            Ok(BrowserLaunchPlan::SystemDefault { .. })
+        ));
+        // Missing Chrome MUST NOT silently downgrade TemporaryChrome
+        assert!(
+            build_temp_login_browser_launch(&cfg, sid, &CodexLoginBrowser::TemporaryChrome, valid)
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_temp_login_finalize_cleanup_and_v2_pending() {
+        let tmp = make_temp_test_dir("codex_temp_finalize");
+        let host_home = tmp.join("HostHome");
+        let sb_root = tmp.join("Sandboxes");
+        let sbie_dir = tmp.join("Sbie");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::create_dir_all(&sbie_dir).unwrap();
+        let cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: sbie_dir.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec![]),
+            enabled_agents: vec!["codex".into()],
+            ..AppConfig::default()
+        };
+        fs::write(cfg.ini_path(), "[GlobalSettings]\r\n").unwrap();
+        let mock_stopped = MockRuntimeOps::stopped();
+        ensure_temp_codex_login_box_with_ops(&cfg, &mock_stopped).unwrap();
+
+        let box_root = sb_root.join(CODEX_LOGIN_BOX);
+        let auth_path = box_root.join(r"user\current\.codex\auth.json");
+        fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+        let make_jwt = |email: &str, plan: &str| {
+            let hdr = encode_base64(br#"{"alg":"none"}"#).replace('=', "");
+            let pay = encode_base64(
+                format!(
+                    r#"{{"email":"{email}","https://api.openai.com/auth":{{"chatgpt_plan_type":"{plan}"}}}}"#
+                )
+                .as_bytes(),
+            )
+            .replace('=', "");
+            format!("{hdr}.{pay}.sig")
+        };
+        let oauth_bytes = format!(
+            r#"{{"tokens":{{"id_token":"{}","access_token":"tok_abc"}}}}"#,
+            make_jwt("temp@example.com", "plus")
+        )
+        .into_bytes();
+        // API-key-only file MUST NOT satisfy OAuth login readiness
+        fs::write(&auth_path, br#"{"OPENAI_API_KEY":"sk-test-only-1234567890"}"#).unwrap();
+        let session = TempCodexLoginSession {
+            version: 2,
+            session_id: "1700000000-4242-deadbeef".into(),
+            started_at: 1700000000,
+            phase: TempLoginPhase::Waiting,
+            browser: CodexLoginBrowser::TemporaryChrome,
+            imported_profile_id: None,
+            status_note: String::new(),
+        };
+        save_temp_pending_login(&cfg, &session, false).unwrap();
+        assert!(!is_temp_codex_login_auth_ready(&cfg, &session));
+
+        // Valid OAuth tokens succeed and finalize imports + wipes box_root while keeping owner.json
+        fs::write(&auth_path, &oauth_bytes).unwrap();
+        assert!(is_temp_codex_login_auth_ready(&cfg, &session));
+        // PID unknown must fail closed before import/cleanup
+        assert!(
+            finalize_temp_codex_login_with_ops(&cfg, &session, &MockRuntimeOps::unknown("boom"))
+                .is_err()
+        );
+        assert!(auth_path.is_file());
+
+        // Create a temporary browser dir to verify cleanup
+        let bdir = cfg.codex_login_browser_root().join(&session.session_id);
+        fs::create_dir_all(&bdir).unwrap();
+        fs::write(bdir.join("prefs"), b"x").unwrap();
+
+        let res = finalize_temp_codex_login_with_ops(&cfg, &session, &mock_stopped).unwrap();
+        assert!(res.cleanup_error.is_none());
+        assert!(res.imported_profile_id.is_some());
+        assert!(res.updated_session.is_none());
+        assert!(!box_root.exists());
+        assert!(!bdir.exists());
+        assert!(cfg.codex_login_owner_path().is_file());
+        assert!(load_pending_login(&cfg).unwrap().is_none());
+        assert_eq!(list_codex_auth_profiles(&cfg).len(), 1);
+
+        // CleanupPending retry MUST NOT re-import!
+        let cleanup_pending = TempCodexLoginSession {
+            phase: TempLoginPhase::CleanupPending,
+            imported_profile_id: res.imported_profile_id.clone(),
+            ..session.clone()
+        };
+        save_temp_pending_login(&cfg, &cleanup_pending, false).unwrap();
+        let retry = finalize_temp_codex_login_with_ops(&cfg, &cleanup_pending, &mock_stopped).unwrap();
+        assert!(retry.cleanup_error.is_none());
+        assert_eq!(list_codex_auth_profiles(&cfg).len(), 1);
+
+        // Unknown version fails closed; clear_invalid_pending_login preserves pending_login.bak!
+        let bak = login_backup_path(&cfg);
+        fs::create_dir_all(bak.parent().unwrap()).unwrap();
+        fs::write(&bak, b"precious-backup").unwrap();
+        fs::write(pending_login_path(&cfg), r#"{"version":99}"#).unwrap();
+        assert!(load_pending_login(&cfg).is_err());
+        assert!(clear_invalid_pending_login(&cfg).unwrap());
+        assert!(bak.is_file());
+        assert_eq!(fs::read(&bak).unwrap(), b"precious-backup");
+
+        // Reparse point inside box_root stops cleanup without deleting external target
+        let victim = tmp.join("ExternalVictim");
+        let victim_file = victim.join("keep.txt");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(&victim_file, b"keep").unwrap();
+        fs::create_dir_all(&box_root).unwrap();
+        let junc = box_root.join("linked");
+        let status = Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J", &junc.to_string_lossy(), &victim.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(clear_temp_codex_login_box_with_ops(&cfg, None, &box_root, &mock_stopped).is_err());
+        assert!(victim_file.is_file());
+        let _ = fs::remove_dir(&junc);
+
+        // Sweep removes stale browser dirs, preserves current session dir, and skips junctions
+        let keep_dir = cfg.codex_login_browser_root().join("20261220-keep-0001");
+        let stale_dir = cfg.codex_login_browser_root().join("20261219-old-0002");
+        let junc_dir = cfg.codex_login_browser_root().join("20261219-junc-0003");
+        fs::create_dir_all(&keep_dir).unwrap();
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(keep_dir.join("lock"), b"1").unwrap();
+        fs::write(stale_dir.join("old"), b"2").unwrap();
+        let st = Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J", &junc_dir.to_string_lossy(), &victim.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        sweep_stale_temp_login_browser_dirs(&cfg, Some("20261220-keep-0001"));
+        assert!(keep_dir.is_dir());
+        assert!(!stale_dir.exists());
+        assert!(victim_file.is_file());
+        let _ = fs::remove_dir(&junc_dir);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remove_dir_tree_handles_real_ntfs_readonly_rhs_hardlinks_and_junctions() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+            GetFileAttributesW, SetFileAttributesW,
+        };
+        let get_attrs = |p: &Path| -> u32 {
+            let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
+            w.push(0);
+            unsafe { GetFileAttributesW(w.as_ptr()) }
+        };
+        let set_attrs = |p: &Path, attrs: u32| {
+            let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
+            w.push(0);
+            let ok = unsafe { SetFileAttributesW(w.as_ptr(), attrs) };
+            assert_ne!(ok, 0, "SetFileAttributesW failed for {}", p.display());
+        };
+        let clear_attrs_for_cleanup = |p: &Path| {
+            if p.exists() {
+                let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
+                w.push(0);
+                unsafe {
+                    SetFileAttributesW(w.as_ptr(), windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL);
+                }
+            }
+        };
+
+        let tmp = make_temp_test_dir("ntfs_readonly_del");
+
+        // 1. Empty root directory with FILE_ATTRIBUTE_READONLY
+        let ro_empty = tmp.join("ro_empty");
+        fs::create_dir_all(&ro_empty).unwrap();
+        set_attrs(&ro_empty, FILE_ATTRIBUTE_READONLY);
+        assert_ne!(get_attrs(&ro_empty) & FILE_ATTRIBUTE_READONLY, 0);
+        remove_dir_tree_no_follow(&ro_empty, &ro_empty).unwrap();
+        assert!(matches!(
+            fs::symlink_metadata(&ro_empty),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        ));
+
+        // 2. Root directory with READONLY | SYSTEM | HIDDEN
+        let rhs_empty = tmp.join("rhs_empty");
+        fs::create_dir_all(&rhs_empty).unwrap();
+        set_attrs(
+            &rhs_empty,
+            FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN,
+        );
+        remove_dir_tree_no_follow(&rhs_empty, &rhs_empty).unwrap();
+        assert!(matches!(
+            fs::symlink_metadata(&rhs_empty),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        ));
+
+        // 3. Nested read-only dirs + read-only files + RHS desktop.ini and DONT-USE.TXT
+        let tree = tmp.join("rhs_tree");
+        let sub = tree.join("sub_ro").join("leaf_ro");
+        let desktop_ini = tree.join("desktop.ini");
+        let dont_use = tree.join("DONT-USE.TXT");
+        let ro_file = sub.join("secret.dat");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(&desktop_ini, b"[.ShellClassInfo]\r\n").unwrap();
+        fs::write(&dont_use, b"sandboxie").unwrap();
+        fs::write(&ro_file, b"payload").unwrap();
+        set_attrs(
+            &desktop_ini,
+            FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
+        );
+        set_attrs(
+            &dont_use,
+            FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
+        );
+        set_attrs(&ro_file, FILE_ATTRIBUTE_READONLY);
+        set_attrs(&sub, FILE_ATTRIBUTE_READONLY);
+        set_attrs(tree.join("sub_ro").as_path(), FILE_ATTRIBUTE_READONLY);
+        set_attrs(&tree, FILE_ATTRIBUTE_READONLY);
+        remove_dir_tree_no_follow(&tree, &tree).unwrap();
+        assert!(matches!(
+            fs::symlink_metadata(&tree),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        ));
+
+        // 4. In-box junction pointing to external READONLY dir containing READONLY file
+        let ext_dir = tmp.join("ext_ro_dir");
+        let ext_file = ext_dir.join("keep.txt");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(&ext_file, b"external-data").unwrap();
+        set_attrs(&ext_file, FILE_ATTRIBUTE_READONLY);
+        set_attrs(&ext_dir, FILE_ATTRIBUTE_READONLY);
+
+        let box_with_junc = tmp.join("box_with_junc");
+        fs::create_dir_all(&box_with_junc).unwrap();
+        let inner_junc = box_with_junc.join("junc");
+        let st = Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &inner_junc.to_string_lossy(),
+                &ext_dir.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        set_attrs(&box_with_junc, FILE_ATTRIBUTE_READONLY);
+
+        let err = remove_dir_tree_no_follow(&box_with_junc, &box_with_junc).unwrap_err();
+        assert!(err.contains("安全拦截"), "unexpected err: {err}");
+        assert!(ext_dir.is_dir());
+        assert_ne!(get_attrs(&ext_dir) & FILE_ATTRIBUTE_READONLY, 0);
+        assert_eq!(fs::read(&ext_file).unwrap(), b"external-data");
+        assert_ne!(get_attrs(&ext_file) & FILE_ATTRIBUTE_READONLY, 0);
+        let _ = fs::remove_dir(&inner_junc);
+        clear_attrs_for_cleanup(&box_with_junc);
+
+        // 5. Root itself as junction & ancestor as junction are immediately rejected
+        let root_junc = tmp.join("root_junc");
+        let st = Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &root_junc.to_string_lossy(),
+                &ext_dir.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(
+            remove_dir_tree_no_follow(&root_junc, &root_junc)
+                .unwrap_err()
+                .contains("安全拦截")
+        );
+        let child_under_junc = root_junc.join("child");
+        assert!(
+            remove_dir_tree_no_follow(&child_under_junc, &child_under_junc)
+                .unwrap_err()
+                .contains("安全拦截")
+        );
+        assert_ne!(get_attrs(&ext_dir) & FILE_ATTRIBUTE_READONLY, 0);
+        assert_ne!(get_attrs(&ext_file) & FILE_ATTRIBUTE_READONLY, 0);
+        let _ = fs::remove_dir(&root_junc);
+
+        // 6. Hard link inside box pointing to external READONLY file:
+        //    FileDispositionInfoEx deletes only the link while preserving external READONLY bit.
+        let hl_box = tmp.join("hl_box");
+        fs::create_dir_all(&hl_box).unwrap();
+        let hl_path = hl_box.join("linked_secret.txt");
+        fs::hard_link(&ext_file, &hl_path).unwrap();
+        remove_dir_tree_no_follow(&hl_box, &hl_box).unwrap();
+        assert!(matches!(
+            fs::symlink_metadata(&hl_box),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(ext_file.is_file());
+        assert_eq!(fs::read(&ext_file).unwrap(), b"external-data");
+        assert_ne!(get_attrs(&ext_file) & FILE_ATTRIBUTE_READONLY, 0);
+
+        // 7. Cancel login entering CleanupPending (imported_profile_id: None) retry creates no profile
+        let host_home = tmp.join("HostHome");
+        let sb_root = tmp.join("Sandboxes");
+        let sbie_dir = tmp.join("Sbie");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&sb_root).unwrap();
+        fs::create_dir_all(&sbie_dir).unwrap();
+        let cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: sbie_dir.to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec![]),
+            enabled_agents: vec!["codex".into()],
+            ..AppConfig::default()
+        };
+        fs::write(cfg.ini_path(), "[GlobalSettings]\r\n").unwrap();
+        let mock_stopped = MockRuntimeOps::stopped();
+        ensure_temp_codex_login_box_with_ops(&cfg, &mock_stopped).unwrap();
+        let box_root = sb_root.join(CODEX_LOGIN_BOX);
+        fs::create_dir_all(&box_root).unwrap();
+        set_attrs(&box_root, FILE_ATTRIBUTE_READONLY);
+        let canceled = TempCodexLoginSession {
+            version: 2,
+            session_id: "1700000001-cancel-abcd1234".into(),
+            started_at: 1700000001,
+            phase: TempLoginPhase::CleanupPending,
+            browser: CodexLoginBrowser::TemporaryChrome,
+            imported_profile_id: None,
+            status_note: String::new(),
+        };
+        save_temp_pending_login(&cfg, &canceled, false).unwrap();
+        let res = finalize_temp_codex_login_with_ops(&cfg, &canceled, &mock_stopped).unwrap();
+        assert!(res.cleanup_error.is_none());
+        assert!(res.imported_profile_id.is_none());
+        assert!(res.updated_session.is_none());
+        assert!(matches!(
+            fs::symlink_metadata(&box_root),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(list_codex_auth_profiles(&cfg).is_empty());
+        assert!(load_pending_login(&cfg).unwrap().is_none());
+
+        clear_attrs_for_cleanup(&ext_file);
+        clear_attrs_for_cleanup(&ext_dir);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_restore_cleans_auth_temp_files_and_preserves_directories() {
+        let tmp = make_temp_test_dir("codex_restore_tmp");
+        let host_home = tmp.join("HostHome");
+        let sb_root = tmp.join("Sandboxes");
+        let box_user = sb_root.join(r"box_runner\user\current");
+        let codex_dir = box_user.join(".codex");
+        let auth_path = codex_dir.join("auth.json");
+        let auth_dir = codex_dir.join(".auth-history");
+        let auth_dir_file = auth_dir.join("keep.txt");
+        let stale_tmp = codex_dir.join(".auth-leftover");
+        fs::create_dir_all(&auth_dir).unwrap();
+        fs::write(&auth_dir_file, b"keep").unwrap();
+        fs::write(&stale_tmp, b"temp-secret").unwrap();
+        fs::write(&auth_path, br#"{"tokens":{"id_token":"x"}}"#).unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: host_home.to_string_lossy().into_owned(),
+            sandboxie_dir: tmp.join("Sbie").to_string_lossy().into_owned(),
+            sandbox_root_dir: sb_root.to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        };
+        cfg.add_managed_box("box_runner");
+        let session = VaultCodexLoginSession {
+            runner_box: "box_runner".into(),
+            login_chrome_profile: None,
+            box_user_dir: box_user,
+            auth_file_path: auth_path.clone(),
+            prev_auth_backup_path: None,
+            started_at: login_timestamp(),
+            status_note: String::new(),
+            isolation_failed: false,
+        };
+        save_pending_login(&cfg, &session, None).unwrap();
+        restore_codex_login_runner_box_with_ops(&cfg, &session, &MockRuntimeOps::stopped())
+            .unwrap();
+        assert!(!auth_path.exists());
+        assert!(!stale_tmp.exists());
+        assert!(auth_dir.is_dir());
+        assert!(auth_dir_file.is_file());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_login_rejects_placeholder_auth() {
+        let tmp = make_temp_test_dir("codex_placeholder_auth");
+        let box_user = tmp.join("user");
+        let codex_dir = box_user.join(".codex");
+        let auth_path = codex_dir.join("auth.json");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let session = VaultCodexLoginSession {
+            runner_box: "box1".into(),
+            login_chrome_profile: None,
+            box_user_dir: box_user,
+            auth_file_path: auth_path.clone(),
+            prev_auth_backup_path: None,
+            started_at: login_timestamp(),
+            status_note: String::new(),
+            isolation_failed: false,
+        };
+        for placeholder in [
+            b"".as_slice(),
+            b"{}".as_slice(),
+            br#"{"status":"initializing"}"#.as_slice(),
+            br#"{"tokens":{}}"#.as_slice(),
+        ] {
+            fs::write(&auth_path, placeholder).unwrap();
+            assert!(!is_vault_codex_login_auth_ready(&session));
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn antigravity_preflight_and_migration_are_independent_of_launch_target() {
         let tmp = make_temp_test_dir("ag_preflight");
@@ -10056,6 +12683,7 @@ mod tests {
         let req_open = required_open_paths(&cfg);
         let req_write = required_write_paths(&cfg);
         let req_read = required_read_paths(&cfg);
+        let req_normal = required_normal_paths(&cfg);
         let req_closed = required_closed_paths(&cfg);
         let req_linger = required_linger_processes(&cfg);
         let stale = stale_managed_rule_keys(
@@ -10063,6 +12691,7 @@ mod tests {
             &req_open,
             &req_write,
             &req_read,
+            &req_normal,
             &req_closed,
             &req_linger,
         );
@@ -10392,29 +13021,8 @@ mod tests {
             }
         };
 
-        let mut unknown = make_box("unknown", 0, false);
-        unknown.probe_error = Some("probe failed".into());
-        let boxes = vec![
-            unknown,
-            make_box("running_codex", 2, true),
-            make_box("stopped_codex", 0, true),
-            make_box("stopped_empty", 0, false),
-            make_box("running_empty", 1, false),
-        ];
-        assert_eq!(
-            pick_codex_login_runner_box(&boxes, |_| true).as_deref(),
-            Some("stopped_empty")
-        );
-        assert_eq!(
-            pick_codex_login_runner_box(&boxes, |n| n != "stopped_empty").as_deref(),
-            None
-        );
-        assert_eq!(
-            pick_codex_login_runner_box(&boxes, |n| n.starts_with("running_")).as_deref(),
-            None
-        );
-
-        // Non-polluting finalize: imports new login into vault AND restores runner box's prior auth.json
+        let _ = make_box;
+        // Legacy V1 non-polluting finalize: imports new login into vault AND restores runner box's prior auth.json
         let tmp = std::env::temp_dir().join(format!(
             "agent_box_test_vault_login_finalize_{}",
             std::process::id()
@@ -10449,7 +13057,7 @@ mod tests {
         )
         .into_bytes();
         let new_bytes = format!(
-            r#"{{"tokens":{{"id_token":"{}"}}}}"#,
+            r#"{{"tokens":{{"id_token":"{}","access_token":"tok_new"}}}}"#,
             make_jwt("fresh_login@example.com", "plus")
         )
         .into_bytes();
@@ -10469,7 +13077,10 @@ mod tests {
         save_pending_login(&cfg, &session, Some(&prev_bytes)).unwrap();
         let json = fs::read_to_string(pending_login_path(&cfg)).unwrap();
         assert!(!json.contains("id_token") && !json.contains("not persisted"));
-        let session = load_pending_login(&cfg).unwrap().unwrap();
+        let session = match load_pending_login(&cfg).unwrap().unwrap() {
+            PendingCodexLogin::LegacyBorrowed(s) => s,
+            other => panic!("expected legacy pending session, got {other:?}"),
+        };
         assert_eq!(session.runner_box, "box_runner");
         assert_eq!(fs::read(login_backup_path(&cfg)).unwrap(), prev_bytes);
         assert!(!is_vault_codex_login_auth_ready(&session));

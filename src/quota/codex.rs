@@ -205,7 +205,7 @@ pub(crate) fn query_profile(
         if cancel.load(Ordering::Relaxed) {
             return Err(QuotaError::new(QuotaErrorKind::Network, "查询已取消"));
         }
-        if !sandboxie::is_valid_box_name(name) {
+        if !sandboxie::is_valid_box_name(name) || sandboxie::is_internal_codex_login_box(name) {
             continue;
         }
         let Ok(box_dir) = sandboxie::resolve_box_data_dir_authoritative(cfg, name) else {
@@ -242,7 +242,7 @@ pub(crate) fn query_host(
             if cancel.load(Ordering::Relaxed) {
                 return Err(QuotaError::new(QuotaErrorKind::Network, "查询已取消"));
             }
-            if !sandboxie::is_valid_box_name(name) {
+            if !sandboxie::is_valid_box_name(name) || sandboxie::is_internal_codex_login_box(name) {
                 continue;
             }
             if ctx.cfg.get_box_codex_auth_profile(name) != Some(sandboxie::CODEX_AUTH_BIND_HOST) {
@@ -261,10 +261,14 @@ pub(crate) fn query_box(
     box_name: &str,
     cancel: &AtomicBool,
 ) -> Result<QuotaReport, QuotaError> {
-    if !sandboxie::is_valid_box_name(box_name) {
+    if !sandboxie::is_valid_box_name(box_name) || sandboxie::is_internal_codex_login_box(box_name) {
         return Err(QuotaError::new(
             QuotaErrorKind::SandboxBlocked,
-            "非法沙盒名称",
+            if sandboxie::is_internal_codex_login_box(box_name) {
+                "内部临时登录沙盒不支持额度查询"
+            } else {
+                "非法沙盒名称"
+            },
         ));
     }
     let root = sandboxie::resolve_box_data_dir_authoritative(&ctx.cfg, box_name).map_err(|_| {

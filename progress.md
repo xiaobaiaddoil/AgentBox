@@ -1444,3 +1444,115 @@
   - `src/ui.rs`：新增 `quota_bucket_ring`、`is_weekly_bucket`、`is_primary_weekly_group`、`quota_weekly_sort_key`，收紧 `quota_card` 布局并更新/新增 UI 回归测试
   - `progress.md`：追加本轮改动与验证记录
 - 回滚方式：在 `feature/account-quota` 上执行 `git revert HEAD` 即可撤销源码改动；可执行程序可用本次生成的 `AgentBox.old.*.exe` 恢复。
+
+
+## 2026-12-20 - Task: 按方案 D1 修复 Codex 0.179.0 原子认证保存规则与登录盒选择/清理加固
+
+### What was done
+- 按 Codex 主分析报告（方案 D1）改造未提交草稿，保留 `r".codex\.auth-*"` 并将 `.codex` 父目录规则由草稿的 `WriteFilePath=|<user_home>\.codex` 替换为精确 `NormalFilePath=|<user_home>\.codex`（前导 `|` 禁止隐式 `*` 追加），保留 Antigravity 的 `WriteFilePath=|<user_home>\.gemini\antigravity` 与 6 项共享路径不变，并在 `r".codex\.tmp"` 旁注明 Sandboxie-Plus 隐式追加 `*` 限制。
+- 在规则生成、快照 `missing_count`、幂等同步、冲突清理与预检（`check_preset_auth_isolation_error`）中全链路接入 `required_normal_paths`：严格仅豁免直接声明于 `[box_name]` 且无进程前缀的托管 `NormalFilePath=|<user_home>\.codex`；对残留草稿 `WriteFilePath=|<user_home>\.codex`（含尾反斜杠变体）、进程前缀规则、`GlobalSettings`/`Template_*` 继承冲突与 `OpenFilePath`/`OpenPipePath`/`ReadFilePath` 覆盖（含尾反斜杠变体）一律 Fail-Closed 拦截；同步自动退役旧草稿规则，停用 Codex 预设时自动退役 `NormalFilePath` 与 `.auth-*`。
+- 更新 `box_has_codex_auth_write_isolation_rule` 扫描全部重复段，要求同时具备 `auth.json`、`.auth-*`、`NormalFilePath=|<user_home>\.codex` 且不含 `WriteFilePath=|<user_home>\.codex`。
+- 新增受保护清理辅助函数 `clean_codex_auth_temp_files`（重解析点拦截、仅删除普通文件、绝不递归删除 `.auth-*` 目录、报告非 `NotFound` 错误），接入 `clean_sandbox_gpt_auth_files` 与确认停止后的 `restore_codex_login_runner_box_with_ops`（非 `NotFound` 告警返回 `Err`）。
+- 借用登录沙盒（`pick_codex_login_runner_box` 与 `start_vault_codex_login`）排除 `codex_auth_profile.is_some()` 及存在物理绑定标记的空盒；UI `add_account_blocker` 区分“空闲盒仅缺同步配置/原子保存规则”与“没有符合条件的登录沙盒”。
+- 同步更新 `docs/ARCHITECTURE_AND_GUIDE.md`、新增共同记忆 `.agents/memory/notes/2026-12-20-codex-atomic-auth-save.md`、更新 `.agents/memory/INDEX.md`，并在 `.agents/memory/notes/2026-12-17-sandbox-full-host-access.md` 末尾追加更正小节。
+
+### Testing
+- `zsh -c "cargo test --offline --quiet"`：**233 passed; 0 failed; 0 ignored; finished in 1.67s**（替换草稿测试为 12 个聚焦单测覆盖 `.auth-*`、精确 `NormalFilePath`、共享路径、`antigravity`+`codex` 共存、缺规则阻断、旧草稿退役、幂等与停用退役、继承/进程前缀/尾反斜杠变体冲突、`.auth-*` 保留目录与重解析点拦截、借用盒排除已绑定空盒、还原清理与占位认证拦截，并新增 UI `add_account_blocker` 区分单测）。
+- `zsh -c "cargo clippy --offline --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings"`：**退出码 0（0 errors, 0 warnings）**。
+- `zsh -c "cargo build --release --offline --target-dir target/release_stage"`：**成功**（40.05s）；产物 `target/release_stage/release/AgentBox.exe`（`5,848,064` bytes，SHA-256：`a3f9d9eecf07a34132d1d245c536b0ab4ffcd8c7499ca8d3f7c8f2d4d0f79930`）。
+- **未在沙盒内验证的宿主机实机项**（当前代理位于沙盒内，且未触碰宿主机 `Sandboxie.ini`、`config.json` 或根目录 `AgentBox.exe`）：
+  1. 宿主机备份并替换根目录 `E:\Projects\AgentBox\AgentBox.exe`，启动新版执行「同步配置」并确认 `Start.exe /reload` 成功（无 `last_reload_error`）；
+  2. 真实 C/D 跨卷 + 免费版 Sandboxie-Plus 1.19.1 下复测 `NormalFilePath=|<user_home>\.codex` 实际父目录句柄、`.codex` 根目录合并枚举（`read_dir`）、添加 Codex 账号浏览器回调（无 `persist_failed` / error 2 / error 17）及 V2 删除后重登；
+  3. 共享 `config.toml` 修改后的真实落点（宿主机文件 vs 盒内影子文件）及 `.codex\.tmp` 隐式通配带来的跨卷/影子行为验证（是否启用方案 D2 需用户单独确认）；
+  4. 多账号（宿主机 H / 沙盒 A / 沙盒 B）交叉隔离与 Antigravity 回归复测。
+
+### Notes
+- 改动文件清单：
+  - `src/agents.rs`: 保留 `r".codex\.auth-*"`，为 `r".codex\.tmp"` 补充 Sandboxie-Plus 隐式 `*` 通配注释，共享路径保持不变
+  - `src/sandboxie.rs`: 实现方案 D1（`required_normal_paths`、`conflicting_rule_keys` / `stale_managed_rule_keys*` 接入与旧草稿退役、Fail-Closed 预检与 `box_has_codex_auth_write_isolation_rule` 更新、`clean_codex_auth_temp_files` 加固与还原接入、借用登录盒排除已绑定空盒、补充 12 个单元测试）
+  - `src/ui.rs`: `add_account_blocker` 区分空闲盒缺同步规则提示与无可用盒提示，并补充 UI 单元测试
+  - `docs/ARCHITECTURE_AND_GUIDE.md`: 同步第 7、11 节与宿主机验收清单说明
+  - `.agents/memory/notes/2026-12-20-codex-atomic-auth-save.md`: 新增 Codex 原子认证保存与方案 D1 长期记忆笔记
+  - `.agents/memory/notes/2026-12-17-sandbox-full-host-access.md`: 末尾追加更正小节，说明不可把精确 `WriteFilePath=|<dir>` 泛化到所有应用
+  - `.agents/memory/INDEX.md`: 追加 2026-12-20 记忆条目
+  - `progress.md`: 追加本轮变更、验证结果与宿主机实机未验证缺口
+- 回滚方式：执行 `git checkout -- src/agents.rs src/sandboxie.rs src/ui.rs docs/ARCHITECTURE_AND_GUIDE.md .agents/memory/INDEX.md .agents/memory/notes/2026-12-17-sandbox-full-host-access.md progress.md` 并删除 `.agents/memory/notes/2026-12-20-codex-atomic-auth-save.md`（保留用户未提交的 `AGENTS.md`）；未替换根目录 `AgentBox.exe` 或宿主机 `Sandboxie.ini`。
+
+
+## 2026-12-20 - Task: 重构 Codex 添加账号为独立临时登录沙盒（`AgentBox_CodexLogin`）
+
+### What was done
+- 按 Codex 深度架构蓝图将「添加 Codex 账号」彻底解耦日常托管工作沙盒与现有 Chrome Profile 绑定，同时**完整保留日常工作沙盒的 D1 修复**（`.codex\.auth-*` + `NormalFilePath=|<user_home>\.codex`）。
+- 新增内部保留临时登录沙盒 `AgentBox_CodexLogin`：
+  - 持久维护最小标准隔离 INI 段（`OriginalToken=n`、`DontOpenForBoxed=y`、`BlockNetworkFiles=y`、`AutoRecover=n`、`AutoDelete=n`、整目录 Box-Only `WriteFilePath=<user_home>\.codex`、凭据/`%LocalAppData%\AgentBox\*`/各沙盒根/MacType 闭锁），禁止全盘直通、`NormalFilePath`、`BreakoutProcess`、`RecoverFolder` 与 `OpenCredentials`；
+  - 双重所有权校验（INI 标记 + `%LocalAppData%\AgentBox\codex_login_box_owner.json`），在 `config.rs` 禁止写入 `managedBoxes`/绑定，`get_sandbox_snapshot` 与旧版迁移隐藏已归属内部盒（无所有权冲突保持可见且绝不接管），`quota` 三重排除内部盒，同时在 `process_owners` 中显式纳入扫描防误判为 `Host`；
+  - `collect_sandbox_root_closed_rules_with_status` 跳过内部盒位于已封闭父根下的自身 `FileRootPath`，避免向日常工作盒注入冗余子路径闭锁；
+  - 联合解析 `Sandboxie.ini` 与 `<sandboxie_dir>\Templates.ini`（含 `DefaultTemplates` 与递归模板）进行 Fail-Closed 隔离预检；新增两指针通配 `wildcard_matches` 与 `ipc_rule_matches_protected_storage` 避免官方 `OpenIpcPath=*\BaseNamedObjects\...` 误报 `Unsafe`，同时继续拦截 `*`/`*\*`/`*\protected_storage`/`*\protected*`/`\RPC Control\*`。
+- 实现零 `BreakoutProcess` 受控 OAuth URL 转发：`winapi::current_sandbox_name()`（仅 `GetModuleHandleW("SbieDll.dll")` + `SbieApi_QueryProcess`）按盒名分流；严格校验 `validate_codex_oauth_url`（HTTPS + `auth.openai.com`/`chatgpt.com` + `http://localhost|127.0.0.1:<>=1024>/auth/callback`）；宿主机支持 3 种浏览器模式（默认 `TemporaryChrome` 独立临时 `--user-data-dir` + `--incognito`，亦支持 `SystemDefault` 与仅本次生效的 `ChromeProfile`，缺少 Chrome 绝不静默降级）；移除 `Start.exe` 的 `/silent` 与 `/hide_window` 以确保登录终端正常可见；`"ensure-codex-login-box"` 显式拒绝外部 `--box`/`--new-name`/`--delete-files` 参数。
+- 升级为 V2 Pending 状态机（`Preparing / Waiting / Importing / Imported / CleanupPending`）与 `session_id` 防旧事件误匹配；强制 `-c 'cli_auth_credentials_store=file'` 与 `$env:CODEX_HOME`；新增严格 `has_valid_codex_oauth_credentials`（拒绝纯 API Key 与占位 JSON）；先确认停盒再读取原子入库（`write_ini_lines_atomic` 与 `write_file_atomic_checked` 均传播 `sync_all()` 错误）；`CleanupPending` 重试绝不重复入库；新增 `remove_dir_tree_no_follow` 逐级拦截重解析点销毁物理容器与临时浏览器目录；区分临时沙盒容器（必须成功）与临时浏览器目录（非安全拦截的文件占用转为 `deferred_browser_note` 延后提示，不误报 `RestoreFailed`），并新增 `sweep_stale_temp_login_browser_dirs` 在启动新会话及收尾时清扫残留旧目录（跳过当前会话与重解析点）；保留 V1 `LegacyBorrowed` 兼容恢复（绝不整盒删除工作盒），修复 `clear_invalid_pending_login` 绝不删除 `pending_login.bak`。
+- UI 解耦托管沙盒数量与空闲状态（0 个工作盒或全部运行中均可添加账号），临时登录不锁定任何工作盒，支持一键「初始化登录环境」（首次一次 UAC）、「重新打开授权页」「复制授权链接」「取消并清理」及入库后「重试清理」。
+
+### Testing
+- `zsh -c "cargo test --offline --quiet"`：**236 passed; 0 failed; 0 ignored; finished in 1.74s**（新增/补充模拟真实 `Templates.ini` `BaseNamedObjects` 放行与危险 `OpenIpcPath` 通配拦截、`sweep_stale_temp_login_browser_dirs` 清理旧目录且保当前会话/跳 junction、临时盒规则/所有权/冲突、OAuth URL 与浏览器启动计划、V2 入库/`CleanupPending` 重试不重复入库/未知版本/备份保留/junction 阻断、`quota` 排除内部盒、UI 零工作盒与状态区分单测；保留全部 D1 测试与 V1 兼容恢复测试）。
+- `zsh -c "cargo clippy --offline --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings"`：**退出码 0（0 errors, 0 warnings）**。
+- `zsh -c "cargo build --release --offline --target-dir target/release_stage"`：**成功**（41.26s）；产物 `target/release_stage/release/AgentBox.exe`（`6,033,408` bytes，SHA-256：`262056cb15d750491fc29c6c94bc8671cd85b6aaefc6afea255c12991ac24204`）。
+- `git diff --check -- src/quota.rs src/sandboxie.rs src/main.rs src/ui.rs`：**退出码 0**（`src/quota.rs` 已恢复 UTF-8 CRLF 行尾）。
+- **未在沙盒内验证的宿主机实机项**（严守边界未修改宿主机 `Sandboxie.ini`、`config.json` 与根目录 `AgentBox.exe`）：
+  1. 宿主机备份并替换根目录 `E:\Projects\AgentBox\AgentBox.exe`；
+  2. 点击「初始化登录环境」（首次一次 UAC），确认 `[AgentBox_CodexLogin]` 与 `codex_login_box_owner.json` 创建成功、`Start.exe /reload` 无告警且无同名冲突；
+  3. 真实 C/D 跨卷 + 免费版 Sandboxie-Plus 1.19.1 下使用「独立临时窗口」完成新增 Codex 账号（零工作盒占用、零 UAC 启动、盒内无全盘直通下 `codex.cmd` 与 `auth.json` 写入、1455 回调、`oauth-request.json` 宿主机弹窗、完成后物理容器与临时浏览器目录销毁）；
+  4. 实测「系统默认浏览器」与「指定 Chrome Profile（仅本次生效）」模式，确认不修改任何工作盒绑定；
+  5. 确认工作盒日常 D1 `.codex` 根目录枚举与 `config.toml` 真实落点未受影响，以及旧版若遗留 V1 pending/备份时的兼容恢复行为。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 新增 `current_sandbox_name()`（仅 `GetModuleHandleW` + `SbieApi_QueryProcess`）
+  - `src/config.rs`: 新增内部盒路径方法并在管理/绑定方法硬保护 `AgentBox_CodexLogin`
+  - `src/agents.rs`: 新增严格 `has_valid_codex_oauth_credentials`（拒绝纯 API Key 与占位 JSON）
+  - `src/quota.rs`、`src/quota/codex.rs`、`src/quota/tests.rs`: 三重排除 `AgentBox_CodexLogin` 并补充单测
+  - `src/main.rs`: 新增 `--session-id`、`prepare-codex-login-in-box`、`ensure-codex-login-box` 与盒内 URL 路由分流
+  - `src/sandboxie.rs`: 实现 `AgentBox_CodexLogin` 最小隔离规则、双重所有权、Templates.ini 联合预检、安全整目录销毁、OAuth URL 校验转发、3 模式浏览器计划、V2/V1 Pending 状态机、`sync_all()` 错误传播、`clear_invalid_pending_login` 保备份、`process_owners` 纳入扫描、冗余闭锁跳过及完整单元测试
+  - `src/ui.rs`: 解耦托管沙盒检查与绑定、接入 3 模式浏览器与「初始化登录环境」、V2 顶部等待/恢复条、紧凑布局适配 `960×650` 并更新/新增单测
+  - `docs/ARCHITECTURE_AND_GUIDE.md`: 同步临时登录沙盒架构与宿主机验收清单
+  - `.agents/memory/notes/2026-12-20-codex-temporary-login-box.md`、`.agents/memory/notes/2026-12-20-codex-atomic-auth-save.md`、`.agents/memory/INDEX.md`: 新增长期记忆与更正小节
+  - `progress.md`: 追加本轮变更、验证输出与宿主机未验证清单
+- 回滚方式：执行 `git checkout -- src/winapi.rs src/config.rs src/agents.rs src/sandboxie.rs src/main.rs src/quota.rs src/quota/codex.rs src/quota/tests.rs src/ui.rs docs/ARCHITECTURE_AND_GUIDE.md .agents/memory/INDEX.md .agents/memory/notes/2026-12-20-codex-atomic-auth-save.md progress.md` 并删除 `.agents/memory/notes/2026-12-20-codex-temporary-login-box.md`（保留用户未提交的 `AGENTS.md`）；未改动宿主机 `Sandboxie.ini`、`config.json` 或根目录 `AgentBox.exe`。
+
+
+## 2026-12-20 - Task: 修复 Sandboxie 只读根目录 (`FILE_ATTRIBUTE_READONLY`) 导致临时登录盒清理报 `os error 5`
+
+### What was done
+- 按 Codex 宿主机只读现场核查报告定位根因：Sandboxie 创建的 `D:\Program Files\Sandbox\AgentBox_CodexLogin` 空根目录带有 `FILE_ATTRIBUTE_READONLY`，而 Rust `std::fs::remove_dir` 直接调用 `RemoveDirectoryW` 且不忽略只读位，导致入库成功后最后一步销毁空根目录报 `os error 5`。
+- 在 `src/winapi.rs` 新增句柄级安全删除原语 `delete_file_or_empty_dir_no_follow` 与 `SafeDeleteError`（零新增 crate、不用 `fs::set_permissions`、不改父目录属性、不引入 `Start.exe delete_sandbox_silent`）：
+  - 以 `CreateFileW(OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)` 打开并使用 RAII `OwnedHandle` 自动释放，立即通过 `GetFileInformationByHandleEx(FileAttributeTagInfo)` 核验无 `FILE_ATTRIBUTE_REPARSE_POINT` 且目录/文件类型严格匹配；
+  - 首选 `SetFileInformationByHandle(FileDispositionInfoEx)` + `FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`（不启用 `POSIX_SEMANTICS`），无需在磁盘清除只读位且不破坏硬链接共享属性；
+  - 仅在返回 `ERROR_INVALID_PARAMETER` / `ERROR_INVALID_FUNCTION` / `ERROR_NOT_SUPPORTED` 时走兼容回退：无只读直接 `FileDispositionInfo`；含只读且普通文件先查 `FileStandardInfo.NumberOfLinks > 1` 拒绝修改共享硬链接属性，否则重开句柄二次核验、`FileBasicInfo` 仅清除 `READONLY`（为 0 则置 `FILE_ATTRIBUTE_NORMAL`）后执行 `FileDispositionInfo`（失败尽力恢复原属性）。
+- 在 `src/sandboxie.rs` 加固 `remove_dir_tree_no_follow`：
+  - 先调用 `path_has_any_reparse_point_from_root(root)` 核验祖先重解析点，再判定 `root` 是否存在；
+  - 在独立作用域收集并释放 `read_dir` 句柄后后序删除子项与自身，统一改调 `winapi::delete_file_or_empty_dir_no_follow`；
+  - 对 `ERROR_ACCESS_DENIED (5)` / `ERROR_SHARING_VIOLATION (32)` / `ERROR_LOCK_VIOLATION (33)` 实施指数退避重试 `[100, 200, 400, 800]ms`（整次上限 `4s`），对 `ERROR_DIR_NOT_EMPTY (145)` 仅安全重枚举一次，对 `NotFound (2/3)` 复核无重解析点后按幂等成功，对安全拦截错误立即中止；
+  - 结尾用 `fs::symlink_metadata(root)` 替代 `root.exists()`，严禁把 `PermissionDenied` 等错误误判为已删除。
+- 在 `src/ui.rs` 修正 `CleanupPending` 恢复栏文案：按 `s.imported_profile_id.is_some()` 区分「档案已入库，仍有临时目录待清理」与「登录已取消，仍有临时目录待清理」，保持「重试清理」绝不重复入库。
+- 同步更新 `.agents/memory/notes/2026-12-20-codex-temporary-login-box.md` 补充 `FILE_ATTRIBUTE_READONLY` 与 `FileDispositionInfoEx` 删除约定。
+
+### Testing
+- `cargo test --offline --quiet`：**238 passed; 0 failed; 0 ignored; finished in 1.15s**。
+  - 新增真实 Windows NTFS 单测 `remove_dir_tree_handles_real_ntfs_readonly_rhs_hardlinks_and_junctions`（使用 `SetFileAttributesW`/`GetFileAttributesW` 真实打属性）：覆盖空只读根目录、`READONLY|SYSTEM|HIDDEN` 根目录、多层只读子目录 + 只读文件 + RHS `desktop.ini` / `DONT-USE.TXT`、盒内 junction 指向外部只读目录（拒绝且不改外部文件/属性）、`root` 自身与祖先 junction 立即拦截、盒内硬链接指向外部只读文件（`FileDispositionInfoEx` 删除链接但外部文件及 `READONLY` 完好）、取消登录 `CleanupPending`（`imported_profile_id: None`）重试清理不新建档案；
+  - 新增 UI 单测 `cleanup_pending_banner_distinguishes_imported_vs_canceled` 覆盖 `imported_profile_id: Some(...)` vs `None` 文案区分。
+- `cargo clippy --offline --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**退出码 0（0 errors, 0 warnings）**。
+- `cargo build --release --offline --target-dir target/release_stage`：**成功**（40.24s）；产物 `target/release_stage/release/AgentBox.exe`（`6,036,992` bytes，SHA-256：`542979f40e80773e6fb23a6eeb009f0fb52d6dc783168d7a12dbfa2f6489f004`）。
+- `git diff --check -- src/ docs/ progress.md .agents/`：**退出码 0**。
+- **未在沙盒内验证的宿主机实机项**（严守边界未替换根目录 `AgentBox.exe`、未改宿主机 `Sandboxie.ini`/`config.json`）：
+  1. 宿主机备份并替换根目录 `E:\Projects\AgentBox\AgentBox.exe`；
+  2. 对当前停留在 `CleanupPending`（已入库 `[nice_leafier_6a_plus]`）的宿主机环境直接点击 **「重试清理」**，确认无需 `attrib -R` 即彻底删除只读空目录 `D:\Program Files\Sandbox\AgentBox_CodexLogin` 且不重复入库；
+  3. 连续执行两次真实临时沙盒登录，确认每次完成后物理目录彻底销毁且无需管理员权限；
+  4. 说明：本轮最小修复采用路径预检 + 末级句柄 `FILE_FLAG_OPEN_REPARSE_POINT` 核验（未引入 `Wdk_*` `NtCreateFile` 相对父目录逐级句柄遍历），并发极端竞态下如后续需进一步加固可单独评估。
+
+### Notes
+- 改动文件清单：
+  - `src/winapi.rs`: 新增 `SafeDeleteError`、`OwnedHandle` 及 `delete_file_or_empty_dir_no_follow`（首选 `FileDispositionInfoEx` 忽略只读位 + 单链接 `FileBasicInfo` 兼容回退）
+  - `src/sandboxie.rs`: 加固 `remove_dir_tree_no_follow`（先查祖先重解析点、显式释放枚举句柄、指数退避重试、`symlink_metadata` 严格收尾验证）并新增真实 NTFS 综合单测
+  - `src/ui.rs`: 修复 `CleanupPending` 恢复栏按 `imported_profile_id.is_some()` 区分已入库/已取消文案，并新增 UI 单测
+  - `.agents/memory/notes/2026-12-20-codex-temporary-login-box.md`: 补充只读根目录 `os error 5` 根因与 `FileDispositionInfoEx` 约定
+  - `progress.md`: 追加本轮修复、验证输出与宿主机未验证清单
+- 回滚方式：执行 `git diff` 确认后回退本轮针对上述文件的改动（保留用户未提交的 `AGENTS.md`）；未修改 `Cargo.toml`/`Cargo.lock`/`config.json` 或根目录 `AgentBox.exe`。

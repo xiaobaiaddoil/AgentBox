@@ -270,6 +270,10 @@ pub fn discover_targets(
     host_accounts: &HashMap<String, String>,
     ini_lines: Option<&[String]>,
 ) -> Vec<QuotaItem> {
+    let sandboxes: Vec<&SandboxInfo> = sandboxes
+        .iter()
+        .filter(|sb| !sandboxie::is_internal_codex_login_box(&sb.name))
+        .collect();
     let mut items = Vec::new();
     let host_home = Path::new(cfg.user_home.trim());
     let has_host_home = !cfg.user_home.trim().is_empty();
@@ -283,7 +287,7 @@ pub fn discover_targets(
             .iter()
             .any(|s| s.preset_accounts.contains_key("antigravity"))
     {
-        for sb in sandboxes {
+        for sb in &sandboxes {
             let raw_acc = sb.preset_accounts.get("antigravity").map(String::as_str);
             let target = AccountTarget::AntigravityBox(sb.name.clone());
             items.push(QuotaItem {
@@ -347,7 +351,7 @@ pub fn discover_targets(
             if is_host_prof {
                 scopes.push("宿主机".to_string());
             }
-            for sb in sandboxes {
+            for sb in &sandboxes {
                 let bound = cfg.get_box_codex_auth_profile(&sb.name);
                 let sb_acc = sb.preset_accounts.get("codex").map(String::as_str);
                 let acc_ok = sb_acc.is_none()
@@ -389,7 +393,7 @@ pub fn discover_targets(
         if show_host_codex {
             let target = AccountTarget::CodexHost;
             let mut scopes = vec!["宿主机".to_string()];
-            for sb in sandboxes {
+            for sb in &sandboxes {
                 if cfg.get_box_codex_auth_profile(&sb.name) == Some(sandboxie::CODEX_AUTH_BIND_HOST)
                 {
                     let sb_acc = sb.preset_accounts.get("codex").map(String::as_str);
@@ -416,7 +420,7 @@ pub fn discover_targets(
         }
 
         // Standalone sandbox Codex (only suppress when an equivalent Vault profile or live Host covers it)
-        for sb in sandboxes {
+        for sb in &sandboxes {
             let Some(acc) = sb.preset_accounts.get("codex") else {
                 continue;
             };
@@ -482,7 +486,7 @@ pub fn discover_targets(
         });
     }
 
-    for sb in sandboxes {
+    for sb in &sandboxes {
         let box_acc = sb.preset_accounts.get("claude_code").cloned();
         let box_creds = ini_lines
             .map(|lines| {
@@ -528,6 +532,19 @@ pub fn query_target(
 ) -> Result<QuotaReport, QuotaError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(QuotaError::new(QuotaErrorKind::Network, "查询已取消"));
+    }
+    match target {
+        AccountTarget::AntigravityBox(b)
+        | AccountTarget::CodexBox(b)
+        | AccountTarget::ClaudeBox(b)
+            if sandboxie::is_internal_codex_login_box(b) =>
+        {
+            return Err(QuotaError::new(
+                QuotaErrorKind::SandboxBlocked,
+                "内部临时登录沙盒不支持额度查询",
+            ));
+        }
+        _ => {}
     }
     match target {
         AccountTarget::AntigravityHost => antigravity::query_host(ctx, cancel),

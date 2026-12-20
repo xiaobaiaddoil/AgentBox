@@ -34,6 +34,66 @@ fn rfc3339_utc_fraction_offsets_and_leap_day() {
 }
 
 #[test]
+fn internal_codex_login_box_is_excluded_from_discovery_and_queries() {
+    let mut cfg = AppConfig::default();
+    cfg.user_home.clear();
+    cfg.enabled_agents = vec!["antigravity".into(), "codex".into(), "claude_code".into()];
+    let mut accounts = HashMap::new();
+    accounts.insert("codex".into(), "temp@example.com (Plus)".into());
+    accounts.insert("antigravity".into(), "temp@example.com".into());
+    accounts.insert("claude_code".into(), "temp@example.com".into());
+    let internal = SandboxInfo {
+        name: sandboxie::CODEX_LOGIN_BOX.into(),
+        border_color: "#00cc66".into(),
+        account_summary: String::new(),
+        preset_accounts: accounts,
+        account_warning: None,
+        running_pids: 0,
+        probe_error: None,
+        target_states: HashMap::new(),
+        shadow_count: 0,
+        missing_count: 0,
+        trailing_slash_count: 0,
+        stale_removed_count: 0,
+        quarantine_dir: None,
+        chrome_profile: None,
+        codex_auth_profile: None,
+    };
+    let items = discover_targets(&cfg, &[internal], &[], &HashMap::new(), None);
+    assert!(
+        items.iter().all(|item| !matches!(
+            &item.target,
+            AccountTarget::AntigravityBox(b)
+                | AccountTarget::CodexBox(b)
+                | AccountTarget::ClaudeBox(b)
+                if sandboxie::is_internal_codex_login_box(b)
+        )),
+        "internal login box must be excluded from quota discovery: {:?}",
+        items.iter().map(|i| &i.target).collect::<Vec<_>>()
+    );
+
+    let ctx = QuotaQueryContext {
+        cfg,
+        in_sandbox: false,
+        is_admin: false,
+        ini_read_error: None,
+        last_reload_error: None,
+        active_login_box: None,
+        security_epoch: Arc::new(AtomicU64::new(0)),
+        expected_security_epoch: 0,
+    };
+    let cancel = AtomicBool::new(false);
+    for target in [
+        AccountTarget::AntigravityBox(sandboxie::CODEX_LOGIN_BOX.into()),
+        AccountTarget::CodexBox(sandboxie::CODEX_LOGIN_BOX.into()),
+        AccountTarget::ClaudeBox(sandboxie::CODEX_LOGIN_BOX.into()),
+    ] {
+        let err = query_target(&ctx, &target, &cancel).unwrap_err();
+        assert_eq!(err.kind, QuotaErrorKind::SandboxBlocked);
+    }
+}
+
+#[test]
 fn remaining_percent_rounds_and_clamps() {
     for (fraction, expected) in [
         (-0.5, "0%"),

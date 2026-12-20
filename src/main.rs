@@ -62,6 +62,7 @@ struct CliArgs {
     profile_b64: Option<String>,
     agy_b64: Option<String>,
     out_b64: Option<String>,
+    session_id: Option<String>,
     progids: Option<String>,
     apply_chrome: bool,
     clear_wincred: Option<winapi::AntigravityIsolation>,
@@ -87,6 +88,7 @@ fn parse_cli_args_from<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
         profile_b64: None,
         agy_b64: None,
         out_b64: None,
+        session_id: None,
         progids: None,
         apply_chrome: false,
         clear_wincred: None,
@@ -131,6 +133,7 @@ fn parse_cli_args_from<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
             "--profile-b64" => out.profile_b64 = iter.next(),
             "--agy-b64" => out.agy_b64 = iter.next(),
             "--out-b64" => out.out_b64 = iter.next(),
+            "--session-id" => out.session_id = iter.next(),
             "--progids" => out.progids = iter.next(),
             "--apply-chrome" => out.apply_chrome = true,
             "--clear-wincred" => out.clear_wincred = Some(winapi::AntigravityIsolation::Full),
@@ -340,6 +343,26 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
         return ExitCode::from(sandboxie::prepare_box_in_current_process(&req));
     }
 
+    // In-sandbox dedicated temporary Codex login launcher (strictly restricted to AgentBox_CodexLogin)
+    if action == "prepare-codex-login-in-box" {
+        let sid = cli.session_id.as_deref().unwrap_or("");
+        let progids: Vec<String> = cli
+            .progids
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let launch_exe = cli.launch_exe.as_deref().unwrap_or("");
+        return ExitCode::from(sandboxie::prepare_temp_codex_login_in_current_process(
+            sid,
+            &progids,
+            launch_exe,
+            &cli.passthrough_args,
+        ));
+    }
+
     if winapi::is_in_sandbox() {
         return ExitCode::from(1);
     }
@@ -389,6 +412,24 @@ fn run_elevated_worker(cli: CliArgs, cfg_path: PathBuf) -> ExitCode {
             cli.close_running,
         )
         .map(|res| notify_sync_side_notes(&res)),
+        "ensure-codex-login-box" => {
+            if cli.box_name.is_some() || cli.new_name.is_some() || cli.delete_files {
+                Err("ensure-codex-login-box 不接受外部盒名或删除目录参数。".to_string())
+            } else {
+                sandboxie::ensure_temp_codex_login_box(&cfg).map(|reload_err| {
+                    if let Some(ref re) = reload_err {
+                        winapi::show_message_box(
+                            "AgentBox - 临时登录环境已配置但重载失败",
+                            &format!(
+                                "Sandboxie.ini 已更新，但执行 Start.exe /reload 失败：\n{re}\n\n请在 Sandboxie-Plus 面板手动重载配置。"
+                            ),
+                            "warning",
+                        );
+                    }
+                    reload_exit_code(reload_err.as_deref())
+                })
+            }
+        }
         "create-box" => {
             let bn = cli.box_name.as_deref().unwrap_or("");
             sandboxie::sync_all_sandboxes(&mut cfg, &cfg_path, Some(bn), &cli.color, false)
@@ -481,7 +522,14 @@ fn main() -> ExitCode {
             .collect();
         if let Some(args) = utf8_args {
             if let Some(url) = extract_sandbox_browser_url_from(args) {
-                return match sandboxie::open_url_in_bound_chrome_from_sandbox(&url) {
+                let res = if winapi::current_sandbox_name()
+                    .is_some_and(|n| sandboxie::is_internal_codex_login_box(&n))
+                {
+                    sandboxie::handle_temp_codex_login_url_in_sandbox(&url)
+                } else {
+                    sandboxie::open_url_in_bound_chrome_from_sandbox(&url)
+                };
+                return match res {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(_) => ExitCode::from(1),
                 };

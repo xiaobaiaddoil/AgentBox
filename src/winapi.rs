@@ -8,13 +8,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
-    BOOL, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HWND,
-    LPARAM, RECT, SYSTEMTIME, WAIT_TIMEOUT,
+    BOOL, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION,
+    ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, GetLastError, HANDLE,
+    HWND, INVALID_HANDLE_VALUE, LPARAM, RECT, SYSTEMTIME, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_INFO,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
+    FileDispositionInfo, FileDispositionInfoEx, FileStandardInfo, GetFileInformationByHandleEx,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
+    SetFileInformationByHandle,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS,
     KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -27,8 +36,8 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW, WaitForSingleObject,
+    CreateMutexW, GetCurrentProcessId, GetExitCodeProcess, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     IsUserAnAdmin, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -183,6 +192,45 @@ pub fn is_admin() -> bool {
 pub fn is_in_sandbox() -> bool {
     let dll = to_wide("SbieDll.dll");
     unsafe { !GetModuleHandleW(dll.as_ptr()).is_null() }
+}
+
+/// Returns the current Sandboxie box name when executing inside a sandbox.
+/// Uses `GetModuleHandleW` only (never `LoadLibraryW`) so host processes stay unpolluted.
+pub fn current_sandbox_name() -> Option<String> {
+    type SbieApiQueryProcessFn = unsafe extern "system" fn(
+        process_id: *mut core::ffi::c_void,
+        box_name: *mut u16,
+        image_name: *mut u16,
+        sid: *mut u16,
+        session_id: *mut u32,
+    ) -> i32;
+    let dll = to_wide("SbieDll.dll");
+    unsafe {
+        let hmod = GetModuleHandleW(dll.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let proc_ptr = GetProcAddress(hmod, c"SbieApi_QueryProcess".as_ptr().cast())?;
+        let query_fn: SbieApiQueryProcessFn = std::mem::transmute(proc_ptr);
+        let mut box_buf = [0u16; 256];
+        let pid = GetCurrentProcessId() as usize as *mut core::ffi::c_void;
+        let status = query_fn(
+            pid,
+            box_buf.as_mut_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        if status != 0 {
+            return None;
+        }
+        let len = box_buf.iter().position(|&c| c == 0).unwrap_or(box_buf.len());
+        if len == 0 {
+            return None;
+        }
+        let name = String::from_utf16_lossy(&box_buf[..len]).trim().to_string();
+        if name.is_empty() { None } else { Some(name) }
+    }
 }
 
 /// Returns the executable basename (e.g. `Antigravity.exe`) for a given Windows PID
@@ -532,6 +580,247 @@ pub(crate) fn path_has_reparse_point_from_root_ex(path: &Path, require_exists: b
 
 fn path_has_reparse_point_from_root(path: &Path) -> bool {
     path_has_reparse_point_from_root_ex(path, true)
+}
+
+#[derive(Debug)]
+pub enum SafeDeleteError {
+    NotFound,
+    Security(String),
+    Io(std::io::Error),
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn open_for_safe_delete(path: &Path, desired_access: u32) -> Result<OwnedHandle, SafeDeleteError> {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            desired_access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return Err(SafeDeleteError::NotFound);
+        }
+        return Err(SafeDeleteError::Io(std::io::Error::from_raw_os_error(
+            err as i32,
+        )));
+    }
+    Ok(OwnedHandle(handle))
+}
+
+fn verify_handle_no_reparse_and_type(
+    handle: HANDLE,
+    path: &Path,
+    expect_dir: bool,
+) -> Result<u32, SafeDeleteError> {
+    let mut tag_info: windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TAG_INFO =
+        unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            (&mut tag_info as *mut windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TAG_INFO)
+                .cast(),
+            std::mem::size_of_val(&tag_info) as u32,
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(SafeDeleteError::Io(std::io::Error::from_raw_os_error(
+            err as i32,
+        )));
+    }
+    if (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(SafeDeleteError::Security(format!(
+            "安全拦截：路径包含符号链接或重解析点 ({})",
+            path.display()
+        )));
+    }
+    let is_dir = (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if is_dir != expect_dir {
+        return Err(SafeDeleteError::Security(format!(
+            "安全拦截：目标对象类型已变化 ({})",
+            path.display()
+        )));
+    }
+    Ok(tag_info.FileAttributes)
+}
+
+fn check_single_link_if_file(handle: HANDLE, path: &Path, expect_dir: bool) -> Result<(), SafeDeleteError> {
+    if expect_dir {
+        return Ok(());
+    }
+    let mut std_info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileStandardInfo,
+            (&mut std_info as *mut FILE_STANDARD_INFO).cast(),
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(SafeDeleteError::Io(std::io::Error::from_raw_os_error(
+            err as i32,
+        )));
+    }
+    if std_info.NumberOfLinks > 1 {
+        return Err(SafeDeleteError::Security(format!(
+            "安全拦截：目标文件存在多个硬链接，拒绝修改共享只读属性 ({})",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Safely deletes a single regular file or empty directory via an opened non-reparse handle.
+/// Prefers `FileDispositionInfoEx` with `FILE_DISPOSITION_FLAG_DELETE |
+/// FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` (no `POSIX_SEMANTICS`) so read-only
+/// attributes (such as Sandboxie sandbox root directories) never need to be cleared on disk
+/// and shared hard-link attributes are never altered.
+pub fn delete_file_or_empty_dir_no_follow(
+    path: &Path,
+    expect_dir: bool,
+) -> Result<(), SafeDeleteError> {
+    let handle = open_for_safe_delete(path, DELETE | FILE_READ_ATTRIBUTES)?;
+    let attrs = verify_handle_no_reparse_and_type(handle.0, path, expect_dir)?;
+
+    let disp_ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle.0,
+            FileDispositionInfoEx,
+            (&disp_ex as *const FILE_DISPOSITION_INFO_EX).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let ex_err = unsafe { GetLastError() };
+    if !matches!(
+        ex_err,
+        ERROR_INVALID_PARAMETER | ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED
+    ) {
+        return Err(SafeDeleteError::Io(std::io::Error::from_raw_os_error(
+            ex_err as i32,
+        )));
+    }
+
+    // Compatibility fallback for older Windows/filesystems that do not support FileDispositionInfoEx.
+    if (attrs & FILE_ATTRIBUTE_READONLY) == 0 {
+        let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                handle.0,
+                FileDispositionInfo,
+                (&disp as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = unsafe { GetLastError() };
+        return Err(SafeDeleteError::Io(std::io::Error::from_raw_os_error(
+            err as i32,
+        )));
+    }
+
+    check_single_link_if_file(handle.0, path, expect_dir)?;
+    drop(handle);
+
+    let rw_handle =
+        open_for_safe_delete(path, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
+    verify_handle_no_reparse_and_type(rw_handle.0, path, expect_dir)?;
+    check_single_link_if_file(rw_handle.0, path, expect_dir)?;
+
+    let mut orig_basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            rw_handle.0,
+            FileBasicInfo,
+            (&mut orig_basic as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(SafeDeleteError::Io(std::io::Error::from_raw_os_error(
+            err as i32,
+        )));
+    }
+
+    let cleared = orig_basic.FileAttributes & !FILE_ATTRIBUTE_READONLY;
+    let updated_basic = FILE_BASIC_INFO {
+        FileAttributes: if cleared == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            cleared
+        },
+        ..orig_basic
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            rw_handle.0,
+            FileBasicInfo,
+            (&updated_basic as *const FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(SafeDeleteError::Io(std::io::Error::from_raw_os_error(
+            err as i32,
+        )));
+    }
+
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            rw_handle.0,
+            FileDispositionInfo,
+            (&disp as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        let del_err = unsafe { GetLastError() };
+        unsafe {
+            SetFileInformationByHandle(
+                rw_handle.0,
+                FileBasicInfo,
+                (&orig_basic as *const FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            );
+        }
+        return Err(SafeDeleteError::Io(std::io::Error::from_raw_os_error(
+            del_err as i32,
+        )));
+    }
+    Ok(())
 }
 
 /// Parses a Windows service `ImagePath` string into the executable path.
