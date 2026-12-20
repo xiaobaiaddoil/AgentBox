@@ -255,6 +255,25 @@ fn stale_codex_host_binding_and_missing_host_keep_distinct_accounts() {
 }
 
 #[test]
+fn codex_profile_custom_display_name_updates_title_without_changing_key_or_email() {
+    let mut cfg = config();
+    cfg.host_codex_auth_profile = Some("work".into());
+    cfg.set_codex_profile_display_name("work", Some("主力账号 Pro"));
+    let profiles = [CodexAuthProfileInfo {
+        id: "work".into(),
+        account_display: "alice@example.com (Plus)".into(),
+        file_path: Path::new(&cfg.user_home).join("work.json"),
+    }];
+    let host = HashMap::from([("codex".into(), "alice@example.com (Plus)".into())]);
+    let items = discover_targets(&cfg, &[], &profiles, &host, None);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].target, AccountTarget::CodexProfile("work".into()));
+    assert_eq!(items[0].key, "codex:profile:work");
+    assert_eq!(items[0].title, "档案 · 主力账号 Pro");
+    assert_eq!(items[0].subtitle, "alice@example.com (Plus)");
+}
+
+#[test]
 fn claude_discovery_respects_preset_and_existing_credentials() {
     let mut cfg = config();
     let boxes = [sandbox("Alpha"), sandbox("Empty")];

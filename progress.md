@@ -1574,3 +1574,31 @@
 - 改动文件清单：
   - `progress.md`：追加 `feature/account-quota` 合入 `main` 的验证与回滚记录。
 - 回滚方式：在 `main` 上执行 `git revert -m 1 e52950a` 即可安全撤销本次合入而不改写历史；可执行程序可将 `AgentBox.old.20261220-203338.exe` 恢复为 `AgentBox.exe`。
+
+
+## 2026-12-20 - Task: 新增 Codex 账号名称行内编辑功能（邮箱信息只读不可编辑）
+
+### What was done
+- **配置存储与校验（`src/config.rs`）**：在 `AppConfig` 新增可选映射 `codex_profile_names`（JSON 字段 `codexProfileNames`，为空时省略序列化以保持向后兼容），底层 `<profile_id>.json` 文件名及沙盒 `.codex\.agentbox_codex_profile` 绑定标记保持不变；新增 `validate_codex_profile_display_name`（支持中英文、数字与空格，限制 1–48 个字符并拒绝空白与控制字符）及 `get/has_custom/set_codex_profile_display_name`、删除档案时同步清理自定义名称，配置异常值自动回退至原 `profile_id`。
+- **全界面与额度同步展示（`src/quota.rs`、`src/ui.rs`）**：将自定义账号名称统一同步至「账号」页 Codex 账号列表与宿主机切换下拉框、「工作台」Codex 身份绑定下拉框、删除确认弹窗与状态文案，以及「额度」看板卡片标题（`档案 · <显示名称>`）；因底层 `AccountTarget::CodexProfile(id)` 与 `stable_key` 不变，修改名称后已查询的额度缓存完整保留。
+- **行内编辑交互与邮箱只读约束（`src/ui.rs`）**：在「账号 → Codex 账号」每行新增「编辑 / 收起」按钮，点击后行内展开编辑面板（不弹窗、不阻塞 1.5s 后台轮询），支持编辑账号名称、回车保存 / Esc 取消、实时防重名校验与「恢复默认」；邮箱信息以只读文本展示并明确标注「（导入内容，不可编辑）」，绝不修改导入的 `auth.json`。
+- 同步更新 `docs/ARCHITECTURE_AND_GUIDE.md`。
+
+### Testing
+- `cargo test --offline --quiet`：**241 passed; 0 failed; 0 ignored**（1.85s），新增 3 项单元测试与界面布局回归测试：
+  - `config::config_tests::codex_profile_display_name_validation_and_config_roundtrip`（校验边界、读写回退、恢复默认省略序列化与删除引用清理）；
+  - `quota::tests::codex_profile_custom_display_name_updates_title_without_changing_key_or_email`（确认额度标题随显示名更新且 `key` 与只读邮箱不变）；
+  - `ui::ui_tests::codex_account_display_name_inline_edit_and_readonly_email` 与 `account_and_management_controls_fit_both_window_sizes`（验证 `960×650` 与 `1140×760` 两种窗口尺寸零重叠、零裁剪、`ModalState::None`、中文/空格保存与持久化、防重名、额度缓存保留、恢复默认及沙盒/损坏配置保护）。
+- `cargo clippy --offline --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**退出码 0（0 errors, 0 warnings）**。
+- `cargo build --release --offline --target-dir target/release_stage`：**编译成功（0 errors, 0 warnings，43.09s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,073,856` bytes，SHA-256：`2f612d5935ab3505d3420d5aef33a3be589a2dec85ab86178f4d895d7bce6f3a`）。
+- `git diff --check -- src/`：**退出码 0**。
+- **验证缺口说明**：本轮未替换宿主机根目录 `AgentBox.exe` 或修改宿主机真实 `config.json`；需用户在宿主机关闭旧版窗口、替换运行 `target/release_stage/release/AgentBox.exe` 后实机体验「账号」页行内编辑与跨标签同步效果。
+
+### Notes
+- 改动文件清单：
+  - `src/config.rs`：新增 `codex_profile_names`、`validate_codex_profile_display_name`、`CodexAuthProfileInfo::display_name`/`label_with_cfg`、删除引用清理及单元测试
+  - `src/quota.rs` & `src/quota/tests.rs`：Codex 档案额度卡片标题使用自定义显示名并补充单元测试
+  - `src/ui.rs`：在「账号」页实现行内账号名称编辑与只读邮箱展示，全界面下拉框/弹窗/额度即时同步显示名，并更新/新增 UI 布局与状态回归测试
+  - `docs/ARCHITECTURE_AND_GUIDE.md`：补充 Codex 账号自定义显示名称与只读邮箱说明
+  - `progress.md`：追加本轮变更、验证输出与回滚说明
+- 回滚方式：执行 `git checkout -- src/config.rs src/quota.rs src/quota/tests.rs src/ui.rs docs/ARCHITECTURE_AND_GUIDE.md progress.md`（保留工作区已有未提交的 `AGENTS.md`）；未修改宿主机 `config.json`、`Sandboxie.ini` 或根目录 `AgentBox.exe`。

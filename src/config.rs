@@ -76,12 +76,31 @@ pub struct CodexAuthProfileInfo {
     pub file_path: PathBuf,
 }
 
+pub fn validate_codex_profile_display_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("账号名称不能为空".to_string());
+    }
+    if trimmed.chars().count() > 48 {
+        return Err("账号名称不能超过 48 个字符".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("账号名称不能包含控制字符或换行符".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 impl CodexAuthProfileInfo {
-    pub fn label(&self) -> String {
+    pub fn display_name<'a>(&'a self, cfg: &'a AppConfig) -> &'a str {
+        cfg.get_codex_profile_display_name(&self.id)
+    }
+
+    pub fn label_with_cfg(&self, cfg: &AppConfig) -> String {
+        let name = self.display_name(cfg);
         if self.account_display.is_empty() {
-            self.id.clone()
+            name.to_string()
         } else {
-            format!("{} ({})", self.id, self.account_display)
+            format!("{name} ({})", self.account_display)
         }
     }
 }
@@ -146,6 +165,11 @@ pub struct AppConfig {
     /// Host Codex auth profile ID currently applied/tracked for `%USERPROFILE%\.codex\auth.json`
     #[serde(default)]
     pub host_codex_auth_profile: Option<String>,
+
+    /// Optional custom display names for Codex auth profiles, keyed by profile ID.
+    /// Underlying `<profile_id>.json` files and sandbox binding markers stay unchanged.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub codex_profile_names: HashMap<String, String>,
 
     /// v2: Enabled AI Agent preset IDs (defaults to `["antigravity"]` when upgrading from v1 config.json
     /// so existing sandboxes stay 100% compatible without unexpected rule diffs).
@@ -269,6 +293,7 @@ impl Default for AppConfig {
             chrome_shared_extension_ids: Vec::new(),
             box_codex_auth_profiles: HashMap::new(),
             host_codex_auth_profile: None,
+            codex_profile_names: HashMap::new(),
             enabled_agents,
             custom_tool_paths: HashMap::new(),
             managed_install_dir_history: Vec::new(),
@@ -649,9 +674,44 @@ impl AppConfig {
         }
     }
 
+    pub fn get_codex_profile_display_name<'a>(&'a self, profile_id: &'a str) -> &'a str {
+        self.codex_profile_names
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(profile_id))
+            .map(|(_, v)| v.trim())
+            .filter(|v| validate_codex_profile_display_name(v).is_ok())
+            .unwrap_or(profile_id)
+    }
+
+    pub fn has_custom_codex_profile_name(&self, profile_id: &str) -> bool {
+        self.get_codex_profile_display_name(profile_id) != profile_id
+    }
+
+    pub fn set_codex_profile_display_name(&mut self, profile_id: &str, display_name: Option<&str>) {
+        let keys_to_remove: Vec<String> = self
+            .codex_profile_names
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(profile_id))
+            .cloned()
+            .collect();
+        for k in keys_to_remove {
+            self.codex_profile_names.remove(&k);
+        }
+        if let Some(raw) = display_name {
+            if let Ok(valid) = validate_codex_profile_display_name(raw) {
+                if valid != profile_id {
+                    self.codex_profile_names
+                        .insert(profile_id.to_string(), valid);
+                }
+            }
+        }
+    }
+
     pub fn remove_codex_auth_profile_refs(&mut self, profile_id: &str) {
         self.box_codex_auth_profiles
             .retain(|_, v| !v.eq_ignore_ascii_case(profile_id));
+        self.codex_profile_names
+            .retain(|k, _| !k.eq_ignore_ascii_case(profile_id));
         if self
             .host_codex_auth_profile
             .as_deref()
@@ -987,5 +1047,69 @@ mod config_tests {
         assert_eq!(saved["removedProjectDirs"], json!(["E:\\AlreadyRemoved", "E:\\OldProj"]));
         assert_eq!(saved["removedConflictDllDirs"], json!(["D:\\OS\\OldHook2", "D:\\OS\\OldHook"]));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_profile_display_name_validation_and_config_roundtrip() {
+        assert!(validate_codex_profile_display_name("").is_err());
+        assert!(validate_codex_profile_display_name("   ").is_err());
+        assert!(validate_codex_profile_display_name("bad\nname").is_err());
+        assert!(validate_codex_profile_display_name("bad\tname").is_err());
+        assert!(validate_codex_profile_display_name(&"测".repeat(49)).is_err());
+        assert_eq!(
+            validate_codex_profile_display_name(&"测".repeat(48)).unwrap(),
+            "测".repeat(48)
+        );
+        assert_eq!(
+            validate_codex_profile_display_name("  主力账号 Pro  ").unwrap(),
+            "主力账号 Pro"
+        );
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.get_codex_profile_display_name("work"), "work");
+        assert!(!cfg.has_custom_codex_profile_name("work"));
+        assert!(serde_json::to_value(&cfg).unwrap().get("codexProfileNames").is_none());
+
+        cfg.set_codex_profile_display_name("work", Some("  主力账号 Pro  "));
+        assert_eq!(cfg.get_codex_profile_display_name("work"), "主力账号 Pro");
+        assert_eq!(cfg.get_codex_profile_display_name("WORK"), "主力账号 Pro");
+        assert!(cfg.has_custom_codex_profile_name("work"));
+
+        let prof = CodexAuthProfileInfo {
+            id: "work".into(),
+            account_display: "alice@example.com (Plus)".into(),
+            file_path: PathBuf::new(),
+        };
+        assert_eq!(prof.display_name(&cfg), "主力账号 Pro");
+        assert_eq!(
+            prof.label_with_cfg(&cfg),
+            "主力账号 Pro (alice@example.com (Plus))"
+        );
+
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(serialized["codexProfileNames"]["work"], json!("主力账号 Pro"));
+
+        // Corrupted/invalid value in JSON falls back safely to profile_id
+        let mut corrupt_cfg = cfg.clone();
+        corrupt_cfg
+            .codex_profile_names
+            .insert("work".into(), "bad\nname".into());
+        assert_eq!(corrupt_cfg.get_codex_profile_display_name("work"), "work");
+        assert!(!corrupt_cfg.has_custom_codex_profile_name("work"));
+
+        // Setting back to exact profile_id removes redundant entry
+        cfg.set_codex_profile_display_name("work", Some("work"));
+        assert!(!cfg.has_custom_codex_profile_name("work"));
+        assert!(serde_json::to_value(&cfg).unwrap().get("codexProfileNames").is_none());
+
+        // Deleting profile refs removes custom display name as well
+        cfg.set_codex_profile_display_name("work", Some("公司号"));
+        cfg.box_codex_auth_profiles
+            .insert("Box1".into(), "work".into());
+        cfg.host_codex_auth_profile = Some("work".into());
+        cfg.remove_codex_auth_profile_refs("WORK");
+        assert!(cfg.codex_profile_names.is_empty());
+        assert!(cfg.box_codex_auth_profiles.is_empty());
+        assert!(cfg.host_codex_auth_profile.is_none());
     }
 }

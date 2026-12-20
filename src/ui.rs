@@ -423,6 +423,8 @@ pub struct BoxManagerApp {
     // Codex auth vault & host switcher state
     add_account_mode: Option<AddAccountMode>,
     new_codex_profile_id: String,
+    edit_codex_profile_id: String,
+    edit_codex_profile_name: String,
     import_codex_from_box: String,
     host_codex_profile_sel: String,
     vault_login_browser: sandboxie::CodexLoginBrowser,
@@ -555,6 +557,8 @@ impl BoxManagerApp {
             edit_color_hex: "#00cc66".to_string(),
             add_account_mode: None,
             new_codex_profile_id: String::new(),
+            edit_codex_profile_id: String::new(),
+            edit_codex_profile_name: String::new(),
             import_codex_from_box: String::new(),
             host_codex_profile_sel: String::new(),
             vault_login_browser: sandboxie::CodexLoginBrowser::TemporaryChrome,
@@ -837,6 +841,16 @@ impl BoxManagerApp {
             self.selected_box = self.sandboxes.first().map(|s| s.name.clone());
         }
 
+        if !self.edit_codex_profile_id.is_empty()
+            && !self
+                .codex_auth_profiles
+                .iter()
+                .any(|p| p.id.eq_ignore_ascii_case(&self.edit_codex_profile_id))
+        {
+            self.edit_codex_profile_id.clear();
+            self.edit_codex_profile_name.clear();
+        }
+
         if !self.sandboxes.iter().any(|s| s.name == self.edit_target_box) {
             self.edit_target_box.clear();
         } else if sync_path_fields {
@@ -870,7 +884,7 @@ impl BoxManagerApp {
             self.codex_auth_profiles
                 .iter()
                 .find(|p| p.id.eq_ignore_ascii_case(trimmed))
-                .map(|p| p.label())
+                .map(|p| p.label_with_cfg(&self.cfg))
                 .unwrap_or_else(|| format!("{trimmed} (档案未找到)"))
         }
     }
@@ -2305,8 +2319,9 @@ impl BoxManagerApp {
             };
             return;
         }
+        let display_name = self.cfg.get_codex_profile_display_name(&trimmed).to_string();
         self.is_busy = true;
-        self.busy_label = format!("正在将宿主机 Codex 认证切换为档案 [{trimmed}]...");
+        self.busy_label = format!("正在将宿主机 Codex 认证切换为档案 [{display_name}]...");
         let mut cfg = self.cfg.clone();
         let cfg_path = self.cfg_path.clone();
         let tx = self.tx.clone();
@@ -2454,11 +2469,19 @@ impl BoxManagerApp {
             };
             return;
         }
+        let display_name = self
+            .cfg
+            .get_codex_profile_display_name(&profile_id)
+            .to_string();
+        if self.edit_codex_profile_id.eq_ignore_ascii_case(&profile_id) {
+            self.edit_codex_profile_id.clear();
+            self.edit_codex_profile_name.clear();
+        }
         let mut updated = self.cfg.clone();
         updated.remove_codex_auth_profile_refs(&profile_id);
         if let Err(e) = updated.save(&self.cfg_path) {
             self.status_text = format!(
-                "已删除档案 [{profile_id}]，但更新 config.json 绑定引用失败：{e}"
+                "已删除档案 [{display_name}]，但更新 config.json 绑定引用失败：{e}"
             );
             self.modal = ModalState::Alert {
                 title: "清理档案引用失败".to_string(),
@@ -2468,10 +2491,89 @@ impl BoxManagerApp {
             self.cfg = updated;
             self.bump_config_epoch();
             self.status_text = format!(
-                "已删除 Codex 认证档案 [{profile_id}]（已自动解除指向该档案的沙盒/宿主机绑定引用）。"
+                "已删除 Codex 认证档案 [{display_name}]（已自动解除指向该档案的沙盒/宿主机绑定引用）。"
             );
         }
         self.spawn_refresh(ctx, true);
+    }
+
+    fn validate_edit_codex_profile_name(
+        &self,
+        profile_id: &str,
+        raw: &str,
+    ) -> Result<String, String> {
+        let valid = crate::config::validate_codex_profile_display_name(raw)?;
+        let cand_key = valid.to_lowercase();
+        let conflict = self.codex_auth_profiles.iter().any(|other| {
+            !other.id.eq_ignore_ascii_case(profile_id)
+                && (other.display_name(&self.cfg).to_lowercase() == cand_key
+                    || other.id.to_lowercase() == cand_key)
+        });
+        if conflict {
+            return Err("账号名称与已有账号重复".to_string());
+        }
+        Ok(valid)
+    }
+
+    fn save_codex_profile_display_name(
+        &mut self,
+        ctx: &egui::Context,
+        profile_id: &str,
+        new_name: Option<&str>,
+    ) -> bool {
+        if self.cfg.load_error.is_some() {
+            self.status_text = "配置处于损坏保护状态，无法修改账号名称。".to_string();
+            return false;
+        }
+        let Some(canonical_id) = self
+            .codex_auth_profiles
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(profile_id))
+            .map(|p| p.id.clone())
+        else {
+            self.edit_codex_profile_id.clear();
+            self.edit_codex_profile_name.clear();
+            self.status_text = format!("找不到 Codex 认证档案 [{profile_id}]。");
+            return false;
+        };
+        let validated = match new_name {
+            Some(raw) => match self.validate_edit_codex_profile_name(&canonical_id, raw) {
+                Ok(valid) => Some(valid),
+                Err(err) => {
+                    self.status_text = err;
+                    return false;
+                }
+            },
+            None => None,
+        };
+        let target_display = validated
+            .as_deref()
+            .unwrap_or(canonical_id.as_str())
+            .to_string();
+        let ok_msg = if validated.as_deref().is_some_and(|v| v != canonical_id) {
+            format!("已更新账号名称为 [{target_display}]（邮箱信息来自导入档案，未变更）。")
+        } else {
+            format!("已恢复账号默认名称 [{canonical_id}]。")
+        };
+        let pid = canonical_id.clone();
+        let saved = self.mutate_and_save_cfg(
+            ctx,
+            move |c| c.set_codex_profile_display_name(&pid, validated.as_deref()),
+            ok_msg,
+            Some(false),
+        );
+        if saved {
+            for item in &mut self.quotas.items {
+                if let AccountTarget::CodexProfile(ref id) = item.target
+                    && id.eq_ignore_ascii_case(&canonical_id)
+                {
+                    item.title = format!("档案 · {target_display}");
+                }
+            }
+            self.edit_codex_profile_id.clear();
+            self.edit_codex_profile_name.clear();
+        }
+        saved
     }
 }
 
@@ -3071,7 +3173,7 @@ impl BoxManagerApp {
                                     ui.selectable_value(
                                         &mut self.launch_codex_profile_sel,
                                         p.id.clone(),
-                                        p.label(),
+                                        p.label_with_cfg(&self.cfg),
                                     );
                                 }
                             },
@@ -3255,32 +3357,64 @@ impl BoxManagerApp {
                     if self.codex_auth_profiles.is_empty() {
                         ui.weak("暂无账号档案");
                     }
-                    for p in &self.codex_auth_profiles {
+                    enum CodexProfileRowAction {
+                        ToggleEdit {
+                            profile_id: String,
+                            current_name: String,
+                        },
+                        SaveEdit {
+                            profile_id: String,
+                        },
+                        ResetName {
+                            profile_id: String,
+                        },
+                        CancelEdit,
+                        ConfirmDelete {
+                            profile_id: String,
+                        },
+                    }
+                    let mut row_action: Option<CodexProfileRowAction> = None;
+                    for i in 0..self.codex_auth_profiles.len() {
+                        let (profile_id, account_display) = {
+                            let p = &self.codex_auth_profiles[i];
+                            (p.id.clone(), p.account_display.clone())
+                        };
+                        let display_name = self
+                            .cfg
+                            .get_codex_profile_display_name(&profile_id)
+                            .to_string();
+                        let has_custom_name = self.cfg.has_custom_codex_profile_name(&profile_id);
+                        let name_hover = if has_custom_name {
+                            format!("{display_name}（档案 ID: {profile_id}）")
+                        } else {
+                            profile_id.clone()
+                        };
+                        let editing = self.edit_codex_profile_id == profile_id;
                         let mut usage = Vec::new();
                         if self
                             .cfg
                             .host_codex_auth_profile
                             .as_ref()
-                            .is_some_and(|id| id.eq_ignore_ascii_case(&p.id))
+                            .is_some_and(|id| id.eq_ignore_ascii_case(&profile_id))
                         {
-                            usage.push("宿主机");
+                            usage.push("宿主机".to_string());
                         }
                         for s in &self.sandboxes {
                             if self
                                 .cfg
                                 .get_box_codex_auth_profile(&s.name)
-                                .is_some_and(|id| id.eq_ignore_ascii_case(&p.id))
+                                .is_some_and(|id| id.eq_ignore_ascii_case(&profile_id))
                             {
-                                usage.push(&s.name);
+                                usage.push(s.name.clone());
                             }
                         }
                         row_frame(ui, |ui| {
                             ui.allocate_ui(vec2(180.0, 26.0), |ui| {
                                 ui.add(
-                                    egui::Label::new(egui::RichText::new(&p.id).strong())
+                                    egui::Label::new(egui::RichText::new(&display_name).strong())
                                         .truncate(),
                                 )
-                                .on_hover_text(&p.id);
+                                .on_hover_text(&name_hover);
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -3293,28 +3427,189 @@ impl BoxManagerApp {
                                     )
                                     .clicked()
                                     {
-                                        self.modal = ModalState::ConfirmDeleteCodexProfile {
-                                            profile_id: p.id.clone(),
-                                        };
+                                        row_action = Some(CodexProfileRowAction::ConfirmDelete {
+                                            profile_id: profile_id.clone(),
+                                        });
+                                    }
+                                    let edit_label = if editing { "收起" } else { "编辑" };
+                                    if ui_btn_compact(
+                                        ui,
+                                        edit_label,
+                                        BtnVariant::Secondary,
+                                        unlocked,
+                                    )
+                                    .on_hover_text(
+                                        "编辑账号显示名称（邮箱信息来自导入档案，不可编辑）",
+                                    )
+                                    .clicked()
+                                    {
+                                        row_action = Some(CodexProfileRowAction::ToggleEdit {
+                                            profile_id: profile_id.clone(),
+                                            current_name: display_name.clone(),
+                                        });
                                     }
                                     let used_by = if usage.is_empty() {
                                         "未使用".into()
                                     } else {
                                         usage.join("、")
                                     };
-                                    ui.allocate_ui(vec2(230.0, 26.0), |ui| {
+                                    ui.allocate_ui(vec2(190.0, 26.0), |ui| {
                                         pill_badge(ui, &used_by, NEUTRAL)
                                     });
                                     ui.with_layout(
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
-                                            ui.add(egui::Label::new(&p.account_display).truncate())
-                                                .on_hover_text(&p.account_display);
+                                            let email_text = if account_display.is_empty() {
+                                                "未检测到邮箱信息"
+                                            } else {
+                                                account_display.as_str()
+                                            };
+                                            ui.add(egui::Label::new(email_text).truncate())
+                                                .on_hover_text(email_text);
                                         },
                                     );
                                 },
                             );
                         });
+                        if unlocked && editing {
+                            ui.push_id(&profile_id, |ui| {
+                                tray(ui, |ui| {
+                                    let mut enter_save = false;
+                                    let mut esc_cancel = false;
+                                    let mut save_clicked = false;
+                                    let mut reset_clicked = false;
+                                    let mut cancel_clicked = false;
+                                    let mut validation_err: Option<String> = None;
+                                    let mut changed = false;
+                                    ui.horizontal(|ui| {
+                                        ui.label("账号名称");
+                                        let resp = ui.add(
+                                            text_input(&mut self.edit_codex_profile_name)
+                                                .desired_width(220.0)
+                                                .hint_text("输入账号名称（支持中英文）"),
+                                        );
+                                        if resp.lost_focus()
+                                            && ui.input(|inp| inp.key_pressed(egui::Key::Enter))
+                                        {
+                                            enter_save = true;
+                                        }
+                                        if resp.lost_focus()
+                                            && ui.input(|inp| inp.key_pressed(egui::Key::Escape))
+                                        {
+                                            esc_cancel = true;
+                                        }
+                                        match self.validate_edit_codex_profile_name(
+                                            &profile_id,
+                                            &self.edit_codex_profile_name,
+                                        ) {
+                                            Ok(valid) => {
+                                                changed = valid != display_name;
+                                            }
+                                            Err(err) => {
+                                                validation_err = Some(err);
+                                            }
+                                        }
+                                        if ui_btn_enabled(ui, "保存", BtnVariant::Primary, changed)
+                                            .clicked()
+                                        {
+                                            save_clicked = true;
+                                        }
+                                        if has_custom_name
+                                            && ui_btn(ui, "恢复默认", BtnVariant::Secondary)
+                                                .on_hover_text(format!(
+                                                    "恢复为默认档案名 {profile_id}"
+                                                ))
+                                                .clicked()
+                                        {
+                                            reset_clicked = true;
+                                        }
+                                        if ui_btn(ui, "取消", BtnVariant::Secondary).clicked() {
+                                            cancel_clicked = true;
+                                        }
+                                    });
+                                    if let Some(ref err) = validation_err {
+                                        ui.colored_label(WARNING_TEXT, err);
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.label("邮箱信息");
+                                        let email_text = if account_display.is_empty() {
+                                            "未检测到邮箱信息"
+                                        } else {
+                                            account_display.as_str()
+                                        };
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.colored_label(
+                                                    TEXT_MUTED,
+                                                    "（导入内容，不可编辑）",
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(email_text)
+                                                                    .color(TEXT_SECONDARY),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(email_text);
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                    if save_clicked || (enter_save && changed) {
+                                        row_action = Some(CodexProfileRowAction::SaveEdit {
+                                            profile_id: profile_id.clone(),
+                                        });
+                                    } else if reset_clicked {
+                                        row_action = Some(CodexProfileRowAction::ResetName {
+                                            profile_id: profile_id.clone(),
+                                        });
+                                    } else if cancel_clicked || esc_cancel {
+                                        row_action = Some(CodexProfileRowAction::CancelEdit);
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    if let Some(action) = row_action {
+                        match action {
+                            CodexProfileRowAction::ToggleEdit {
+                                profile_id,
+                                current_name,
+                            } => {
+                                if self.edit_codex_profile_id == profile_id {
+                                    self.edit_codex_profile_id.clear();
+                                    self.edit_codex_profile_name.clear();
+                                } else {
+                                    self.edit_codex_profile_id = profile_id;
+                                    self.edit_codex_profile_name = current_name;
+                                }
+                            }
+                            CodexProfileRowAction::SaveEdit { profile_id } => {
+                                let draft = self.edit_codex_profile_name.clone();
+                                self.save_codex_profile_display_name(
+                                    ctx,
+                                    &profile_id,
+                                    Some(&draft),
+                                );
+                            }
+                            CodexProfileRowAction::ResetName { profile_id } => {
+                                self.save_codex_profile_display_name(ctx, &profile_id, None);
+                            }
+                            CodexProfileRowAction::CancelEdit => {
+                                self.edit_codex_profile_id.clear();
+                                self.edit_codex_profile_name.clear();
+                            }
+                            CodexProfileRowAction::ConfirmDelete { profile_id } => {
+                                self.modal = ModalState::ConfirmDeleteCodexProfile { profile_id };
+                            }
+                        }
                     }
                 });
                 card_frame(ui, |ui| {
@@ -3345,7 +3640,7 @@ impl BoxManagerApp {
                                     ui.selectable_value(
                                         &mut self.host_codex_profile_sel,
                                         p.id.clone(),
-                                        p.label(),
+                                        p.label_with_cfg(&self.cfg),
                                     );
                                 }
                             });
@@ -4747,6 +5042,15 @@ impl BoxManagerApp {
                     self.modal = ModalState::None;
                     return;
                 }
+                let display_name = self
+                    .cfg
+                    .get_codex_profile_display_name(&profile_id)
+                    .to_string();
+                let profile_desc = if display_name != profile_id {
+                    format!("[{display_name}]（档案 ID: {profile_id}）")
+                } else {
+                    format!("[{profile_id}]")
+                };
                 egui::Window::new("确认删除 Codex 认证档案")
                     .collapsible(false)
                     .resizable(false)
@@ -4754,7 +5058,7 @@ impl BoxManagerApp {
                     .show(ctx, |ui| {
                         ui.set_width(440.0);
                         ui.label(format!(
-                            "确定从档案库删除 Codex 认证档案 [{profile_id}] 吗？\n\n• 指向该档案的沙盒/宿主机绑定引用将自动解除\n• 不会删除宿主机或沙盒中当前已生效的 .codex\\auth.json 文件"
+                            "确定从档案库删除 Codex 认证档案 {profile_desc} 吗？\n\n• 指向该档案的沙盒/宿主机绑定引用将自动解除\n• 不会删除宿主机或沙盒中当前已生效的 .codex\\auth.json 文件"
                         ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
@@ -7755,6 +8059,7 @@ mod ui_tests {
                         "personal",
                         "test@example.com",
                         "未使用",
+                        "编辑",
                         "删除",
                         "应用",
                         "Chrome Profiles (0)",
@@ -9148,5 +9453,143 @@ mod ui_tests {
         });
         assert!(!row.available());
         assert_eq!(row.version_line(), "1.2.0");
+    }
+
+    #[test]
+    fn codex_account_display_name_inline_edit_and_readonly_email() {
+        let dir = crate::winapi::unique_temp_path(&std::env::temp_dir().join("agentbox-ui-rename"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mut app = app();
+        app.cfg_path = cfg_path.clone();
+        app.cfg.host_codex_auth_profile = Some("personal".into());
+        app.cfg.set_box_codex_auth_profile("Work", Some("personal"));
+        app.cfg.save(&cfg_path).unwrap();
+        app.codex_auth_profiles = vec![
+            CodexAuthProfileInfo {
+                id: "personal".into(),
+                account_display: "alice@example.com (Plus)".into(),
+                file_path: dir.join("personal.json"),
+            },
+            CodexAuthProfileInfo {
+                id: "backup_1".into(),
+                account_display: "bob@example.com (Team)".into(),
+                file_path: dir.join("backup_1.json"),
+            },
+        ];
+        app.quotas.items = quota_items();
+        let cached_state = app.quotas.items[2].state.clone();
+        app.active_tab = ActiveTab::AuthCenter;
+
+        // Opening inline editor never uses ModalState and fits both window sizes without overlap.
+        app.edit_codex_profile_id = "personal".into();
+        app.edit_codex_profile_name = "personal".into();
+        for size in [vec2(960.0, 650.0), vec2(1140.0, 760.0)] {
+            let rows = labels(&mut app, size);
+            assert!(matches!(app.modal, ModalState::None));
+            separate(
+                &rows,
+                &[
+                    "personal",
+                    "收起",
+                    "账号名称",
+                    "保存",
+                    "取消",
+                    "邮箱信息",
+                    "（导入内容，不可编辑）",
+                    "backup_1",
+                    "bob@example.com (Team)",
+                    "编辑",
+                ],
+                size,
+            );
+        }
+
+        // Validation rejects empty, overly long, control chars, and conflicts with other profiles.
+        assert!(app.validate_edit_codex_profile_name("personal", "   ").is_err());
+        assert!(
+            app.validate_edit_codex_profile_name("personal", &"名".repeat(49))
+                .is_err()
+        );
+        assert!(
+            app.validate_edit_codex_profile_name("personal", "bad\nname")
+                .is_err()
+        );
+        assert!(
+            app.validate_edit_codex_profile_name("personal", "BACKUP_1")
+                .is_err()
+        );
+
+        // Save Chinese/spaced display name: persists to config.json, keeps profile ID & email intact,
+        // and updates dropdown label + quota title while preserving cached QuotaState.
+        let ctx = egui::Context::default();
+        assert!(app.save_codex_profile_display_name(&ctx, "personal", Some("  主力账号 Pro  ")));
+        assert!(app.edit_codex_profile_id.is_empty());
+        assert_eq!(app.cfg.get_codex_profile_display_name("personal"), "主力账号 Pro");
+        assert_eq!(app.cfg.host_codex_auth_profile.as_deref(), Some("personal"));
+        assert_eq!(app.cfg.get_box_codex_auth_profile("Work"), Some("personal"));
+        assert_eq!(
+            app.codex_auth_profiles[0].account_display,
+            "alice@example.com (Plus)"
+        );
+        assert_eq!(
+            app.format_codex_binding_label("personal"),
+            "主力账号 Pro (alice@example.com (Plus))"
+        );
+        assert_eq!(app.quotas.items[2].title, "档案 · 主力账号 Pro");
+        assert_eq!(app.quotas.items[2].state, cached_state);
+        let reloaded = AppConfig::load(&cfg_path, None);
+        assert_eq!(
+            reloaded.get_codex_profile_display_name("personal"),
+            "主力账号 Pro"
+        );
+
+        // Conflict check also prevents another profile from reusing an active custom name or hidden ID.
+        assert!(
+            app.validate_edit_codex_profile_name("backup_1", "主力账号 pro")
+                .is_err()
+        );
+        assert!(
+            app.validate_edit_codex_profile_name("backup_1", "personal")
+                .is_err()
+        );
+
+        // With custom name active, inline editor shows "恢复默认" without overlap at both sizes.
+        app.edit_codex_profile_id = "personal".into();
+        app.edit_codex_profile_name = "主力账号 Pro".into();
+        for size in [vec2(960.0, 650.0), vec2(1140.0, 760.0)] {
+            let rows = labels(&mut app, size);
+            separate(
+                &rows,
+                &[
+                    "主力账号 Pro",
+                    "保存",
+                    "恢复默认",
+                    "取消",
+                    "邮箱信息",
+                    "（导入内容，不可编辑）",
+                ],
+                size,
+            );
+        }
+
+        // Reset back to default removes codexProfileNames entry and restores default ID everywhere.
+        assert!(app.save_codex_profile_display_name(&ctx, "personal", None));
+        assert!(!app.cfg.has_custom_codex_profile_name("personal"));
+        assert!(app.cfg.codex_profile_names.is_empty());
+        assert_eq!(app.quotas.items[2].title, "档案 · personal");
+        assert_eq!(
+            app.format_codex_binding_label("personal"),
+            "personal (alice@example.com (Plus))"
+        );
+
+        // Blocked in sandbox or when config is locked / corrupt.
+        app.in_sandbox = true;
+        assert!(!app.save_codex_profile_display_name(&ctx, "personal", Some("新名字")));
+        app.in_sandbox = false;
+        app.cfg.load_error = Some("corrupt".into());
+        assert!(!app.save_codex_profile_display_name(&ctx, "personal", Some("新名字")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
