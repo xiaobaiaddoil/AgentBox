@@ -1602,3 +1602,27 @@
   - `docs/ARCHITECTURE_AND_GUIDE.md`：补充 Codex 账号自定义显示名称与只读邮箱说明
   - `progress.md`：追加本轮变更、验证输出与回滚说明
 - 回滚方式：执行 `git checkout -- src/config.rs src/quota.rs src/quota/tests.rs src/ui.rs docs/ARCHITECTURE_AND_GUIDE.md progress.md`（保留工作区已有未提交的 `AGENTS.md`）；未修改宿主机 `config.json`、`Sandboxie.ini` 或根目录 `AgentBox.exe`。
+
+
+## 2026-12-20 - Task: 将 `feature/codex-account-display-name`（`138765f`）合并至 `main` 并清理已确认的旧目录与已合并分支
+
+### What was done
+- **合并功能**：完成合并前代码审查（0 Blocking、0 Important）后，将 Codex 账号名称行内编辑与只读邮箱改动（6 个文件，不含工作区未提交的 `AGENTS.md`）提交至 `feature/codex-account-display-name`（`138765f`），以 `--no-ff` 无冲突合并入 `main`（合并提交 `b8bdd69`），随后安全删除临时分支 `feature/codex-account-display-name`。
+- **清理已确认的旧目录、备份文件与已合并分支**（均经用户明确勾选确认）：
+  - 执行 `git worktree prune` 清理悬空 worktree 元数据（`C:\Users\cc\.codex\worktrees\ag-atomic\AgentBox`），并执行 `git worktree remove E:\Projects\AgentBox-native-sandbox` 移除已合入 `main` 且工作区干净的旧 worktree 目录；
+  - 使用安全 `git branch -d` 删除 10 个已合入 `main` 的本地历史分支（`codex/fix-antigravity-atomic-save`、`feature/account-quota`、`feature/native-sandbox-engine`、`feature/updater-conflict-cleanup`、`fix/antigravity-auth-isolation`、`fix/code-review-hardening`、`fix/comprehensive-code-review`、`fix/updater-npm-hardlink`、`refactor/no-proxy-less-is-more-ui`、`refactor/simplify-surface-and-harden`），保留 2 个未合并历史分支（`feature/agent-updater`、`fix/zero-tun-no-proxy-injection`）；
+  - 删除根目录 3 个旧版可执行文件备份（`AgentBox.old.20261217-205123.exe`、`AgentBox.old.20261220-024501.exe`、`AgentBox.old.20261220-203338.exe`）；
+  - 清理整个 `target/` 构建目录（含 `target/release_stage` 424 MB、`target/release` 457 MB、`target/debug` 1.8 GB）。
+- **关键文件零触动核验**：`AGENTS.md`、`config.json` 与已部署的最新版根目录 `AgentBox.exe`（`6,073,856` bytes，SHA-256：`2F612D5935AB3505D3420D5AEF33A3BE589A2DEC85AB86178F4D895D7BCE6F3A`）在合并与清理前后 SHA-256 完全一致。
+
+### Testing
+- 合并后于 `main`（`b8bdd69`，清理 `target/` 前）执行 `cargo test --offline --quiet`：**241 passed; 0 failed; 0 ignored**（1.91s）。
+- 合并后于 `main` 执行 `cargo clippy --offline --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**退出码 0（0 errors, 0 warnings）**。
+- 清理后复核 `git worktree list`（仅余主工作区）、`git branch -vv`（仅余 `main` 及 2 个保留的未合并历史分支）、`git status -s`（仅余原有 `M AGENTS.md`）以及 `AGENTS.md` / `config.json` / `AgentBox.exe` SHA-256 均与操作前完全一致。
+
+### Notes
+- 改动文件清单：
+  - `progress.md`：追加本轮分支合并、验证与旧目录清理记录
+- 回滚方式：
+  - 代码合并回滚：在 `main` 上执行 `git revert -m 1 b8bdd69` 即可安全撤销本次功能合入而不改写历史；
+  - 构建缓存恢复：后续执行 `cargo test` 或 `cargo build --release` 会按需重新生成 `target/`（已删除的旧 worktree 目录、旧 `.exe` 备份文件及已合并分支引用为不可逆本地清理，原提交历史均保留在 `main` 中）。
