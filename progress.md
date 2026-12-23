@@ -1710,3 +1710,30 @@
   - `README.md` & `docs/ARCHITECTURE_AND_GUIDE.md`：同步 CLI 终端优先 WT+Zsh（含 `agy_cli`、`-w new`、忽略 `elevate`、PowerShell 回退）说明。
   - `progress.md`：追加本轮实现、Bug 修复、验证结果与宿主机验收缺口记录。
 - 回滚方式：未合并前可直接切回 `main`（`git checkout main`）；合并后可通过 `git revert` 撤销本分支提交；未改动根目录 `AgentBox.exe`、`Cargo.toml`、`Cargo.lock` 或用户未提交的 `AGENTS.md`。
+
+
+## 2026-12-24 - Task: 修复沙盒内 MSIX `wt.exe` 执行别名启动失败，改为跳过 `\WindowsApps\` 并直接启动优化后的 Zsh（分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- 定位根因：本机 `C:\Users\cc\AppData\Local\Microsoft\WindowsApps\wt.exe` 为 0 字节 Microsoft Store / MSIX 执行别名（`IO_REPARSE_TAG_APPEXECLINK`），在 Sandboxie 内通过 `CreateProcess` 直接启动别名报 `The file cannot be accessed by the system`，直接启动包内真实 `wt.exe` / `WindowsTerminal.exe` 报 `Access is denied`。
+- 重构启动解析器为 `CliTerminalLaunch::{WtZsh, DirectZsh}`（`resolve_cli_terminal_launcher`）：
+  - 始终优先从 WT `settings.json`（或 `PATH` 中的 `zsh.cmd`/`zsh.exe`）提取优化后的 Zsh 启动配置（`MSYSTEM`、`ZDOTDIR`、`CHERE_INVOKING`、`MSYS2_PATH_TYPE` 等）；
+  - 新增 `is_windowsapps_path` 与 `find_unpackaged_wt_in_paths`，遍历全部 `PATH` 条目并跳过 `\WindowsApps\` 下的 MSIX 别名（且不放入受 `ClosedFilePath` 保护的 `%LocalAppData%\AgentBox\` 目录）；
+  - 存在非打包便携版 `wt.exe` 时走独立 WT 窗口（`-w new`，忽略 `elevate`）；仅存在 MSIX 版 `wt.exe` 时直接用原生控制台启动 `env.exe` / `zsh.exe`（经共用 `build_zsh_bootstrap_cmd` 生成无引号/无分号脚本，并以 OSC 0 序列设置 `[<box>] <tag>` 标题）；无 Zsh 时继续回退 PowerShell。
+- 同步更新 `README.md`、`docs/ARCHITECTURE_AND_GUIDE.md`，保留 `AGENTS.md`（SHA-256 不变）、`Cargo.toml`、`Cargo.lock` 零改动。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**315 passed; 0 failed; 0 ignored**（1.94s；`wt_zsh_profile_wrapper_parsing_and_safe_args` 新增 `build_direct_zsh_target_args`、`is_windowsapps_path` 与 `find_unpackaged_wt_in_paths` 跳过 MSIX 别名断言）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check`：**通过（exit 0）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（44.75s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,175,232` bytes，SHA-256：`381903146642589B91969ACB6CE5C8881F8F084828FBD1793C85452D9429BCF1`）。
+- **验证缺口说明**：未覆盖运行中的根目录 `AgentBox.exe`；需用户在宿主机关闭旧 `AgentBox.exe` 后替换为上述新产物实测点击 `AGY` / `Codex` / `Claude` / `Gemini` CLI 按钮是否正常弹出优化后的 Zsh 控制台（以及后续将官方便携版 Windows Terminal zip 解压加入 `PATH` 后自动切换为 WT 窗口）。
+
+### Notes
+- 改动文件清单：
+  - `src/sandboxie.rs`：新增 `CliTerminalLaunch`、`is_windowsapps_path`、`find_unpackaged_wt_in_paths`、`resolve_zsh_launcher`、`resolve_cli_terminal_launcher`、`build_zsh_bootstrap_cmd`、`build_direct_zsh_target_args`，更新 `launch_target_in_box` 与单元测试。
+  - `README.md` & `docs/ARCHITECTURE_AND_GUIDE.md`：同步跳过 MSIX `\WindowsApps\wt.exe`、支持非打包便携版 WT、直接控制台 Zsh 与 PowerShell 回退说明。
+  - `progress.md`：追加本轮根因修复与验证记录。
+- 回滚方式：可通过 `git revert <commit_sha>` 撤销本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或正在运行的根目录 `AgentBox.exe`。

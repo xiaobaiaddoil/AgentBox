@@ -6084,19 +6084,39 @@ pub fn parse_zsh_cmd_wrapper(zsh_cmd_path: &Path, content: &str) -> Option<ZshLa
     None
 }
 
-fn find_wt_exe(user_home: &str) -> Option<PathBuf> {
-    agents::find_in_path(&["wt.exe"]).or_else(|| {
-        let u = user_home.trim().trim_end_matches('\\');
-        if u.is_empty() {
-            return None;
-        }
-        let candidate = Path::new(u).join(r"AppData\Local\Microsoft\WindowsApps\wt.exe");
-        agents::is_launchable_file(&candidate).then_some(candidate)
-    })
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliTerminalLaunch {
+    WtZsh { wt_exe: PathBuf, zsh: ZshLaunchSpec },
+    DirectZsh(ZshLaunchSpec),
 }
 
-fn resolve_wt_zsh_launcher(user_home: &str) -> Option<(PathBuf, ZshLaunchSpec)> {
-    let wt_exe = find_wt_exe(user_home)?;
+fn is_windowsapps_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+        .contains(r"\windowsapps\")
+}
+
+fn find_unpackaged_wt_in_paths<I, P>(dirs: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    for dir in dirs {
+        let full = dir.as_ref().join("wt.exe");
+        if !is_windowsapps_path(&full) && agents::is_launchable_file(&full) {
+            return Some(full);
+        }
+    }
+    None
+}
+
+fn find_unpackaged_wt_exe() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    find_unpackaged_wt_in_paths(std::env::split_paths(&path_var))
+}
+
+fn resolve_zsh_launcher(user_home: &str) -> Option<ZshLaunchSpec> {
     let u = user_home.trim().trim_end_matches('\\');
     if !u.is_empty() {
         for rel in [
@@ -6106,9 +6126,10 @@ fn resolve_wt_zsh_launcher(user_home: &str) -> Option<(PathBuf, ZshLaunchSpec)> 
             let settings_path = Path::new(u).join(rel);
             if let Ok(raw) = fs::read_to_string(&settings_path)
                 && let Some(spec) = parse_wt_settings_zsh_profile(&raw)
+                && !is_windowsapps_path(&spec.exe)
                 && agents::is_launchable_file(&spec.exe)
             {
-                return Some((wt_exe, spec));
+                return Some(spec);
             }
         }
     }
@@ -6122,11 +6143,14 @@ fn resolve_wt_zsh_launcher(user_home: &str) -> Option<(PathBuf, ZshLaunchSpec)> 
     let spec = if ext == "cmd" || ext == "bat" {
         let raw = fs::read_to_string(&zsh_entry).ok()?;
         let parsed = parse_zsh_cmd_wrapper(&zsh_entry, &raw)?;
-        if !agents::is_launchable_file(&parsed.exe) {
+        if is_windowsapps_path(&parsed.exe) || !agents::is_launchable_file(&parsed.exe) {
             return None;
         }
         parsed
     } else {
+        if is_windowsapps_path(&zsh_entry) {
+            return None;
+        }
         let posix = win_to_msys_posix_path(&zsh_entry);
         ZshLaunchSpec {
             exe: zsh_entry,
@@ -6134,7 +6158,46 @@ fn resolve_wt_zsh_launcher(user_home: &str) -> Option<(PathBuf, ZshLaunchSpec)> 
             zsh_bin: posix,
         }
     };
-    Some((wt_exe, spec))
+    Some(spec)
+}
+
+fn resolve_cli_terminal_launcher(user_home: &str) -> Option<CliTerminalLaunch> {
+    let zsh = resolve_zsh_launcher(user_home)?;
+    // Skip Microsoft Store / MSIX App Execution Aliases (`\WindowsApps\wt.exe`),
+    // which fail `CreateProcess` inside Sandboxie. Use an unpackaged portable `wt.exe`
+    // when available; otherwise launch the optimized Zsh directly in a classic console.
+    if let Some(wt_exe) = find_unpackaged_wt_exe() {
+        Some(CliTerminalLaunch::WtZsh { wt_exe, zsh })
+    } else {
+        Some(CliTerminalLaunch::DirectZsh(zsh))
+    }
+}
+
+fn build_zsh_bootstrap_cmd(
+    title: &str,
+    workdir: &Path,
+    cli_exe: &Path,
+    zsh: &ZshLaunchSpec,
+    emit_osc_title: bool,
+) -> String {
+    let workdir_posix = win_to_msys_posix_path(workdir);
+    let cli_posix = win_to_msys_posix_path(cli_exe);
+    let mut script = String::new();
+    if emit_osc_title {
+        script.push_str(&format!(
+            "printf '\\033]0;%s\\007' '{}'\n",
+            escape_sh_single_quoted(title)
+        ));
+    }
+    script.push_str(&format!(
+        "cd -- '{}' 2>/dev/null || true\n'{}'\nexec '{}' -l -i\n",
+        escape_sh_single_quoted(&workdir_posix),
+        escape_sh_single_quoted(&cli_posix),
+        escape_sh_single_quoted(&zsh.zsh_bin),
+    ));
+    let encoded = encode_base64(script.as_bytes());
+    // Pure quote-free / semicolon-free invocation so wt.exe never splits subcommands.
+    format!("source <(base64 -d <<< {encoded})")
 }
 
 pub fn build_wt_zsh_target_args(
@@ -6146,15 +6209,7 @@ pub fn build_wt_zsh_target_args(
 ) -> Vec<String> {
     let title = format!("[{box_name}] {short_tag}").replace(';', " ");
     let workdir_win = normalize_windows_dir_path(&workdir.to_string_lossy());
-    let workdir_posix = win_to_msys_posix_path(workdir);
-    let cli_posix = win_to_msys_posix_path(cli_exe);
-    let script = format!(
-        "cd -- '{}' 2>/dev/null || true\n'{}'\nexec '{}' -l -i\n",
-        escape_sh_single_quoted(&workdir_posix),
-        escape_sh_single_quoted(&cli_posix),
-        escape_sh_single_quoted(&zsh.zsh_bin),
-    );
-    let encoded = encode_base64(script.as_bytes());
+    let bootstrap = build_zsh_bootstrap_cmd(&title, workdir, cli_exe, zsh, false);
     let mut args = vec![
         // Force a new WT window so global `windowingBehavior: "useExisting"` never attaches to host WT.
         "-w".to_string(),
@@ -6168,8 +6223,22 @@ pub fn build_wt_zsh_target_args(
     ];
     args.extend(zsh.prefix_args.iter().cloned());
     args.push("-c".to_string());
-    // Pure quote-free / semicolon-free invocation so wt.exe never splits subcommands.
-    args.push(format!("source <(base64 -d <<< {encoded})"));
+    args.push(bootstrap);
+    args
+}
+
+pub fn build_direct_zsh_target_args(
+    box_name: &str,
+    short_tag: &str,
+    workdir: &Path,
+    cli_exe: &Path,
+    zsh: &ZshLaunchSpec,
+) -> Vec<String> {
+    let title = format!("[{box_name}] {short_tag}").replace([';', '\r', '\n'], " ");
+    let bootstrap = build_zsh_bootstrap_cmd(&title, workdir, cli_exe, zsh, true);
+    let mut args = zsh.prefix_args.clone();
+    args.push("-c".to_string());
+    args.push(bootstrap);
     args
 }
 
@@ -6572,32 +6641,49 @@ pub fn launch_target_in_box(
         }
         TargetKind::TerminalCli => {
             let workdir = cfg.default_cli_workdir();
-            if let Some((wt_exe, zsh_spec)) = resolve_wt_zsh_launcher(&cfg.user_home) {
-                (
+            match resolve_cli_terminal_launcher(&cfg.user_home) {
+                Some(CliTerminalLaunch::WtZsh { wt_exe, zsh }) => (
                     wt_exe.to_string_lossy().into_owned(),
                     build_wt_zsh_target_args(
                         box_name,
                         spec.short_tag,
                         &workdir,
                         &exe_path,
-                        &zsh_spec,
+                        &zsh,
                     ),
                     None,
                     false,
-                )
-            } else {
-                let encoded =
-                    build_powershell_encoded_command(box_name, spec.short_tag, &workdir, &exe_path);
-                (
-                    "powershell.exe".to_string(),
-                    vec![
-                        "-NoExit".to_string(),
-                        "-EncodedCommand".to_string(),
-                        encoded,
-                    ],
+                ),
+                Some(CliTerminalLaunch::DirectZsh(zsh)) => (
+                    zsh.exe.to_string_lossy().into_owned(),
+                    build_direct_zsh_target_args(
+                        box_name,
+                        spec.short_tag,
+                        &workdir,
+                        &exe_path,
+                        &zsh,
+                    ),
                     None,
                     false,
-                )
+                ),
+                None => {
+                    let encoded = build_powershell_encoded_command(
+                        box_name,
+                        spec.short_tag,
+                        &workdir,
+                        &exe_path,
+                    );
+                    (
+                        "powershell.exe".to_string(),
+                        vec![
+                            "-NoExit".to_string(),
+                            "-EncodedCommand".to_string(),
+                            encoded,
+                        ],
+                        None,
+                        false,
+                    )
+                }
             }
         }
     };
@@ -14173,5 +14259,54 @@ mod tests {
         assert!(decoded.contains("cd -- '/c/Users/o'\\''brien'"));
         assert!(decoded.contains("'/c/Users/cc/AppData/Local/agy/bin/agy.exe'"));
         assert!(decoded.contains("exec '/usr/bin/zsh' -l -i"));
+
+        // Direct Zsh fallback args (used when only MSIX WindowsApps\wt.exe exists)
+        let direct_args = build_direct_zsh_target_args(
+            "runaanis06",
+            "AGY",
+            Path::new(r"C:\Users\o'brien"),
+            Path::new(r"C:\Users\cc\AppData\Local\agy\bin\agy.exe"),
+            &spec,
+        );
+        assert!(!direct_args.iter().any(|a| a == "-w" || a == "-d" || a == "--title"));
+        assert_eq!(direct_args[direct_args.len() - 2], "-c");
+        assert!(direct_args.iter().any(|a| a == "ZDOTDIR=/x/config/zsh"));
+        let direct_cmd = direct_args.last().unwrap();
+        let direct_b64 = direct_cmd
+            .strip_prefix("source <(base64 -d <<< ")
+            .unwrap()
+            .strip_suffix(')')
+            .unwrap();
+        let direct_decoded = decode_base64_utf8(direct_b64).expect("valid direct base64 script");
+        assert!(direct_decoded.contains("printf '\\033]0;%s\\007' '[runaanis06] AGY'"));
+        assert!(direct_decoded.contains("cd -- '/c/Users/o'\\''brien'"));
+        assert!(direct_decoded.contains("'/c/Users/cc/AppData/Local/agy/bin/agy.exe'"));
+        assert!(direct_decoded.contains("exec '/usr/bin/zsh' -l -i"));
+
+        // MSIX WindowsApps paths must be skipped when selecting wt.exe
+        assert!(is_windowsapps_path(Path::new(
+            r"C:\Users\cc\AppData\Local\Microsoft\WindowsApps\wt.exe"
+        )));
+        assert!(is_windowsapps_path(Path::new(
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.0\wt.exe"
+        )));
+        assert!(!is_windowsapps_path(Path::new(
+            r"X:\Tools\WindowsTerminal\wt.exe"
+        )));
+
+        let tmp = winapi::unique_temp_path(&std::env::temp_dir().join("agent_box_test_wt_filter"));
+        let msix_dir = tmp.join(r"Microsoft\WindowsApps");
+        let portable_dir = tmp.join("PortableWT");
+        fs::create_dir_all(&msix_dir).unwrap();
+        fs::create_dir_all(&portable_dir).unwrap();
+        fs::write(msix_dir.join("wt.exe"), b"alias").unwrap();
+        assert_eq!(find_unpackaged_wt_in_paths([&msix_dir]), None);
+        let portable_wt = portable_dir.join("wt.exe");
+        fs::write(&portable_wt, b"portable").unwrap();
+        assert_eq!(
+            find_unpackaged_wt_in_paths([&msix_dir, &portable_dir]),
+            Some(portable_wt)
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
