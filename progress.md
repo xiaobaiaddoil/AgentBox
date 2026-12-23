@@ -1813,3 +1813,26 @@
   - `src/sandboxie.rs`：在 `build_zsh_bootstrap_script` 新增 `prefer_codex_no_daemon` 自动探测逻辑，仅对 `codex_cli` 启用并补充单元测试。
   - `progress.md`：追加宿主机验收结果与 `--no-daemon` 自动适配记录。
 - 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或宿主机 ACL。
+
+
+## 2026-12-24 - Task: 新增可配置的 CLI 默认工作目录（`cliWorkdir`，分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- 在 `AppConfig`（`src/config.rs`）新增可选字段 `cliWorkdir`（`cli_workdir: String`，默认为空且为空时不写入 `config.json`，完全向后兼容旧配置）。
+- 更新 `AppConfig::default_cli_workdir()`：配置了有效且存在的自定义目录时优先使用，为空或目录不存在/临时不可达时自动回退至 `user_home`（再兜底 `"."`）。
+- 在 `src/ui.rs` 的「管理 → 基础路径」新增 **「CLI 默认工作目录」** 输入框（提示「留空则默认使用用户主目录」）、`浏览…` 文件夹选择器与保存前目录存在性校验；登录占用期间仍允许修改（不影响 `Sandboxie.ini` 或沙盒安全隔离规则），保存后立即对新启动的 WT+Zsh / DirectZsh / PowerShell CLI 终端生效。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**316 passed; 0 failed; 0 ignored**（1.91s；含新增 `cli_workdir_uses_custom_and_falls_back_when_missing` 及既有 `960×650`/`1140×760` 全页布局无重叠校验）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check`：**通过（exit 0）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（47.55s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,200,320` bytes，SHA-256：`BC439899029344E7EA80BD43ADB3663A25F97FD8A90566A6CD062149AC56EA73`）。
+
+### Notes
+- 改动文件清单：
+  - `src/config.rs`：新增 `cli_workdir`（`cliWorkdir`）、更新 `default_cli_workdir()` 并新增单元测试。
+  - `src/ui.rs`：新增 `path_cli_workdir` 状态同步及「管理 → 基础路径 → CLI 默认工作目录」输入、浏览与保存校验。
+  - `progress.md`：追加本轮改动与验证记录。
+- 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或用户运行中的 `config.json`。

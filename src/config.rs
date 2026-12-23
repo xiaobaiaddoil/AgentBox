@@ -138,6 +138,10 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) removed_conflict_dll_dirs: Vec<String>,
 
+    /// Optional default working directory for CLI terminal launches (defaults to `user_home` when empty).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cli_workdir: String,
+
     /// Detected/configured Chrome executable path
     #[serde(default = "default_chrome_exe")]
     pub chrome_exe: String,
@@ -294,6 +298,7 @@ impl Default for AppConfig {
             managed_boxes: None,
             legacy_conflict_dll_dirs: Vec::new(),
             removed_conflict_dll_dirs: Vec::new(),
+            cli_workdir: String::new(),
             chrome_exe: default_chrome_exe(),
             enable_cdp_theme_daemon: false,
             close_to_tray: default_close_to_tray(),
@@ -754,6 +759,13 @@ impl AppConfig {
     }
 
     pub fn default_cli_workdir(&self) -> PathBuf {
+        let custom = self.cli_workdir.trim();
+        if !custom.is_empty() {
+            let p = Path::new(custom);
+            if p.is_dir() {
+                return p.to_path_buf();
+            }
+        }
         if !self.user_home.trim().is_empty() && Path::new(&self.user_home).is_dir() {
             return PathBuf::from(&self.user_home);
         }
@@ -1184,5 +1196,38 @@ mod config_tests {
         ] {
             assert!(saved.get(key).is_none(), "field must not be re-serialized: {key}");
         }
+    }
+
+    #[test]
+    fn cli_workdir_uses_custom_and_falls_back_when_missing() {
+        let base = std::env::temp_dir().join(format!(
+            "agent_box_test_cli_workdir_{}",
+            std::process::id()
+        ));
+        let home = base.join("home");
+        let work = base.join("work");
+        let missing = base.join("missing");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        let mut cfg = AppConfig {
+            user_home: home.to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        };
+        assert_eq!(cfg.default_cli_workdir(), home);
+        assert!(serde_json::to_value(&cfg).unwrap().get("cliWorkdir").is_none());
+
+        cfg.cli_workdir = work.to_string_lossy().into_owned();
+        assert_eq!(cfg.default_cli_workdir(), work);
+        let raw = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(raw.get("cliWorkdir"), Some(&json!(cfg.cli_workdir)));
+        let decoded: AppConfig = serde_json::from_value(raw).unwrap();
+        assert_eq!(decoded.cli_workdir, cfg.cli_workdir);
+
+        cfg.cli_workdir = missing.to_string_lossy().into_owned();
+        assert_eq!(cfg.default_cli_workdir(), home);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
