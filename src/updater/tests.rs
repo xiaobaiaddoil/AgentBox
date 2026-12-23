@@ -51,9 +51,9 @@ fn independent_nine_item_catalog() {
             .iter()
             .map(|p| p.targets.len())
             .sum::<usize>(),
-        8
+        9
     );
-    assert!(crate::agents::get_target_spec("agy_cli").is_none());
+    assert!(crate::agents::get_target_spec("agy_cli").is_some());
 }
 #[test]
 fn numeric_versions_and_prereleases() {

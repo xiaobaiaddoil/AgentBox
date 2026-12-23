@@ -40,7 +40,7 @@
 4. **Google × Codex 独立账号集合与自由组合**：
    - **原生 Win32 沙盒内 Chrome Profile 绑定**：为每个账号沙盒绑定对应的 Chrome Profile（自动识别 Chrome `Local State`），仅写入该沙盒内部虚拟注册表，不改动宿主机默认浏览器；运行中即时生效，空闲沙盒随启动自动应用与自愈。
    - **独立 Codex 认证档案库 & 宿主机切换**：将多个独立 Codex `auth.json` 托管在 `%LocalAppData%\AgentBox\codex_auth_profiles`（自动通过 `ClosedFilePath` 阻断沙盒跨档案偷读），支持从宿主机、本地 JSON 文件或任意沙盒提取入库；每个沙盒可与 Chrome Profile 独立组合启用指定 Codex 档案（或同步宿主机快照），运行中热切换无需重启，切换前自动回写刷新后的 Token；亦支持将任意档案一键切换为宿主机当前 Codex 认证（首次自动备份原宿主机登录态）。
-5. **防重复启动 & 后台窗口一键唤起**：实时探测沙盒内 GUI 进程与可见主窗口——前台已运行时灰显禁用防双开，隐藏在后台时支持一键唤起至前台；CLI 工具自动在带彩色边框的隔离 PowerShell 终端中打开。
+5. **防重复启动 & 后台窗口一键唤起**：实时探测沙盒内 GUI 进程与可见主窗口——前台已运行时灰显禁用防双开，隐藏在后台时支持一键唤起至前台；CLI 工具（含 Antigravity `agy` CLI、Claude Code、Codex CLI、Gemini CLI）优先在独立窗口的 Windows Terminal + Zsh 中启动（不继承 `elevate` 提权、缺失时自动回退 PowerShell）。
 6. **全盘直通与跨盒/冲突防护**：默认提供「沙盒全盘直通宿主机目录（开发无阻）」开关（关闭可无损回退至 `projectDirs` 共享白名单），并自动通过 `ClosedFilePath` 阻断跨沙盒根目录与 Codex 认证档案库偷读、通过 `ReadFilePath` 只读保护 `Sandboxie.ini` 与 GUI 安装目录、通过 `ClosedFilePath` 屏蔽 MacType 等冲突钩子 DLL、通过 `LingerProcess=node.exe` 自动回收孤儿守护进程。
 7. **本机 AI Agent 程序更新中心（下载 + 校验 + 静默部署）**：内置 9 个主流 AI Agent 程序（Antigravity Agent / IDE / `agy` CLI、OpenAI Codex CLI & 桌面端、Claude Code CLI、Gemini CLI、Cursor IDE、Windsurf IDE）与可扩展自定义程序（`npm` / `WinGet` / `GitHub Release` / `HTTPS 直链`），零新增第三方依赖（原生 WinHTTP + BCrypt SHA-256/512 + Authenticode 发布者校验），支持仅下载预缓存与全自动一键更新（部署前精确识别宿主机与各沙盒冲突进程并分步确认关闭，保留原安装目录静默覆盖，路径变更后自动提示同步只读保护规则）。
 

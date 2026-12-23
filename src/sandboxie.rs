@@ -4288,7 +4288,7 @@ pub(crate) fn antigravity_launch_isolation(
     target: &str,
     box_user: &Path,
 ) -> Result<Option<AntigravityIsolation>, String> {
-    if !matches!(target, "ag_agent" | "ag_ide")
+    if !matches!(target, "ag_agent" | "ag_ide" | "agy_cli")
         && !enabled_presets(cfg).iter().any(|p| p.id == "antigravity")
     {
         return Ok(None);
@@ -5824,6 +5824,355 @@ pub fn build_powershell_encoded_command(
     encode_base64(&utf16le)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZshLaunchSpec {
+    pub exe: PathBuf,
+    pub prefix_args: Vec<String>,
+    pub zsh_bin: String,
+}
+
+fn escape_sh_single_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\0' => {}
+            '\'' => out.push_str(r"'\''"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn win_to_msys_posix_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\0', "");
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    };
+    let slash = stripped.replace('\\', "/");
+    let bytes = slash.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        if bytes.len() == 2 {
+            return format!("/{drive}");
+        }
+        if bytes[2] == b'/' {
+            let rest = slash[3..].trim_end_matches('/');
+            return if rest.is_empty() {
+                format!("/{drive}")
+            } else {
+                format!("/{drive}/{rest}")
+            };
+        }
+    }
+    slash
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_zsh_basename(token: &str) -> bool {
+    if is_env_assignment(token) {
+        return false;
+    }
+    let base = token
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(token)
+        .trim_matches('"');
+    base.eq_ignore_ascii_case("zsh") || base.eq_ignore_ascii_case("zsh.exe")
+}
+
+fn split_win_cmdline(cmd: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut chars = cmd.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut arg = String::new();
+        let mut in_quotes = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                let mut slashes = 1usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    slashes += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    for _ in 0..(slashes / 2) {
+                        arg.push('\\');
+                    }
+                    if slashes % 2 == 1 {
+                        arg.push('"');
+                        chars.next();
+                    } else {
+                        in_quotes = !in_quotes;
+                    }
+                } else {
+                    for _ in 0..slashes {
+                        arg.push('\\');
+                    }
+                }
+            } else if ch == '"' {
+                in_quotes = !in_quotes;
+            } else if ch.is_ascii_whitespace() && !in_quotes {
+                break;
+            } else if ch != '\0' {
+                arg.push(ch);
+            }
+        }
+        if !arg.is_empty() {
+            args.push(arg);
+        }
+    }
+    args
+}
+
+fn has_short_flag(args: &[String], flag: char) -> bool {
+    args.iter().any(|a| {
+        a.starts_with('-')
+            && !a.starts_with("--")
+            && a.len() >= 2
+            && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
+            && a[1..].contains(flag)
+    })
+}
+
+pub fn parse_zsh_commandline(cmdline: &str) -> Option<ZshLaunchSpec> {
+    let tokens = split_win_cmdline(cmdline);
+    let (first, rest) = tokens.split_first()?;
+    let exe_is_zsh = is_zsh_basename(first);
+    let zsh_idx = if exe_is_zsh {
+        None
+    } else {
+        rest.iter().position(|t| is_zsh_basename(t))
+    };
+    if !exe_is_zsh && zsh_idx.is_none() {
+        return None;
+    }
+
+    let zsh_bin = match zsh_idx {
+        Some(idx) => rest[idx].clone(),
+        None => win_to_msys_posix_path(Path::new(first)),
+    };
+
+    let mut prefix_args = Vec::new();
+    let mut flag_slice_start = 0usize;
+    for (i, tok) in rest.iter().enumerate() {
+        if tok == "-c" || tok == "--" || tok == "%*" {
+            break;
+        }
+        prefix_args.push(tok.clone());
+        if zsh_idx == Some(i) {
+            flag_slice_start = prefix_args.len();
+        }
+    }
+    let flags_view = &prefix_args[flag_slice_start..];
+    let need_l = !has_short_flag(flags_view, 'l');
+    let need_i = !has_short_flag(flags_view, 'i');
+    if need_l {
+        prefix_args.push("-l".to_string());
+    }
+    if need_i {
+        prefix_args.push("-i".to_string());
+    }
+
+    Some(ZshLaunchSpec {
+        exe: PathBuf::from(first),
+        prefix_args,
+        zsh_bin,
+    })
+}
+
+pub fn parse_wt_settings_zsh_profile(settings_json: &str) -> Option<ZshLaunchSpec> {
+    let val =
+        serde_json::from_str::<serde_json::Value>(settings_json.trim_start_matches('\u{feff}'))
+            .ok()?;
+    let default_guid = val
+        .get("defaultProfile")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let profiles = val
+        .get("profiles")
+        .and_then(|p| p.get("list"))
+        .and_then(|l| l.as_array())?;
+    let prof = profiles.iter().find(|p| {
+        p.get("guid")
+            .and_then(|g| g.as_str())
+            .is_some_and(|g| g.eq_ignore_ascii_case(default_guid))
+    })?;
+    // Intentionally ignore `elevate: true` so sandboxed terminals never request UAC elevation.
+    let cmdline = prof.get("commandline").and_then(|c| c.as_str())?;
+    parse_zsh_commandline(cmdline)
+}
+
+fn normalize_relative_win_path(base: &Path, raw: &str) -> PathBuf {
+    let expanded = raw.replace('/', "\\");
+    let mut out = base.to_path_buf();
+    for comp in Path::new(&expanded).components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+pub fn parse_zsh_cmd_wrapper(zsh_cmd_path: &Path, content: &str) -> Option<ZshLaunchSpec> {
+    let base_dir = zsh_cmd_path.parent()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.contains("zsh") || lower.starts_with('@') || lower.starts_with("rem ") {
+            continue;
+        }
+        let tokens = split_win_cmdline(trimmed);
+        let Some((first, rest)) = tokens.split_first() else {
+            continue;
+        };
+        let resolved_exe = if let Some(rel) = first
+            .strip_prefix("%~dp0")
+            .or_else(|| first.strip_prefix("%~DP0"))
+        {
+            normalize_relative_win_path(base_dir, rel)
+        } else if first.len() >= 5 && first[..5].eq_ignore_ascii_case("%~dp0") {
+            normalize_relative_win_path(base_dir, &first[5..])
+        } else {
+            PathBuf::from(first)
+        };
+        let mut rebuilt = String::new();
+        rebuilt.push('"');
+        rebuilt.push_str(&resolved_exe.to_string_lossy());
+        rebuilt.push('"');
+        for tok in rest {
+            if tok == "%*" {
+                continue;
+            }
+            rebuilt.push(' ');
+            if tok.contains(' ') {
+                rebuilt.push('"');
+                rebuilt.push_str(tok);
+                rebuilt.push('"');
+            } else {
+                rebuilt.push_str(tok);
+            }
+        }
+        if let Some(spec) = parse_zsh_commandline(&rebuilt) {
+            return Some(spec);
+        }
+    }
+    None
+}
+
+fn find_wt_exe(user_home: &str) -> Option<PathBuf> {
+    agents::find_in_path(&["wt.exe"]).or_else(|| {
+        let u = user_home.trim().trim_end_matches('\\');
+        if u.is_empty() {
+            return None;
+        }
+        let candidate = Path::new(u).join(r"AppData\Local\Microsoft\WindowsApps\wt.exe");
+        agents::is_launchable_file(&candidate).then_some(candidate)
+    })
+}
+
+fn resolve_wt_zsh_launcher(user_home: &str) -> Option<(PathBuf, ZshLaunchSpec)> {
+    let wt_exe = find_wt_exe(user_home)?;
+    let u = user_home.trim().trim_end_matches('\\');
+    if !u.is_empty() {
+        for rel in [
+            r"AppData\Local\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json",
+            r"AppData\Local\Microsoft\Windows Terminal\settings.json",
+        ] {
+            let settings_path = Path::new(u).join(rel);
+            if let Ok(raw) = fs::read_to_string(&settings_path)
+                && let Some(spec) = parse_wt_settings_zsh_profile(&raw)
+                && agents::is_launchable_file(&spec.exe)
+            {
+                return Some((wt_exe, spec));
+            }
+        }
+    }
+
+    let zsh_entry = agents::find_in_path(&["zsh.cmd", "zsh.exe"])?;
+    let ext = zsh_entry
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let spec = if ext == "cmd" || ext == "bat" {
+        let raw = fs::read_to_string(&zsh_entry).ok()?;
+        let parsed = parse_zsh_cmd_wrapper(&zsh_entry, &raw)?;
+        if !agents::is_launchable_file(&parsed.exe) {
+            return None;
+        }
+        parsed
+    } else {
+        let posix = win_to_msys_posix_path(&zsh_entry);
+        ZshLaunchSpec {
+            exe: zsh_entry,
+            prefix_args: vec!["-l".to_string(), "-i".to_string()],
+            zsh_bin: posix,
+        }
+    };
+    Some((wt_exe, spec))
+}
+
+pub fn build_wt_zsh_target_args(
+    box_name: &str,
+    short_tag: &str,
+    workdir: &Path,
+    cli_exe: &Path,
+    zsh: &ZshLaunchSpec,
+) -> Vec<String> {
+    let title = format!("[{box_name}] {short_tag}").replace(';', " ");
+    let workdir_win = normalize_windows_dir_path(&workdir.to_string_lossy());
+    let workdir_posix = win_to_msys_posix_path(workdir);
+    let cli_posix = win_to_msys_posix_path(cli_exe);
+    let script = format!(
+        "cd -- '{}' 2>/dev/null || true\n'{}'\nexec '{}' -l -i\n",
+        escape_sh_single_quoted(&workdir_posix),
+        escape_sh_single_quoted(&cli_posix),
+        escape_sh_single_quoted(&zsh.zsh_bin),
+    );
+    let encoded = encode_base64(script.as_bytes());
+    let mut args = vec![
+        // Force a new WT window so global `windowingBehavior: "useExisting"` never attaches to host WT.
+        "-w".to_string(),
+        "new".to_string(),
+        "-d".to_string(),
+        workdir_win,
+        "--title".to_string(),
+        title,
+        "--suppressApplicationTitle".to_string(),
+        zsh.exe.to_string_lossy().into_owned(),
+    ];
+    args.extend(zsh.prefix_args.iter().cloned());
+    args.push("-c".to_string());
+    // Pure quote-free / semicolon-free invocation so wt.exe never splits subcommands.
+    args.push(format!("source <(base64 -d <<< {encoded})"));
+    args
+}
+
 #[cfg(test)]
 pub fn build_powershell_codex_login_command(
     box_name: &str,
@@ -6223,18 +6572,33 @@ pub fn launch_target_in_box(
         }
         TargetKind::TerminalCli => {
             let workdir = cfg.default_cli_workdir();
-            let encoded =
-                build_powershell_encoded_command(box_name, spec.short_tag, &workdir, &exe_path);
-            (
-                "powershell.exe".to_string(),
-                vec![
-                    "-NoExit".to_string(),
-                    "-EncodedCommand".to_string(),
-                    encoded,
-                ],
-                None,
-                false,
-            )
+            if let Some((wt_exe, zsh_spec)) = resolve_wt_zsh_launcher(&cfg.user_home) {
+                (
+                    wt_exe.to_string_lossy().into_owned(),
+                    build_wt_zsh_target_args(
+                        box_name,
+                        spec.short_tag,
+                        &workdir,
+                        &exe_path,
+                        &zsh_spec,
+                    ),
+                    None,
+                    false,
+                )
+            } else {
+                let encoded =
+                    build_powershell_encoded_command(box_name, spec.short_tag, &workdir, &exe_path);
+                (
+                    "powershell.exe".to_string(),
+                    vec![
+                        "-NoExit".to_string(),
+                        "-EncodedCommand".to_string(),
+                        encoded,
+                    ],
+                    None,
+                    false,
+                )
+            }
         }
     };
 
@@ -13710,5 +14074,104 @@ mod tests {
         assert_eq!(check_preset_auth_isolation_error(&cfg, "box1", "gemini_cli"), None);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn agy_cli_preset_target_detection_and_isolation_plan() {
+        let spec = agents::get_target_spec("agy_cli").expect("agy_cli target must exist");
+        assert_eq!(spec.kind, TargetKind::TerminalCli);
+        assert_eq!(spec.process_names, &["agy.exe"]);
+        assert_eq!(agents::preset_id_for_target("agy_cli"), Some("antigravity"));
+
+        let tmp = winapi::unique_temp_path(&std::env::temp_dir().join("agent_box_test_agy_cli"));
+        let agy_bin = tmp.join(r"AppData\Local\agy\bin\agy.exe");
+        fs::create_dir_all(agy_bin.parent().unwrap()).unwrap();
+        fs::write(&agy_bin, b"stub").unwrap();
+        assert_eq!(
+            agents::auto_detect_target_path("agy_cli", &tmp.to_string_lossy()),
+            Some(agy_bin)
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wt_zsh_profile_wrapper_parsing_and_safe_args() {
+        assert_eq!(
+            win_to_msys_posix_path(Path::new(r"C:\Users\cc\AppData\Local\agy\bin\agy.exe")),
+            "/c/Users/cc/AppData/Local/agy/bin/agy.exe"
+        );
+        assert_eq!(
+            win_to_msys_posix_path(Path::new(r"\\?\E:\Projects\My App")),
+            "/e/Projects/My App"
+        );
+        assert_eq!(win_to_msys_posix_path(Path::new(r"D:\")), "/d");
+
+        let wt_json = r#"{
+            "defaultProfile": "{c8e7b1a0-9d2f-4b5a-8e3c-1f2a3b4c5d6e}",
+            "profiles": {
+                "list": [
+                    {
+                        "guid": "{C8E7B1A0-9D2F-4B5A-8E3C-1F2A3B4C5D6E}",
+                        "name": "Zsh (MSYS2 UCRT64)",
+                        "elevate": true,
+                        "commandline": "X:\\Env\\msys64\\usr\\bin\\env.exe MSYSTEM=UCRT64 MSYS2_PATH_TYPE=inherit CHERE_INVOKING=1 ZDOTDIR=/x/config/zsh /usr/bin/zsh -l"
+                    }
+                ]
+            }
+        }"#;
+        let spec = parse_wt_settings_zsh_profile(wt_json).expect("must parse default zsh profile");
+        assert_eq!(spec.exe, PathBuf::from(r"X:\Env\msys64\usr\bin\env.exe"));
+        assert_eq!(spec.zsh_bin, "/usr/bin/zsh");
+        assert!(spec.prefix_args.iter().any(|a| a == "MSYSTEM=UCRT64"));
+        assert!(spec.prefix_args.iter().any(|a| a == "ZDOTDIR=/x/config/zsh"));
+        assert!(spec.prefix_args.iter().any(|a| a == "-l"));
+        assert!(spec.prefix_args.iter().any(|a| a == "-i"));
+
+        // Non-zsh defaultProfile must NOT hijack to an unrelated profile
+        let ps_json = r#"{
+            "defaultProfile": "{ps}",
+            "profiles": {
+                "list": [
+                    {"guid": "{ps}", "commandline": "powershell.exe"},
+                    {"guid": "{zsh}", "commandline": "X:\\msys64\\usr\\bin\\zsh.exe -l"}
+                ]
+            }
+        }"#;
+        assert!(parse_wt_settings_zsh_profile(ps_json).is_none());
+
+        // Wrapper zsh.cmd parsing resolves %~dp0 cleanly and drops %* (and ignores env setter lines).
+        let wrapper = "@echo off\r\nset ZDOTDIR=/x/zsh\r\n\"%~dp0..\\..\\usr\\bin\\env.exe\" MSYSTEM=UCRT64 ZDOTDIR=/x/zsh /usr/bin/zsh -l %*\r\nexit /b %ERRORLEVEL%\r\n";
+        let wrapped = parse_zsh_cmd_wrapper(Path::new(r"X:\Env\msys64\ucrt64\bin\zsh.cmd"), wrapper)
+            .expect("must parse zsh.cmd");
+        assert_eq!(wrapped.exe, PathBuf::from(r"X:\Env\msys64\usr\bin\env.exe"));
+        assert_eq!(wrapped.zsh_bin, "/usr/bin/zsh");
+        assert!(!wrapped.prefix_args.iter().any(|a| a == "%*"));
+        assert!(wrapped.prefix_args.iter().any(|a| a == "ZDOTDIR=/x/zsh"));
+        assert!(wrapped.prefix_args.iter().any(|a| a == "-l"));
+        assert!(wrapped.prefix_args.iter().any(|a| a == "-i"));
+
+        // WT args isolate into new window, suppress prompt title override, and stay semicolon/quote-free
+        let args = build_wt_zsh_target_args(
+            "runaanis06",
+            "AGY",
+            Path::new(r"C:\Users\o'brien"),
+            Path::new(r"C:\Users\cc\AppData\Local\agy\bin\agy.exe"),
+            &spec,
+        );
+        assert_eq!(&args[..2], &["-w", "new"]);
+        assert_eq!(&args[2..4], &["-d", r"C:\Users\o'brien"]);
+        assert_eq!(&args[4..6], &["--title", "[runaanis06] AGY"]);
+        assert_eq!(args[6], "--suppressApplicationTitle");
+        assert_eq!(args[args.len() - 2], "-c");
+        let cmd_arg = args.last().unwrap();
+        assert!(cmd_arg.starts_with("source <(base64 -d <<< "));
+        assert!(!cmd_arg.contains(';'));
+        assert!(!cmd_arg.contains('"'));
+        assert!(!cmd_arg.contains('\''));
+        let b64 = cmd_arg.strip_prefix("source <(base64 -d <<< ").unwrap().strip_suffix(')').unwrap();
+        let decoded = decode_base64_utf8(b64).expect("valid base64 script");
+        assert!(decoded.contains("cd -- '/c/Users/o'\\''brien'"));
+        assert!(decoded.contains("'/c/Users/cc/AppData/Local/agy/bin/agy.exe'"));
+        assert!(decoded.contains("exec '/usr/bin/zsh' -l -i"));
     }
 }

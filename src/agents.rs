@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 pub enum TargetKind {
     /// Electron / native GUI window (supports single-instance duplicate guard & tray wake)
     ElectronGui { supports_cdp_theme: bool },
-    /// Interactive CLI agent launched inside a sandboxed PowerShell window
+    /// Interactive CLI agent launched inside a sandboxed terminal (prefers Windows Terminal + Zsh, falls back to PowerShell)
     TerminalCli,
 }
 
@@ -57,6 +57,13 @@ pub const ANTIGRAVITY_TARGETS: &[LaunchTargetSpec] = &[
             supports_cdp_theme: false,
         },
         process_names: &["Antigravity IDE.exe"],
+    },
+    LaunchTargetSpec {
+        id: "agy_cli",
+        label: "Antigravity CLI (终端)",
+        short_tag: "AGY",
+        kind: TargetKind::TerminalCli,
+        process_names: &["agy.exe"],
     },
 ];
 
@@ -504,6 +511,11 @@ pub fn auto_detect_target_path(target_id: &str, user_home: &str) -> Option<PathB
             r"C:\Program Files\Antigravity IDE\Antigravity IDE.exe".to_string(),
             format!(r"{u}\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe"),
         ]),
+        "agy_cli" => check_list(&[
+            format!(r"{u}\AppData\Local\agy\bin\agy.exe"),
+            format!(r"{u}\.gemini\bin\agy.exe"),
+        ])
+        .or_else(|| find_in_path(&["agy.exe"])),
         "cursor" => check_list(&[
             format!(r"{u}\AppData\Local\Programs\cursor\Cursor.exe"),
             r"D:\Program Files\Cursor\Cursor.exe".to_string(),

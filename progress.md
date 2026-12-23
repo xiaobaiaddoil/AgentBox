@@ -1682,3 +1682,31 @@
 - 改动文件清单：
   - `progress.md`：追加 `feature/autostart-native-tray` 合入 `main` 记录
 - 回滚方式：在 `main` 上执行 `git revert -m 1 8d6bece` 即可安全撤销本次功能合并而不改写历史。
+
+
+## 2026-12-24 - Task: 工作台 CLI 新增 `agy` 入口并优先使用 Windows Terminal + Zsh 启动隔离终端（分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- 在 `ANTIGRAVITY_TARGETS` 新增 `agy_cli`（「Antigravity CLI (终端)」，`short_tag: "AGY"`，`TargetKind::TerminalCli`，`process_names: &["agy.exe"]`），自动探测顺序为 `%USERPROFILE%\AppData\Local\agy\bin\agy.exe` → `%USERPROFILE%\.gemini\bin\agy.exe` → `PATH`，并同步纳入 `antigravity_launch_isolation` 认证隔断范围与更新预设目标计数断言（8 → 9）。
+- 将 `TargetKind::TerminalCli` 启动方式升级为优先动态探测本机 Windows Terminal（`wt.exe`）+ 默认优化后的 Zsh profile（读取 WT packaged/unpackaged `settings.json` 中的 `defaultProfile`，或回退解析 `PATH` 中的 `zsh.cmd` / `zsh.exe`），零硬编码盘符、零新增第三方依赖。
+- 严格安全与隔离设计：强制传 `-w new` 避免 `windowingBehavior: "useExisting"` 附着到宿主机已有 WT 窗口；显式忽略 WT profile 中的 `elevate: true` 防止触发 UAC 提权；通过 `--title "[<box>] <tag>" --suppressApplicationTitle` 保留沙盒标识；采用无引号/无分号的 `source <(base64 -d <<< <B64>)` 执行 LF 脚本，避免 `wt.exe` 分号拆分命令与 shell 注入；WT 或 Zsh 不可用时自动无损回退 `powershell.exe -NoExit -EncodedCommand`。
+- 测试与修复：在 `wt_zsh_profile_wrapper_parsing_and_safe_args` 首轮失败中捕获并修复 `is_zsh_basename` 误把环境变量赋值 `ZDOTDIR=/x/config/zsh` 识别为 `zsh` 可执行文件的 Bug（新增 `is_env_assignment` 过滤，并同时避免 `zsh.cmd` 中的 `set ZDOTDIR=...` 行被误判）。
+- 同步更新 `README.md` 与 `docs/ARCHITECTURE_AND_GUIDE.md` 中 CLI 终端启动与 9 个内置程序说明，保留 `AGENTS.md`（SHA-256 `61AF4C93CC4B8A51DE9622D0D1D628AB39CC0C524FE212B4B1C9B2698AAE8C54`）与 `Cargo.toml`/`Cargo.lock` 零改动。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**315 passed; 0 failed; 0 ignored**（2.05s；含新增 `agy_cli_preset_target_detection_and_isolation_plan`、`wt_zsh_profile_wrapper_parsing_and_safe_args` 与既有 `960×650`/`1140×760` UI 布局无重叠校验）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check`：**通过（exit 0）**；`git diff -- Cargo.toml Cargo.lock`：**零差异**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（50.74s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,171,136` bytes，SHA-256：`732E95CDF1E1CCF36439525E0D6E6DB3BA52DF4B5645680CEAA6D7AA43F86325`）。
+- **验证缺口说明（需宿主机实机验收）**：当前会话运行在 Sandboxie 沙盒（`maquisnoeleen`）内，无法安全在宿主机弹出真实 GUI 窗口完成端到端渲染测试。需在宿主机替换/运行 `target/release_stage/release/AgentBox.exe` 后实测：① 工作台 CLI 区出现 `Antigravity CLI (终端)`（AGY）且无重叠；② 点击启动弹出**独立新窗口**的 Windows Terminal + 优化后 Zsh（Starship/主题正常、无 UAC 提权弹窗、未附着宿主机已有 WT 窗口）；③ `agy` 正常启动且 `which agy` 命中，`exit` 退出 `agy` 后仍停留在交互式 Zsh 会话且保留工作目录；④ 启动 `codex`/`claude`/`gemini` 终端同样走 WT + Zsh 且无 AgentBox 注入的代理环境变量。
+
+### Notes
+- 改动文件清单：
+  - `src/agents.rs`：更新 `TargetKind::TerminalCli` 注释，在 `ANTIGRAVITY_TARGETS` 新增 `agy_cli` 目标及路径自动探测。
+  - `src/sandboxie.rs`：将 `agy_cli` 纳入 `antigravity_launch_isolation`；新增 WT `settings.json` / `zsh.cmd` / `zsh.exe` 动态解析、`is_env_assignment` 过滤、MSYS POSIX 路径转换、无分号/无引号 `build_wt_zsh_target_args`、WT+Zsh 优先及 PowerShell 回退启动逻辑，并新增 2 项单元测试。
+  - `src/updater/tests.rs`：更新预设目标总数断言（8 → 9）及 `get_target_spec("agy_cli").is_some()` 断言。
+  - `README.md` & `docs/ARCHITECTURE_AND_GUIDE.md`：同步 CLI 终端优先 WT+Zsh（含 `agy_cli`、`-w new`、忽略 `elevate`、PowerShell 回退）说明。
+  - `progress.md`：追加本轮实现、Bug 修复、验证结果与宿主机验收缺口记录。
+- 回滚方式：未合并前可直接切回 `main`（`git checkout main`）；合并后可通过 `git revert` 撤销本分支提交；未改动根目录 `AgentBox.exe`、`Cargo.toml`、`Cargo.lock` 或用户未提交的 `AGENTS.md`。
