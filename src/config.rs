@@ -138,9 +138,9 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) removed_conflict_dll_dirs: Vec<String>,
 
-    /// Optional default working directory for CLI terminal launches (defaults to `user_home` when empty).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub cli_workdir: String,
+    /// Per-sandbox default working directory for CLI terminal launches (defaults to `user_home` when unset).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub box_cli_workdirs: HashMap<String, String>,
 
     /// Detected/configured Chrome executable path
     #[serde(default = "default_chrome_exe")]
@@ -298,7 +298,7 @@ impl Default for AppConfig {
             managed_boxes: None,
             legacy_conflict_dll_dirs: Vec::new(),
             removed_conflict_dll_dirs: Vec::new(),
-            cli_workdir: String::new(),
+            box_cli_workdirs: HashMap::new(),
             chrome_exe: default_chrome_exe(),
             enable_cdp_theme_daemon: false,
             close_to_tray: default_close_to_tray(),
@@ -569,6 +569,15 @@ impl AppConfig {
         for k in codex_keys_to_remove {
             self.box_codex_auth_profiles.remove(&k);
         }
+        let workdir_keys_to_remove: Vec<String> = self
+            .box_cli_workdirs
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(box_name))
+            .cloned()
+            .collect();
+        for k in workdir_keys_to_remove {
+            self.box_cli_workdirs.remove(&k);
+        }
     }
 
     pub fn rename_managed_box(&mut self, old_name: &str, new_name: &str) {
@@ -608,6 +617,16 @@ impl AppConfig {
             if let Some(val) = self.box_codex_auth_profiles.remove(&k) {
                 self.box_codex_auth_profiles
                     .insert(new_name.to_string(), val);
+            }
+        }
+        let old_workdir_key = self
+            .box_cli_workdirs
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(old_name))
+            .cloned();
+        if let Some(k) = old_workdir_key {
+            if let Some(val) = self.box_cli_workdirs.remove(&k) {
+                self.box_cli_workdirs.insert(new_name.to_string(), val);
             }
         }
     }
@@ -758,10 +777,39 @@ impl AppConfig {
         agents::auto_detect_target_path(target_id, &self.user_home)
     }
 
-    pub fn default_cli_workdir(&self) -> PathBuf {
-        let custom = self.cli_workdir.trim();
-        if !custom.is_empty() {
-            let p = Path::new(custom);
+    pub fn get_box_cli_workdir(&self, box_name: &str) -> Option<&str> {
+        self.box_cli_workdirs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(box_name))
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    pub fn set_box_cli_workdir(&mut self, box_name: &str, dir: Option<&str>) {
+        if crate::sandboxie::is_internal_codex_login_box(box_name) {
+            return;
+        }
+        let keys_to_remove: Vec<String> = self
+            .box_cli_workdirs
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(box_name))
+            .cloned()
+            .collect();
+        for k in keys_to_remove {
+            self.box_cli_workdirs.remove(&k);
+        }
+        if let Some(raw) = dir {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                self.box_cli_workdirs
+                    .insert(box_name.to_string(), trimmed.to_string());
+            }
+        }
+    }
+
+    pub fn cli_workdir_for_box(&self, box_name: &str) -> PathBuf {
+        if let Some(custom) = self.get_box_cli_workdir(box_name) {
+            let p = Path::new(custom.trim());
             if p.is_dir() {
                 return p.to_path_buf();
             }
@@ -1199,34 +1247,51 @@ mod config_tests {
     }
 
     #[test]
-    fn cli_workdir_uses_custom_and_falls_back_when_missing() {
+    fn box_cli_workdir_is_per_sandbox_and_cleans_up_on_rename_remove() {
         let base = std::env::temp_dir().join(format!(
-            "agent_box_test_cli_workdir_{}",
+            "agent_box_test_box_cli_workdir_{}",
             std::process::id()
         ));
         let home = base.join("home");
-        let work = base.join("work");
+        let work_a = base.join("work_a");
         let missing = base.join("missing");
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&work_a).unwrap();
 
         let mut cfg = AppConfig {
             user_home: home.to_string_lossy().into_owned(),
+            managed_boxes: Some(vec!["boxA".into(), "boxB".into()]),
             ..AppConfig::default()
         };
-        assert_eq!(cfg.default_cli_workdir(), home);
-        assert!(serde_json::to_value(&cfg).unwrap().get("cliWorkdir").is_none());
+        assert_eq!(cfg.cli_workdir_for_box("boxA"), home);
+        assert!(
+            serde_json::to_value(&cfg)
+                .unwrap()
+                .get("boxCliWorkdirs")
+                .is_none()
+        );
 
-        cfg.cli_workdir = work.to_string_lossy().into_owned();
-        assert_eq!(cfg.default_cli_workdir(), work);
+        let work_a_str = work_a.to_string_lossy().into_owned();
+        cfg.set_box_cli_workdir("boxA", Some(&work_a_str));
+        assert_eq!(cfg.cli_workdir_for_box("boxA"), work_a);
+        assert_eq!(cfg.cli_workdir_for_box("BOXA"), work_a);
+        assert_eq!(cfg.cli_workdir_for_box("boxB"), home);
+
         let raw = serde_json::to_value(&cfg).unwrap();
-        assert_eq!(raw.get("cliWorkdir"), Some(&json!(cfg.cli_workdir)));
+        assert_eq!(raw["boxCliWorkdirs"]["boxA"], json!(work_a_str));
         let decoded: AppConfig = serde_json::from_value(raw).unwrap();
-        assert_eq!(decoded.cli_workdir, cfg.cli_workdir);
+        assert_eq!(decoded.get_box_cli_workdir("boxA"), Some(work_a_str.as_str()));
 
-        cfg.cli_workdir = missing.to_string_lossy().into_owned();
-        assert_eq!(cfg.default_cli_workdir(), home);
+        cfg.rename_managed_box("boxa", "boxA2");
+        assert_eq!(cfg.get_box_cli_workdir("boxA"), None);
+        assert_eq!(cfg.cli_workdir_for_box("boxA2"), work_a);
+
+        cfg.set_box_cli_workdir("boxB", Some(&missing.to_string_lossy()));
+        assert_eq!(cfg.cli_workdir_for_box("boxB"), home);
+
+        cfg.remove_managed_box("BOXA2");
+        assert_eq!(cfg.get_box_cli_workdir("boxA2"), None);
 
         let _ = fs::remove_dir_all(&base);
     }

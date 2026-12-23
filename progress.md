@@ -1836,3 +1836,29 @@
   - `src/ui.rs`：新增 `path_cli_workdir` 状态同步及「管理 → 基础路径 → CLI 默认工作目录」输入、浏览与保存校验。
   - `progress.md`：追加本轮改动与验证记录。
 - 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或用户运行中的 `config.json`。
+
+
+## 2026-12-24 - Task: 将 CLI 启动目录改为按沙盒独立设置（`boxCliWorkdirs`，分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- 将上一轮的全局 `cliWorkdir` 替换为按沙盒独立映射 `boxCliWorkdirs: HashMap<String, String>`（`src/config.rs`，为空时不写入 `config.json`）：
+  - 新增 `get_box_cli_workdir`、`set_box_cli_workdir`、`cli_workdir_for_box`（大小写不敏感、跳过内部临时登录沙盒、目录失效时自动回退至 `user_home`）；
+  - 在 `rename_managed_box` / `remove_managed_box` 中同步迁移与清理对应映射。
+- 更新 `src/sandboxie.rs` `launch_target_in_box` 调用 `cfg.cli_workdir_for_box(box_name)`。
+- 更新 `src/ui.rs`：移除「管理 → 基础路径」中的全局 CLI 目录项（恢复原有 3 行），在 **「工作台 → 当前沙盒 → 工具启动」** 下方新增 **「CLI 目录」** 行（留空提示「默认用户主目录」、`浏览…` 选择目录、`保存` 校验目录存在性后独立落盘，切盒与保存后自动同步）。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**316 passed; 0 failed; 0 ignored**（1.93s；新增 `box_cli_workdir_is_per_sandbox_and_cleans_up_on_rename_remove`，并扩展 `workbench_controls_fit_both_window_sizes` 验证 `960×650`/`1140×760` 下新增控件无重叠无溢出）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check`：**通过（exit 0）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（47.50s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,209,024` bytes，SHA-256：`87087C68524EDE3F27D2F7DC18664CFC6BBF641D82F4F89DC875FABB55CB12BC`）。
+
+### Notes
+- 改动文件清单：
+  - `src/config.rs`：以 `box_cli_workdirs`（`boxCliWorkdirs`）替换 `cli_workdir`，补充增改删/重命名迁移与 `cli_workdir_for_box` 及单元测试。
+  - `src/sandboxie.rs`：`launch_target_in_box` 改用 `cfg.cli_workdir_for_box(box_name)`。
+  - `src/ui.rs`：移除全局路径行，在工作台「工具启动」区新增沙盒级「CLI 目录」输入、`浏览…`、`保存` 与布局回归断言。
+  - `progress.md`：追加本轮改动与验证记录。
+- 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或用户运行中的 `config.json`。

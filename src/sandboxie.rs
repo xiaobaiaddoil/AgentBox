@@ -6795,7 +6795,7 @@ pub fn launch_target_in_box(
             )
         }
         TargetKind::TerminalCli => {
-            let workdir = cfg.default_cli_workdir();
+            let workdir = cfg.cli_workdir_for_box(box_name);
             let prefer_codex_no_daemon = spec.id.eq_ignore_ascii_case("codex_cli");
             match resolve_cli_terminal_launcher(&cfg.user_home) {
                 Some(CliTerminalLaunch::WtZsh {
