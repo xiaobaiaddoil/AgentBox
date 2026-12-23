@@ -1682,3 +1682,233 @@
 - 改动文件清单：
   - `progress.md`：追加 `feature/autostart-native-tray` 合入 `main` 记录
 - 回滚方式：在 `main` 上执行 `git revert -m 1 8d6bece` 即可安全撤销本次功能合并而不改写历史。
+
+
+## 2026-12-24 - Task: 工作台 CLI 新增 `agy` 入口并优先使用 Windows Terminal + Zsh 启动隔离终端（分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- 在 `ANTIGRAVITY_TARGETS` 新增 `agy_cli`（「Antigravity CLI (终端)」，`short_tag: "AGY"`，`TargetKind::TerminalCli`，`process_names: &["agy.exe"]`），自动探测顺序为 `%USERPROFILE%\AppData\Local\agy\bin\agy.exe` → `%USERPROFILE%\.gemini\bin\agy.exe` → `PATH`，并同步纳入 `antigravity_launch_isolation` 认证隔断范围与更新预设目标计数断言（8 → 9）。
+- 将 `TargetKind::TerminalCli` 启动方式升级为优先动态探测本机 Windows Terminal（`wt.exe`）+ 默认优化后的 Zsh profile（读取 WT packaged/unpackaged `settings.json` 中的 `defaultProfile`，或回退解析 `PATH` 中的 `zsh.cmd` / `zsh.exe`），零硬编码盘符、零新增第三方依赖。
+- 严格安全与隔离设计：强制传 `-w new` 避免 `windowingBehavior: "useExisting"` 附着到宿主机已有 WT 窗口；显式忽略 WT profile 中的 `elevate: true` 防止触发 UAC 提权；通过 `--title "[<box>] <tag>" --suppressApplicationTitle` 保留沙盒标识；采用无引号/无分号的 `source <(base64 -d <<< <B64>)` 执行 LF 脚本，避免 `wt.exe` 分号拆分命令与 shell 注入；WT 或 Zsh 不可用时自动无损回退 `powershell.exe -NoExit -EncodedCommand`。
+- 测试与修复：在 `wt_zsh_profile_wrapper_parsing_and_safe_args` 首轮失败中捕获并修复 `is_zsh_basename` 误把环境变量赋值 `ZDOTDIR=/x/config/zsh` 识别为 `zsh` 可执行文件的 Bug（新增 `is_env_assignment` 过滤，并同时避免 `zsh.cmd` 中的 `set ZDOTDIR=...` 行被误判）。
+- 同步更新 `README.md` 与 `docs/ARCHITECTURE_AND_GUIDE.md` 中 CLI 终端启动与 9 个内置程序说明，保留 `AGENTS.md`（SHA-256 `61AF4C93CC4B8A51DE9622D0D1D628AB39CC0C524FE212B4B1C9B2698AAE8C54`）与 `Cargo.toml`/`Cargo.lock` 零改动。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**315 passed; 0 failed; 0 ignored**（2.05s；含新增 `agy_cli_preset_target_detection_and_isolation_plan`、`wt_zsh_profile_wrapper_parsing_and_safe_args` 与既有 `960×650`/`1140×760` UI 布局无重叠校验）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check`：**通过（exit 0）**；`git diff -- Cargo.toml Cargo.lock`：**零差异**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（50.74s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,171,136` bytes，SHA-256：`732E95CDF1E1CCF36439525E0D6E6DB3BA52DF4B5645680CEAA6D7AA43F86325`）。
+- **验证缺口说明（需宿主机实机验收）**：当前会话运行在 Sandboxie 沙盒（`maquisnoeleen`）内，无法安全在宿主机弹出真实 GUI 窗口完成端到端渲染测试。需在宿主机替换/运行 `target/release_stage/release/AgentBox.exe` 后实测：① 工作台 CLI 区出现 `Antigravity CLI (终端)`（AGY）且无重叠；② 点击启动弹出**独立新窗口**的 Windows Terminal + 优化后 Zsh（Starship/主题正常、无 UAC 提权弹窗、未附着宿主机已有 WT 窗口）；③ `agy` 正常启动且 `which agy` 命中，`exit` 退出 `agy` 后仍停留在交互式 Zsh 会话且保留工作目录；④ 启动 `codex`/`claude`/`gemini` 终端同样走 WT + Zsh 且无 AgentBox 注入的代理环境变量。
+
+### Notes
+- 改动文件清单：
+  - `src/agents.rs`：更新 `TargetKind::TerminalCli` 注释，在 `ANTIGRAVITY_TARGETS` 新增 `agy_cli` 目标及路径自动探测。
+  - `src/sandboxie.rs`：将 `agy_cli` 纳入 `antigravity_launch_isolation`；新增 WT `settings.json` / `zsh.cmd` / `zsh.exe` 动态解析、`is_env_assignment` 过滤、MSYS POSIX 路径转换、无分号/无引号 `build_wt_zsh_target_args`、WT+Zsh 优先及 PowerShell 回退启动逻辑，并新增 2 项单元测试。
+  - `src/updater/tests.rs`：更新预设目标总数断言（8 → 9）及 `get_target_spec("agy_cli").is_some()` 断言。
+  - `README.md` & `docs/ARCHITECTURE_AND_GUIDE.md`：同步 CLI 终端优先 WT+Zsh（含 `agy_cli`、`-w new`、忽略 `elevate`、PowerShell 回退）说明。
+  - `progress.md`：追加本轮实现、Bug 修复、验证结果与宿主机验收缺口记录。
+- 回滚方式：未合并前可直接切回 `main`（`git checkout main`）；合并后可通过 `git revert` 撤销本分支提交；未改动根目录 `AgentBox.exe`、`Cargo.toml`、`Cargo.lock` 或用户未提交的 `AGENTS.md`。
+
+
+## 2026-12-24 - Task: 修复沙盒内 MSIX `wt.exe` 执行别名启动失败，改为跳过 `\WindowsApps\` 并直接启动优化后的 Zsh（分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- 定位根因：本机 `C:\Users\cc\AppData\Local\Microsoft\WindowsApps\wt.exe` 为 0 字节 Microsoft Store / MSIX 执行别名（`IO_REPARSE_TAG_APPEXECLINK`），在 Sandboxie 内通过 `CreateProcess` 直接启动别名报 `The file cannot be accessed by the system`，直接启动包内真实 `wt.exe` / `WindowsTerminal.exe` 报 `Access is denied`。
+- 重构启动解析器为 `CliTerminalLaunch::{WtZsh, DirectZsh}`（`resolve_cli_terminal_launcher`）：
+  - 始终优先从 WT `settings.json`（或 `PATH` 中的 `zsh.cmd`/`zsh.exe`）提取优化后的 Zsh 启动配置（`MSYSTEM`、`ZDOTDIR`、`CHERE_INVOKING`、`MSYS2_PATH_TYPE` 等）；
+  - 新增 `is_windowsapps_path` 与 `find_unpackaged_wt_in_paths`，遍历全部 `PATH` 条目并跳过 `\WindowsApps\` 下的 MSIX 别名（且不放入受 `ClosedFilePath` 保护的 `%LocalAppData%\AgentBox\` 目录）；
+  - 存在非打包便携版 `wt.exe` 时走独立 WT 窗口（`-w new`，忽略 `elevate`）；仅存在 MSIX 版 `wt.exe` 时直接用原生控制台启动 `env.exe` / `zsh.exe`（经共用 `build_zsh_bootstrap_cmd` 生成无引号/无分号脚本，并以 OSC 0 序列设置 `[<box>] <tag>` 标题）；无 Zsh 时继续回退 PowerShell。
+- 同步更新 `README.md`、`docs/ARCHITECTURE_AND_GUIDE.md`，保留 `AGENTS.md`（SHA-256 不变）、`Cargo.toml`、`Cargo.lock` 零改动。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**315 passed; 0 failed; 0 ignored**（1.94s；`wt_zsh_profile_wrapper_parsing_and_safe_args` 新增 `build_direct_zsh_target_args`、`is_windowsapps_path` 与 `find_unpackaged_wt_in_paths` 跳过 MSIX 别名断言）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check`：**通过（exit 0）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（44.75s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,175,232` bytes，SHA-256：`381903146642589B91969ACB6CE5C8881F8F084828FBD1793C85452D9429BCF1`）。
+- **验证缺口说明**：未覆盖运行中的根目录 `AgentBox.exe`；需用户在宿主机关闭旧 `AgentBox.exe` 后替换为上述新产物实测点击 `AGY` / `Codex` / `Claude` / `Gemini` CLI 按钮是否正常弹出优化后的 Zsh 控制台（以及后续将官方便携版 Windows Terminal zip 解压加入 `PATH` 后自动切换为 WT 窗口）。
+
+### Notes
+- 改动文件清单：
+  - `src/sandboxie.rs`：新增 `CliTerminalLaunch`、`is_windowsapps_path`、`find_unpackaged_wt_in_paths`、`resolve_zsh_launcher`、`resolve_cli_terminal_launcher`、`build_zsh_bootstrap_cmd`、`build_direct_zsh_target_args`，更新 `launch_target_in_box` 与单元测试。
+  - `README.md` & `docs/ARCHITECTURE_AND_GUIDE.md`：同步跳过 MSIX `\WindowsApps\wt.exe`、支持非打包便携版 WT、直接控制台 Zsh 与 PowerShell 回退说明。
+  - `progress.md`：追加本轮根因修复与验证记录。
+- 回滚方式：可通过 `git revert <commit_sha>` 撤销本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或正在运行的根目录 `AgentBox.exe`。
+
+
+## 2026-12-24 - Task: 修复便携版 WT 启动参数引号拆分导致的 `0x80070002`（改用自删除引导脚本 + `--` 分隔符，分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- 确认便携版 `E:\Env\WindowsTerminal\wt.exe` 已可在沙盒内成功拉起并显示报错；定位 `0x80070002` 根因为 `wt.exe` 将 `-c "source <(base64 -d <<< <B64>)"` 拆断为 `"E:\Env\msys64\usr\bin\env.exe ... -c source" <(base64 -d <<< ...)`，误将整段前缀当成可执行文件名。
+- 将 `WtZsh` 与 `DirectZsh` 启动方式重构为「沙盒临时目录一次性自删除 `.sh` 引导脚本 + 显式 `--` 参数分隔」：
+  - 新增 `write_cli_bootstrap_script`：在 `<box_user>\AppData\Local\Temp\` 写入唯一 `.sh` 脚本（校验 `box_user` 至 `Temp` 无重解析点），首行 `rm -f -- '<script_posix>' 2>/dev/null || true` 在进入 CLI 前即刻自清理；
+  - 新增 `bootstrap_prefix_args`：仅在引导执行阶段移除 `zsh` 后的 `-i` 标志以避免 `.zshrc` 双重加载（退出 CLI 后仍经 `exec '<zsh_bin>' -l -i` 进入完整交互式优化版 Zsh）；
+  - `build_wt_zsh_target_args` 显式增加 `--` 分隔 WT 选项与目标命令，尾部仅传无 `-c`/无引号/无 `<`/无 `;` 的纯脚本路径。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**315 passed; 0 failed; 0 ignored**（1.97s；更新 `wt_zsh_profile_wrapper_parsing_and_safe_args` 断言 `--` 分隔符、无 `-c`/`-i`、无引号/无 `<`/无 `;`、首行自删除 `rm -f` 与 `exec ... -l -i`）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check`：**通过（exit 0）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（46.43s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,185,472` bytes，SHA-256：`6000E84E1EDA481DEA44FAE850331F2640911FFB9AFEA5E26D4A17682D8A352D`）。
+- 沙盒内已通过 `env.exe ... /usr/bin/zsh -l -i <script.sh>` 实测自删除脚本执行（`exit=0`, `still_exists=False`）；待用户在宿主机替换根目录 `AgentBox.exe` 后实测点击 `Codex`/`AGY` 按钮验证便携版 WT 窗口直接启动。
+
+### Notes
+- 改动文件清单：
+  - `src/sandboxie.rs`：新增 `bootstrap_prefix_args`、`build_zsh_bootstrap_script`、`write_cli_bootstrap_script`，更新 `build_wt_zsh_target_args`（加 `--` 传纯路径）、`build_direct_zsh_target_args`、`launch_target_in_box` 与单元测试。
+  - `progress.md`：追加本轮 `0x80070002` 修复与验证记录。
+- 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或运行中的根目录 `AgentBox.exe`。
+
+
+## 2026-12-24 - Task: 依据 Codex 只读分析修复 WT 提权前缀匹配二次包裹（WT #12597）与 CLI 引导脚本可见性冲突（分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- **Codex（`gpt-6.3-astra`，`high`）只读分析锁定两个独立根因**：
+  1. **WT 自动匹配 `elevate: true` Zsh Profile 触发 `elevate-shim.exe` 二次包裹（WT #12597）**：AgentBox 虽在解析配置时忽略了 `elevate: true`，但未向 `wt.exe` 传 `-p <non_elevated_guid>`，WT 的 `GetProfileForArgs` 按最长命令前缀命中了 Zsh Profile，触发提权转发并生成 `-- "{}"` 二次双引号包裹，将整段命令变成单个 `argv[0]` 导致 `0x80070002`。
+  2. **引导脚本写入与读取路径冲突**：`OpenPipePath=C:\` 全盘直通下缺乏 `WriteFilePath=%LocalAppData%\Temp\agentbox_cli_*.sh`，AgentBox 写入 `box_user\AppData\Local\Temp\`，而沙盒内 `zsh` 读取宿主机 `/c/Users/.../AppData/Local/Temp/`。
+- **修复落地（`src/sandboxie.rs`）**：
+  - 新增 `CLI_BOOTSTRAP_WRITE_PATH = r"%LocalAppData%\Temp\agentbox_cli_*.sh"` 并纳入 `required_write_paths`（自动触发 UI「待同步」提醒，同步后精确隔离引导脚本且不干扰其他 Temp 文件）；
+  - 新增 `parse_non_elevated_wt_profile_guid`（零硬编码 GUID，遵守 `profiles.defaults.elevate` 继承语义，优先选择非提权 `cmd.exe` Profile，否则回退首个非提权 Profile）；
+  - 新增 `wt_settings_json_candidates`（优先读取便携版 `.portable` 旁的 `settings\settings.json`，其次 unpackaged 与 packaged Store 路径）与 `resolve_non_elevated_wt_profile_guid`；
+  - 更新 `CliTerminalLaunch::WtZsh` 必须携带 `profile_guid`（无非提权 Profile 时安全回退 `DirectZsh`）；
+  - 更新 `build_wt_zsh_target_args` 为 `-w new new-tab -p <profile_guid> -d <workdir> --title <title> --suppressApplicationTitle -- <exe> <prefix_args_without_i...> <script_posix>`。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**315 passed; 0 failed; 0 ignored**（2.06s；已覆盖 `parse_non_elevated_wt_profile_guid`、`profiles.defaults.elevate` 继承、`new-tab -p` 参数顺序与 `CLI_BOOTSTRAP_WRITE_PATH` 规则断言）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check`：**通过（exit 0）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（43.63s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,192,128` bytes，SHA-256：`6781863D51433F71E1A7DCF19E408FE541B7185AC03FAD1C52823C839A234384`）。
+- **验证缺口说明（宿主机必做两步）**：需在宿主机替换根目录 `AgentBox.exe` 后：① **先点一次「同步配置」**（将 `WriteFilePath=%LocalAppData%\Temp\agentbox_cli_*.sh` 写入并重载 `Sandboxie.ini`）；② 再点击 `Codex`/`AGY` 按钮实测便携版 WT 直接打开目标 CLI 且退出后保留交互式 Zsh。
+
+### Notes
+- 改动文件清单：
+  - `src/sandboxie.rs`：新增 `CLI_BOOTSTRAP_WRITE_PATH`、`parse_non_elevated_wt_profile_guid`、`wt_settings_json_candidates`、`resolve_non_elevated_wt_profile_guid`，更新 `CliTerminalLaunch`、`resolve_zsh_launcher`、`resolve_cli_terminal_launcher`、`build_wt_zsh_target_args`、`launch_target_in_box` 与单元测试。
+  - `progress.md`：追加 Codex 根因分析与修复记录。
+- 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或用户 WT `settings.json`。
+
+
+## 2026-12-24 - Task: 宿主机验收通过（`agy` 与 `codex --no-daemon` 均正常）并自动为 `codex_cli` 适配 `--no-daemon`（分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- 用户实机验证确认：便携版 Windows Terminal + 优化版 Zsh 内，`agy` CLI 启动正常，`codex --no-daemon` 运行正常。
+- 针对 `codex-cli 0.180.0` 因 `C:\Users\cc\.codex` 携带可继承 `CodexSandboxUsers:(OI)(CI)(RX)` ACE 而触发 `app-server-daemon: path is not private to the current user` 的问题，在 `build_zsh_bootstrap_script` 中新增 `prefer_codex_no_daemon` 参数（仅 `codex_cli` 开启）：运行时探测 `'<cli>' --help 2>/dev/null | command grep -q -- '--no-daemon'`，支持则自动传 `--no-daemon`，不支持则自动回退无参启动（零宿主机 ACL 改动、兼容旧版 Codex CLI）。
+
+### Testing
+- MSYS2 Zsh 实测探测脚本：`DETECTED_NO_DAEMON`（`exit=0`）。
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**315 passed; 0 failed; 0 ignored**（2.04s；新增 `script_codex` 断言并确认 `agy_cli` 不附加 `--no-daemon`）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check`：**通过（exit 0）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（44.42s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,192,640` bytes，SHA-256：`65AB96E6C622C0C00CCC5F1B0225D9D6C1FC0EE9F3C0EDC94CEA1FAD223327DE`）。
+
+### Notes
+- 改动文件清单：
+  - `src/sandboxie.rs`：在 `build_zsh_bootstrap_script` 新增 `prefer_codex_no_daemon` 自动探测逻辑，仅对 `codex_cli` 启用并补充单元测试。
+  - `progress.md`：追加宿主机验收结果与 `--no-daemon` 自动适配记录。
+- 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或宿主机 ACL。
+
+
+## 2026-12-24 - Task: 新增可配置的 CLI 默认工作目录（`cliWorkdir`，分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- 在 `AppConfig`（`src/config.rs`）新增可选字段 `cliWorkdir`（`cli_workdir: String`，默认为空且为空时不写入 `config.json`，完全向后兼容旧配置）。
+- 更新 `AppConfig::default_cli_workdir()`：配置了有效且存在的自定义目录时优先使用，为空或目录不存在/临时不可达时自动回退至 `user_home`（再兜底 `"."`）。
+- 在 `src/ui.rs` 的「管理 → 基础路径」新增 **「CLI 默认工作目录」** 输入框（提示「留空则默认使用用户主目录」）、`浏览…` 文件夹选择器与保存前目录存在性校验；登录占用期间仍允许修改（不影响 `Sandboxie.ini` 或沙盒安全隔离规则），保存后立即对新启动的 WT+Zsh / DirectZsh / PowerShell CLI 终端生效。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**316 passed; 0 failed; 0 ignored**（1.91s；含新增 `cli_workdir_uses_custom_and_falls_back_when_missing` 及既有 `960×650`/`1140×760` 全页布局无重叠校验）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check`：**通过（exit 0）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（47.55s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,200,320` bytes，SHA-256：`BC439899029344E7EA80BD43ADB3663A25F97FD8A90566A6CD062149AC56EA73`）。
+
+### Notes
+- 改动文件清单：
+  - `src/config.rs`：新增 `cli_workdir`（`cliWorkdir`）、更新 `default_cli_workdir()` 并新增单元测试。
+  - `src/ui.rs`：新增 `path_cli_workdir` 状态同步及「管理 → 基础路径 → CLI 默认工作目录」输入、浏览与保存校验。
+  - `progress.md`：追加本轮改动与验证记录。
+- 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或用户运行中的 `config.json`。
+
+
+## 2026-12-24 - Task: 将 CLI 启动目录改为按沙盒独立设置（`boxCliWorkdirs`，分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- 将上一轮的全局 `cliWorkdir` 替换为按沙盒独立映射 `boxCliWorkdirs: HashMap<String, String>`（`src/config.rs`，为空时不写入 `config.json`）：
+  - 新增 `get_box_cli_workdir`、`set_box_cli_workdir`、`cli_workdir_for_box`（大小写不敏感、跳过内部临时登录沙盒、目录失效时自动回退至 `user_home`）；
+  - 在 `rename_managed_box` / `remove_managed_box` 中同步迁移与清理对应映射。
+- 更新 `src/sandboxie.rs` `launch_target_in_box` 调用 `cfg.cli_workdir_for_box(box_name)`。
+- 更新 `src/ui.rs`：移除「管理 → 基础路径」中的全局 CLI 目录项（恢复原有 3 行），在 **「工作台 → 当前沙盒 → 工具启动」** 下方新增 **「CLI 目录」** 行（留空提示「默认用户主目录」、`浏览…` 选择目录、`保存` 校验目录存在性后独立落盘，切盒与保存后自动同步）。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**316 passed; 0 failed; 0 ignored**（1.93s；新增 `box_cli_workdir_is_per_sandbox_and_cleans_up_on_rename_remove`，并扩展 `workbench_controls_fit_both_window_sizes` 验证 `960×650`/`1140×760` 下新增控件无重叠无溢出）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check`：**通过（exit 0）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（47.50s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,209,024` bytes，SHA-256：`87087C68524EDE3F27D2F7DC18664CFC6BBF641D82F4F89DC875FABB55CB12BC`）。
+
+### Notes
+- 改动文件清单：
+  - `src/config.rs`：以 `box_cli_workdirs`（`boxCliWorkdirs`）替换 `cli_workdir`，补充增改删/重命名迁移与 `cli_workdir_for_box` 及单元测试。
+  - `src/sandboxie.rs`：`launch_target_in_box` 改用 `cfg.cli_workdir_for_box(box_name)`。
+  - `src/ui.rs`：移除全局路径行，在工作台「工具启动」区新增沙盒级「CLI 目录」输入、`浏览…`、`保存` 与布局回归断言。
+  - `progress.md`：追加本轮改动与验证记录。
+- 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或用户运行中的 `config.json`。
+
+## 2026-12-24 - Task: 修复 feature/agy-cli-wt-zsh 启动隔离与工作目录审查项
+
+### What was done
+- 完成 B1–B4、I1–I9 和指定小项的修复补丁，限制启动环境、按发行版选择非提权配置、检查终端参数，并在写脚本前验证隔离规则、独占创建和失败清理。
+- CLI 目录改为后台校验和保存，按沙盒去重，刷新保留草稿。补充 AGY 隔离、终端回退与目录生命周期回归测试。
+- 工作区的 src/ 和 docs/ 返回 EPERM，提权请求返回 approval request failed。README 与本记录直接更新，另四个文件通过仓库根目录的 cli-review.patch 交付，尚需在可写工作区执行 `git apply --whitespace=error cli-review.patch`。
+
+### Testing
+- Cargo 在调用 rustc -vV 时失败。使用现有 target/debug/deps 的依赖和 rustc --edition 2024 -Dwarnings 编译修复副本，生产代码元数据检查与测试编译均通过。运行 CLI、WT、Zsh、AGY、目录、绑定及工作台布局相关的 18 项定向测试，18 通过，306 未选中。
+- MSYS2 Zsh 单独验证完整选项、前后缀误匹配、探测失败和缺失 grep 共 5 种情况均通过。运行时提示受限令牌警告，退出码为 0。
+- `git apply --check --whitespace=error cli-review.patch` 通过。在临时副本应用后逐文件 cmp 与测试副本一致，反向应用检查通过。未运行完整 Cargo 套件、Clippy、发布构建或真实沙盒启动。
+
+### Notes
+- `src/sandboxie.rs`（补丁）加固 Zsh 和 PowerShell 启动、脚本生命周期与 WT 参数选择，补充隔离测试。
+- `src/config.rs`（补丁）检查绝对路径并按沙盒名处理重复键、重命名与清空。
+- `src/ui.rs`（补丁）复用后台任务保存目录，刷新时保留草稿，恢复原基础路径控件排版。
+- `docs/ARCHITECTURE_AND_GUIDE.md`（补丁）说明配置、同步要求及回退条件。
+- `README.md` 补充工作台操作与首次启动说明。
+- `progress.md` 追加本轮实施、验证和交付状态。
+- `cli-review.patch` 为前四项的交付补丁，不纳入源码提交。
+- 回滚点为分支原提交 `16f9b62`。补丁应用后可执行 `git apply -R cli-review.patch` 撤销四个文件的变更，README 可按上述回滚点恢复，保留历史日志。
+
+
+## 2026-12-24 - Task: 复审收口（`B1`–`B4`、`I1`–`I9`、`N1`–`N2` 全部闭环，分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- 按 Codex 多轮只读复审意见完成最终收口（保留 `AGENTS.md`、`Cargo.toml`、`Cargo.lock`、`config.json` 零改动）：
+  - **B1**：WT `environment` 阻断 `CODEX_HOME`/`USERPROFILE`/`HOME`/代理覆盖；Zsh 与 PowerShell 均对 `codex_cli` 显式绑定 `<user_home>\.codex`。
+  - **B2**：`lock_cli_temp_dir` 使用 `FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES` + 省略 `FILE_SHARE_DELETE`，锁定句柄随 `PendingCliScript` 保持至启动提交完成；目标文件启用 `FILE_FLAG_OPEN_REPARSE_POINT` + `create_new(true)` + `sync_all()`；单测清空目录后显式断言 `ERROR_SHARING_VIOLATION (32)` 通过。
+  - **B3**：`resolve_wt_settings_for_exe` 改为读取真实 `LOCALAPPDATA` 环境变量，拒绝存在提权或受限环境变量冲突的重复 GUID。
+  - **I3 / N2**：`cleanup_stale_cli_scripts` 新增 `is_generated_cli_script_name` 严格限定 32 位十六进制随机名后再截断 64 条，避免误删非本程序脚本或被无关文件挡住清理。
+  - **I5**：后台刷新外部变更 `boxCliWorkdirs` 时保留用户未保存草稿，并在状态栏提示「保存将覆盖最新值」。
+  - **I7**：`inner_zsh_exists` 补齐裸名/相对 `zsh` 可执行文件存在性校验，防止失效候选阻断后续查找。
+  - **N1**：恢复 Store 版 WT `settings.json` 仅作 `DirectZsh` Zsh 启动参数回退，绝不借用其 GUID。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet cli_bootstrap_script_exclusive_creation_and_reparse_checks`：**1 passed; 0 failed**（0.24s，含 `ERROR_SHARING_VIOLATION (32)` 显式断言）。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**324 passed; 0 failed; 0 ignored**（2.06s）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check -- README.md docs/ARCHITECTURE_AND_GUIDE.md src/config.rs src/sandboxie.rs src/ui.rs progress.md`：**通过（exit 0）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（44.50s，生产代码与构建产物一致）**，`target/release_stage/release/AgentBox.exe`（`6,236,160` bytes，SHA-256：`DE42B1EEABDC96F4BBEC056ACFFB3F8E07BBDAFE3B6B179F1DC6845C4B5F35F1`）。
+- Codex 五轮只读审查结果：`B1`–`B4`、`I1`–`I9`、`N1`、`N2` 生产代码均已闭环（第 5 轮仅提示单测前序硬链接清理，现已按意见补齐并通过 `ERROR_SHARING_VIOLATION (32)` 断言）。
+
+### Notes
+- 改动文件清单：
+  - `src/config.rs`、`src/sandboxie.rs`、`src/ui.rs`、`README.md`、`docs/ARCHITECTURE_AND_GUIDE.md`、`progress.md`。
+- 回滚方式：可通过 `git revert <commit_sha>` 撤销本轮审查修复提交；`AGENTS.md` 保持用户原有未提交内容（SHA-256 `61AF4C93CC4B8A51DE9622D0D1D628AB39CC0C524FE212B4B1C9B2698AAE8C54`）。
