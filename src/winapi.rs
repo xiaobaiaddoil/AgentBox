@@ -24,6 +24,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+#[cfg(not(test))]
+use windows_sys::Win32::System::Registry::REG_BINARY;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS,
     KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -2518,6 +2520,493 @@ pub fn winget_identity(dir: &Path) -> Option<String> {
     None
 }
 
+// --- Windows current-user autostart (HKCU Run + read-only StartupApproved) ---
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutostartState {
+    Disabled,
+    Enabled,
+    DisabledByWindows,
+    DifferentExecutable {
+        command: String,
+    },
+    UnknownApproval,
+}
+
+#[cfg(not(test))]
+const AUTOSTART_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(not(test))]
+const AUTOSTART_APPROVED_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+#[cfg(not(test))]
+const AUTOSTART_VALUE_NAME: &str = "AgentBox";
+const AUTOSTART_ARG: &str = "--minimized";
+const AUTOSTART_SANDBOX_ERR: &str = "沙盒内禁止访问宿主机开机自启设置。";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApprovalStatus {
+    Missing,
+    Enabled,
+    Disabled,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RegReadValue {
+    Missing,
+    RegSz(String),
+    RegExpandSz(String),
+    Binary(Vec<u8>),
+    WrongType(u32),
+}
+
+trait AutostartStore {
+    fn current_exe(&self) -> Result<PathBuf, String>;
+    fn read_run_value(&self) -> Result<RegReadValue, String>;
+    fn read_approved_value(&self) -> Result<RegReadValue, String>;
+    fn write_run_value(&mut self, command: &str) -> Result<(), String>;
+    fn delete_run_value(&mut self) -> Result<(), String>;
+}
+
+fn autostart_command(exe: &Path) -> Result<String, String> {
+    let path = exe
+        .to_str()
+        .ok_or_else(|| "程序路径无法无损转换为 Unicode。".to_string())?;
+
+    if !exe.is_absolute()
+        || path.contains('"')
+        || path.contains('\0')
+        || path.chars().any(|c| c.is_control())
+    {
+        return Err("程序路径无效，无法注册开机自启。".into());
+    }
+
+    let command = format!("\"{path}\" {AUTOSTART_ARG}");
+
+    if command.encode_utf16().count() > 260 {
+        return Err("启动命令超过 Windows Run 项长度限制。".into());
+    }
+
+    Ok(command)
+}
+
+pub(crate) fn normalize_windows_exe_path(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.contains('\0')
+        || raw.contains('"')
+        || raw.chars().any(|c| c.is_control())
+        // Reject trailing path separators before splitting/filtering so `"app.exe\"` never matches.
+        || raw.ends_with('\\')
+        || raw.ends_with('/')
+    {
+        return None;
+    }
+    let replaced = raw.replace('/', "\\");
+    let lower_replaced = replaced.to_ascii_lowercase();
+
+    let (is_unc, rest) = if lower_replaced.starts_with(r"\\?\unc\") {
+        (true, &replaced[8..])
+    } else if lower_replaced.starts_with(r"\\?\") {
+        (false, &replaced[4..])
+    } else if let Some(unc_rest) = replaced.strip_prefix(r"\\") {
+        (true, unc_rest)
+    } else {
+        (false, replaced.as_str())
+    };
+
+    if is_unc {
+        let parts: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
+        if parts.len() < 3 || parts.iter().any(|&p| p == "." || p == "..") {
+            return None;
+        }
+        return Some(format!(r"\\{}", parts.join(r"\")).to_lowercase());
+    }
+
+    let bytes = rest.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return None;
+    }
+    let drive = (bytes[0] as char).to_ascii_lowercase();
+    let tail = &rest[3..];
+    let parts: Vec<&str> = tail.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() || parts.iter().any(|&p| p == "." || p == "..") {
+        return None;
+    }
+    Some(format!(r"{drive}:\{}", parts.join(r"\")).to_lowercase())
+}
+
+fn is_ascii_cmd_sep(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+fn parse_autostart_command(command: &str) -> Option<(&str, &str)> {
+    // Reject NUL and control characters (allowing only ASCII tab as Windows arg separator) before trimming.
+    if command.contains('\0') || command.chars().any(|c| c != '\t' && c.is_control()) {
+        return None;
+    }
+    let trimmed = command.trim_matches(is_ascii_cmd_sep);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        let close_idx = after_open.find('"')?;
+        let exe_part = &after_open[..close_idx];
+        let after_close = &after_open[close_idx + 1..];
+        if !after_close.starts_with(is_ascii_cmd_sep) {
+            return None;
+        }
+        let arg_part = after_close.trim_matches(is_ascii_cmd_sep);
+        if exe_part.is_empty() || arg_part.is_empty() {
+            return None;
+        }
+        Some((exe_part, arg_part))
+    } else {
+        let split_idx = trimmed.find(is_ascii_cmd_sep)?;
+        let exe_part = &trimmed[..split_idx];
+        let arg_part = trimmed[split_idx..].trim_matches(is_ascii_cmd_sep);
+        if exe_part.is_empty() || exe_part.contains('"') || arg_part.is_empty() {
+            return None;
+        }
+        Some((exe_part, arg_part))
+    }
+}
+
+fn autostart_command_matches(command: &str, current_exe: &Path) -> bool {
+    let Some(current_str) = current_exe.to_str() else {
+        return false;
+    };
+    let Some(norm_current) = normalize_windows_exe_path(current_str) else {
+        return false;
+    };
+    let Some((exe_part, arg_part)) = parse_autostart_command(command) else {
+        return false;
+    };
+    if arg_part != AUTOSTART_ARG {
+        return false;
+    }
+    let Some(norm_cmd) = normalize_windows_exe_path(exe_part) else {
+        return false;
+    };
+    norm_cmd == norm_current
+}
+
+fn parse_startup_approved(bytes: &[u8]) -> ApprovalStatus {
+    if bytes.len() != 12 {
+        return ApprovalStatus::Unknown;
+    }
+    let status = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    match status {
+        0x0000_0002 | 0x0000_0006 => ApprovalStatus::Enabled,
+        0x0000_0003 | 0x0000_0007 => ApprovalStatus::Disabled,
+        _ => ApprovalStatus::Unknown,
+    }
+}
+
+fn parse_approval_value(val: RegReadValue) -> ApprovalStatus {
+    match val {
+        RegReadValue::Missing => ApprovalStatus::Missing,
+        RegReadValue::Binary(bytes) => parse_startup_approved(&bytes),
+        RegReadValue::RegSz(_) | RegReadValue::RegExpandSz(_) | RegReadValue::WrongType(_) => {
+            ApprovalStatus::Unknown
+        }
+    }
+}
+
+fn needs_reg_requery(rc: u32, actual_len: u32, buf_len: usize) -> bool {
+    const ERROR_MORE_DATA: u32 = 234;
+    rc == ERROR_MORE_DATA || (actual_len as usize) > buf_len
+}
+
+fn query_autostart_with_snapshot(
+    in_sandbox: bool,
+    store: &impl AutostartStore,
+) -> Result<(AutostartState, RegReadValue), String> {
+    if in_sandbox {
+        return Err(AUTOSTART_SANDBOX_ERR.into());
+    }
+    let run_val = store.read_run_value()?;
+    let command = match &run_val {
+        RegReadValue::Missing => return Ok((AutostartState::Disabled, run_val)),
+        RegReadValue::RegSz(cmd) => cmd.clone(),
+        // Conservatively treat REG_EXPAND_SZ as foreign so env-expanded commands are never overwritten or deleted.
+        RegReadValue::RegExpandSz(cmd) => {
+            return Ok((
+                AutostartState::DifferentExecutable {
+                    command: cmd.clone(),
+                },
+                run_val,
+            ));
+        }
+        RegReadValue::Binary(_) => {
+            return Ok((
+                AutostartState::DifferentExecutable {
+                    command: "<二进制注册表值>".into(),
+                },
+                run_val,
+            ));
+        }
+        RegReadValue::WrongType(ty) => {
+            return Ok((
+                AutostartState::DifferentExecutable {
+                    command: format!("<非字符串注册表值，类型={ty}>"),
+                },
+                run_val,
+            ));
+        }
+    };
+    let current_exe = store.current_exe()?;
+    if !autostart_command_matches(&command, &current_exe) {
+        return Ok((AutostartState::DifferentExecutable { command }, run_val));
+    }
+    let approval = parse_approval_value(store.read_approved_value()?);
+    let state = match approval {
+        ApprovalStatus::Missing | ApprovalStatus::Enabled => AutostartState::Enabled,
+        ApprovalStatus::Disabled => AutostartState::DisabledByWindows,
+        ApprovalStatus::Unknown => AutostartState::UnknownApproval,
+    };
+    Ok((state, run_val))
+}
+
+fn query_autostart_with(in_sandbox: bool, store: &impl AutostartStore) -> Result<AutostartState, String> {
+    query_autostart_with_snapshot(in_sandbox, store).map(|(state, _)| state)
+}
+
+fn set_autostart_with(
+    in_sandbox: bool,
+    enabled: bool,
+    store: &mut impl AutostartStore,
+) -> Result<AutostartState, String> {
+    if in_sandbox {
+        return Err(AUTOSTART_SANDBOX_ERR.into());
+    }
+    let (current, expected_run) = query_autostart_with_snapshot(false, store)?;
+    match (enabled, current) {
+        (true, AutostartState::Disabled) => {
+            let exe = store.current_exe()?;
+            let command = autostart_command(&exe)?;
+            // Re-verify immediately before writing to narrow the concurrent-modification window
+            // (not an atomic compare-and-swap under Win32 registry semantics).
+            let latest_run = store.read_run_value()?;
+            if latest_run != RegReadValue::Missing {
+                return Err("检测到开机自启注册表项在操作期间发生变化，已取消写入。".into());
+            }
+            store.write_run_value(&command)?;
+            query_autostart_with(false, store)
+                .map_err(|e| format!("注册表已修改，但无法确认最终状态：{e}"))
+        }
+        (
+            true,
+            state @ (AutostartState::Enabled
+            | AutostartState::DisabledByWindows
+            | AutostartState::UnknownApproval),
+        ) => Ok(state),
+        (true, AutostartState::DifferentExecutable { command }) => {
+            Err(format!("检测到其他 AgentBox 启动命令，已拒绝覆盖：{command}"))
+        }
+        (false, AutostartState::Disabled) => Ok(AutostartState::Disabled),
+        (
+            false,
+            AutostartState::Enabled
+            | AutostartState::DisabledByWindows
+            | AutostartState::UnknownApproval,
+        ) => {
+            // Re-verify exact value and type immediately before deleting to narrow the race window.
+            let latest_run = store.read_run_value()?;
+            if latest_run != expected_run {
+                return Err("检测到开机自启注册表项在操作期间发生变化，已取消删除。".into());
+            }
+            store.delete_run_value()?;
+            query_autostart_with(false, store)
+                .map_err(|e| format!("注册表已修改，但无法确认最终状态：{e}"))
+        }
+        (false, AutostartState::DifferentExecutable { command }) => {
+            Err(format!("检测到其他 AgentBox 启动命令，已拒绝删除：{command}"))
+        }
+    }
+}
+
+#[cfg(not(test))]
+mod autostart_native {
+    use super::*;
+
+    struct Win32AutostartStore;
+
+    fn read_hkcu_value_exact(subkey: &str, name: &str) -> Result<RegReadValue, String> {
+        let wsub = to_wide(subkey);
+        let wname = to_wide(name);
+        unsafe {
+            let mut hkey: HKEY = ptr::null_mut();
+            let open_rc = RegOpenKeyExW(HKEY_CURRENT_USER, wsub.as_ptr(), 0, KEY_READ, &mut hkey);
+            if open_rc == ERROR_FILE_NOT_FOUND {
+                return Ok(RegReadValue::Missing);
+            }
+            if open_rc != 0 {
+                return Err(format!("打开注册表项失败 ({subkey}): Win32 错误码 {open_rc}"));
+            }
+
+            let mut result: Option<Result<RegReadValue, String>> = None;
+            for _ in 0..4 {
+                let mut data_type: u32 = 0;
+                let mut byte_len: u32 = 0;
+                let rc = RegQueryValueExW(
+                    hkey,
+                    wname.as_ptr(),
+                    ptr::null_mut(),
+                    &mut data_type,
+                    ptr::null_mut(),
+                    &mut byte_len,
+                );
+                if rc == ERROR_FILE_NOT_FOUND {
+                    result = Some(Ok(RegReadValue::Missing));
+                    break;
+                }
+                if rc != 0 {
+                    result = Some(Err(format!(
+                        "读取注册表值失败 ({subkey}\\{name}): Win32 错误码 {rc}"
+                    )));
+                    break;
+                }
+                let mut buf = vec![0u8; byte_len as usize];
+                let mut actual_len = byte_len;
+                let rc2 = RegQueryValueExW(
+                    hkey,
+                    wname.as_ptr(),
+                    ptr::null_mut(),
+                    &mut data_type,
+                    if buf.is_empty() {
+                        ptr::null_mut()
+                    } else {
+                        buf.as_mut_ptr()
+                    },
+                    &mut actual_len,
+                );
+                if needs_reg_requery(rc2, actual_len, buf.len()) {
+                    continue;
+                }
+                if rc2 == ERROR_FILE_NOT_FOUND {
+                    result = Some(Ok(RegReadValue::Missing));
+                    break;
+                }
+                if rc2 != 0 {
+                    result = Some(Err(format!(
+                        "读取注册表值失败 ({subkey}\\{name}): Win32 错误码 {rc2}"
+                    )));
+                    break;
+                }
+                buf.truncate(actual_len as usize);
+                result = Some(match data_type {
+                    REG_SZ | REG_EXPAND_SZ => {
+                        if !buf.len().is_multiple_of(2) {
+                            Err(format!("注册表字符串字节长度无效 ({subkey}\\{name})"))
+                        } else {
+                            let mut u16_buf: Vec<u16> = buf
+                                .chunks_exact(2)
+                                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                                .collect();
+                            while u16_buf.last() == Some(&0) {
+                                u16_buf.pop();
+                            }
+                            String::from_utf16(&u16_buf)
+                                .map(|s| {
+                                    if data_type == REG_EXPAND_SZ {
+                                        RegReadValue::RegExpandSz(s)
+                                    } else {
+                                        RegReadValue::RegSz(s)
+                                    }
+                                })
+                                .map_err(|_| {
+                                    format!("注册表字符串包含无效 UTF-16 ({subkey}\\{name})")
+                                })
+                        }
+                    }
+                    REG_BINARY => Ok(RegReadValue::Binary(buf)),
+                    other => Ok(RegReadValue::WrongType(other)),
+                });
+                break;
+            }
+            RegCloseKey(hkey);
+            result.unwrap_or_else(|| Err(format!("读取注册表值并发变化过多 ({subkey}\\{name})")))
+        }
+    }
+
+    impl AutostartStore for Win32AutostartStore {
+        fn current_exe(&self) -> Result<PathBuf, String> {
+            std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))
+        }
+
+        fn read_run_value(&self) -> Result<RegReadValue, String> {
+            read_hkcu_value_exact(AUTOSTART_RUN_KEY, AUTOSTART_VALUE_NAME)
+        }
+
+        fn read_approved_value(&self) -> Result<RegReadValue, String> {
+            read_hkcu_value_exact(AUTOSTART_APPROVED_KEY, AUTOSTART_VALUE_NAME)
+        }
+
+        fn write_run_value(&mut self, command: &str) -> Result<(), String> {
+            set_hkcu_named_str(AUTOSTART_RUN_KEY, AUTOSTART_VALUE_NAME, command)
+        }
+
+        fn delete_run_value(&mut self) -> Result<(), String> {
+            delete_hkcu_value(AUTOSTART_RUN_KEY, AUTOSTART_VALUE_NAME)
+        }
+    }
+
+    pub fn query_autostart() -> Result<AutostartState, String> {
+        query_autostart_with(is_in_sandbox(), &Win32AutostartStore)
+    }
+
+    pub fn set_autostart(enabled: bool) -> Result<AutostartState, String> {
+        let mut store = Win32AutostartStore;
+        set_autostart_with(is_in_sandbox(), enabled, &mut store)
+    }
+}
+
+#[cfg(test)]
+mod autostart_native {
+    use super::*;
+
+    struct IsolatedTestStore;
+
+    impl AutostartStore for IsolatedTestStore {
+        fn current_exe(&self) -> Result<PathBuf, String> {
+            Err("测试环境已隔离，禁止访问宿主机开机自启注册表。".into())
+        }
+
+        fn read_run_value(&self) -> Result<RegReadValue, String> {
+            Err("测试环境已隔离，禁止访问宿主机开机自启注册表。".into())
+        }
+
+        fn read_approved_value(&self) -> Result<RegReadValue, String> {
+            Err("测试环境已隔离，禁止访问宿主机开机自启注册表。".into())
+        }
+
+        fn write_run_value(&mut self, _command: &str) -> Result<(), String> {
+            Err("测试环境已隔离，禁止访问宿主机开机自启注册表。".into())
+        }
+
+        fn delete_run_value(&mut self) -> Result<(), String> {
+            Err("测试环境已隔离，禁止访问宿主机开机自启注册表。".into())
+        }
+    }
+
+    pub fn query_autostart() -> Result<AutostartState, String> {
+        query_autostart_with(is_in_sandbox(), &IsolatedTestStore)
+    }
+
+    pub fn set_autostart(enabled: bool) -> Result<AutostartState, String> {
+        let mut store = IsolatedTestStore;
+        set_autostart_with(is_in_sandbox(), enabled, &mut store)
+    }
+}
+
+pub fn query_autostart() -> Result<AutostartState, String> {
+    autostart_native::query_autostart()
+}
+
+pub fn set_autostart(enabled: bool) -> Result<AutostartState, String> {
+    autostart_native::set_autostart(enabled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2641,5 +3130,463 @@ mod tests {
                 format!(r"{sr}\System32")
             );
         }
+    }
+
+    struct MockAutostartStore {
+        exe: PathBuf,
+        run: Result<RegReadValue, String>,
+        run_sequence: std::cell::RefCell<std::collections::VecDeque<Result<RegReadValue, String>>>,
+        approved: Result<RegReadValue, String>,
+        fail_after_write: Option<String>,
+        write_calls: Vec<String>,
+        delete_calls: usize,
+    }
+
+    impl MockAutostartStore {
+        fn new(exe: &str) -> Self {
+            Self {
+                exe: PathBuf::from(exe),
+                run: Ok(RegReadValue::Missing),
+                run_sequence: std::cell::RefCell::new(std::collections::VecDeque::new()),
+                approved: Ok(RegReadValue::Missing),
+                fail_after_write: None,
+                write_calls: Vec::new(),
+                delete_calls: 0,
+            }
+        }
+
+        fn with_run(mut self, cmd: &str) -> Self {
+            self.run = Ok(RegReadValue::RegSz(cmd.to_string()));
+            self
+        }
+
+        fn with_run_value(mut self, val: RegReadValue) -> Self {
+            self.run = Ok(val);
+            self
+        }
+
+        fn with_run_sequence(mut self, seq: impl IntoIterator<Item = Result<RegReadValue, String>>) -> Self {
+            self.run_sequence = std::cell::RefCell::new(seq.into_iter().collect());
+            self
+        }
+
+        fn with_approved(mut self, val: RegReadValue) -> Self {
+            self.approved = Ok(val);
+            self
+        }
+
+        fn approval_bytes(status: u32) -> RegReadValue {
+            let mut bytes = [0u8; 12];
+            bytes[..4].copy_from_slice(&status.to_le_bytes());
+            RegReadValue::Binary(bytes.to_vec())
+        }
+    }
+
+    impl AutostartStore for MockAutostartStore {
+        fn current_exe(&self) -> Result<PathBuf, String> {
+            Ok(self.exe.clone())
+        }
+
+        fn read_run_value(&self) -> Result<RegReadValue, String> {
+            if let Some(next) = self.run_sequence.borrow_mut().pop_front() {
+                return next;
+            }
+            self.run.clone()
+        }
+
+        fn read_approved_value(&self) -> Result<RegReadValue, String> {
+            self.approved.clone()
+        }
+
+        fn write_run_value(&mut self, command: &str) -> Result<(), String> {
+            self.write_calls.push(command.to_string());
+            if let Some(err) = self.fail_after_write.take() {
+                self.run = Err(err);
+            } else {
+                self.run = Ok(RegReadValue::RegSz(command.to_string()));
+            }
+            Ok(())
+        }
+
+        fn delete_run_value(&mut self) -> Result<(), String> {
+            self.delete_calls += 1;
+            if let Some(err) = self.fail_after_write.take() {
+                self.run = Err(err);
+            } else {
+                self.run = Ok(RegReadValue::Missing);
+            }
+            Ok(())
+        }
+    }
+
+    struct PanicOnIoStore;
+
+    impl AutostartStore for PanicOnIoStore {
+        fn current_exe(&self) -> Result<PathBuf, String> {
+            panic!("sandbox guard must precede current_exe");
+        }
+        fn read_run_value(&self) -> Result<RegReadValue, String> {
+            panic!("sandbox guard must precede read_run_value");
+        }
+        fn read_approved_value(&self) -> Result<RegReadValue, String> {
+            panic!("sandbox guard must precede read_approved_value");
+        }
+        fn write_run_value(&mut self, _command: &str) -> Result<(), String> {
+            panic!("sandbox guard must precede write_run_value");
+        }
+        fn delete_run_value(&mut self) -> Result<(), String> {
+            panic!("sandbox guard must precede delete_run_value");
+        }
+    }
+
+    #[test]
+    fn autostart_command_quotes_exe_with_spaces() {
+        let exe = Path::new(r"E:\Program Files\AgentBox\AgentBox.exe");
+        assert_eq!(
+            autostart_command(exe).unwrap(),
+            r#""E:\Program Files\AgentBox\AgentBox.exe" --minimized"#
+        );
+    }
+
+    #[test]
+    fn autostart_command_preserves_unicode_path() {
+        let exe = Path::new(r"E:\工具目录\沙盒管理器\AgentBox.exe");
+        assert_eq!(
+            autostart_command(exe).unwrap(),
+            r#""E:\工具目录\沙盒管理器\AgentBox.exe" --minimized"#
+        );
+    }
+
+    #[test]
+    fn autostart_command_rejects_invalid_or_overlong_path() {
+        assert!(autostart_command(Path::new(r"AgentBox.exe")).is_err());
+        assert!(autostart_command(Path::new("C:\\Bad\"Dir\\AgentBox.exe")).is_err());
+        assert!(autostart_command(Path::new("C:\\Bad\0Dir\\AgentBox.exe")).is_err());
+        assert!(autostart_command(Path::new("C:\\Bad\nDir\\AgentBox.exe")).is_err());
+        let long_dir = "a".repeat(250);
+        let long_exe = format!(r"C:\{long_dir}\AgentBox.exe");
+        assert!(autostart_command(Path::new(&long_exe)).is_err());
+    }
+
+    #[test]
+    fn autostart_matches_same_path_case_insensitively() {
+        let exe = Path::new(r"E:\Program Files\AgentBox\AgentBox.exe");
+        assert!(autostart_command_matches(
+            r#""e:\program files\agentbox\AGENTBOX.EXE" --minimized"#,
+            exe
+        ));
+        assert!(autostart_command_matches(
+            r"c:\tools\agentbox.exe --minimized",
+            Path::new(r"C:\Tools\AgentBox.exe")
+        ));
+    }
+
+    #[test]
+    fn autostart_matches_equivalent_path_separators() {
+        let exe = Path::new(r"E:\Program Files\AgentBox\AgentBox.exe");
+        assert!(autostart_command_matches(
+            r#""E:/Program Files/AgentBox/AgentBox.exe" --minimized"#,
+            exe
+        ));
+        assert!(autostart_command_matches(
+            r#""\\?\E:\Program Files\AgentBox\AgentBox.exe" --minimized"#,
+            exe
+        ));
+        assert!(autostart_command_matches(
+            r#""E:\\Program Files\\AgentBox\\AgentBox.exe" --minimized"#,
+            exe
+        ));
+        assert!(autostart_command_matches(
+            r#""\\?\UNC\server\share\AgentBox.exe" --minimized"#,
+            Path::new(r"\\server\share\AgentBox.exe")
+        ));
+    }
+
+    #[test]
+    fn autostart_rejects_same_filename_in_other_directory() {
+        let exe = Path::new(r"C:\AgentBox\AgentBox.exe");
+        assert!(!autostart_command_matches(
+            r#""C:\Other\AgentBox.exe" --minimized"#,
+            exe
+        ));
+        assert!(!autostart_command_matches(
+            r#""C:\AgentBox\AgentBox.exe.bak" --minimized"#,
+            exe
+        ));
+    }
+
+    #[test]
+    fn autostart_rejects_unexpected_arguments() {
+        let exe = Path::new(r"C:\AgentBox\AgentBox.exe");
+        assert!(!autostart_command_matches(
+            r#""C:\AgentBox\AgentBox.exe" --action delete-box"#,
+            exe
+        ));
+        assert!(!autostart_command_matches(
+            r#""C:\AgentBox\AgentBox.exe" --minimized --config other.json"#,
+            exe
+        ));
+        assert!(!autostart_command_matches(r#""C:\AgentBox\AgentBox.exe""#, exe));
+        assert!(!autostart_command_matches(
+            r#""C:\AgentBox\AgentBox.exe" --MINIMIZED"#,
+            exe
+        ));
+        assert!(!autostart_command_matches(
+            r#""C:\AgentBox\AgentBox.exe" "--minimized""#,
+            exe
+        ));
+    }
+
+    #[test]
+    fn autostart_rejects_malformed_command() {
+        let exe = Path::new(r"C:\Program Files\AgentBox\AgentBox.exe");
+        assert!(!autostart_command_matches("", exe));
+        assert!(!autostart_command_matches(
+            r#""C:\Program Files\AgentBox\AgentBox.exe --minimized"#,
+            exe
+        ));
+        assert!(!autostart_command_matches(
+            r#""C:\Program Files\AgentBox\AgentBox.exe"--minimized"#,
+            exe
+        ));
+        assert!(!autostart_command_matches(
+            r"C:\Program Files\AgentBox\AgentBox.exe --minimized",
+            exe
+        ));
+        assert!(!autostart_command_matches(
+            "\"C:\\Program Files\\AgentBox\\AgentBox.exe\" --minimized\r\n",
+            exe
+        ));
+        assert!(!autostart_command_matches(
+            r#""C:\Program Files\..\Program Files\AgentBox\AgentBox.exe" --minimized"#,
+            exe
+        ));
+    }
+
+    #[test]
+    fn autostart_missing_run_is_disabled() {
+        let store = MockAutostartStore::new(r"E:\AgentBox\AgentBox.exe")
+            .with_approved(MockAutostartStore::approval_bytes(0x03));
+        assert_eq!(
+            query_autostart_with(false, &store).unwrap(),
+            AutostartState::Disabled
+        );
+    }
+
+    #[test]
+    fn autostart_missing_approval_is_enabled() {
+        let cmd = r#""E:\AgentBox\AgentBox.exe" --minimized"#;
+        let store = MockAutostartStore::new(r"E:\AgentBox\AgentBox.exe").with_run(cmd);
+        assert_eq!(
+            query_autostart_with(false, &store).unwrap(),
+            AutostartState::Enabled
+        );
+    }
+
+    #[test]
+    fn autostart_recognizes_approved_binary_states() {
+        let cmd = r#""E:\AgentBox\AgentBox.exe" --minimized"#;
+        for code in [0x0000_0002u32, 0x0000_0006u32] {
+            let store = MockAutostartStore::new(r"E:\AgentBox\AgentBox.exe")
+                .with_run(cmd)
+                .with_approved(MockAutostartStore::approval_bytes(code));
+            assert_eq!(
+                query_autostart_with(false, &store).unwrap(),
+                AutostartState::Enabled
+            );
+        }
+    }
+
+    #[test]
+    fn autostart_recognizes_disabled_binary_states() {
+        let cmd = r#""E:\AgentBox\AgentBox.exe" --minimized"#;
+        for code in [0x0000_0003u32, 0x0000_0007u32] {
+            let mut store = MockAutostartStore::new(r"E:\AgentBox\AgentBox.exe")
+                .with_run(cmd)
+                .with_approved(MockAutostartStore::approval_bytes(code));
+            assert_eq!(
+                query_autostart_with(false, &store).unwrap(),
+                AutostartState::DisabledByWindows
+            );
+            // Re-enabling must never bypass Windows StartupApproved.
+            assert_eq!(
+                set_autostart_with(false, true, &mut store).unwrap(),
+                AutostartState::DisabledByWindows
+            );
+            assert!(store.write_calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn autostart_unknown_approval_is_not_enabled() {
+        let cmd = r#""E:\AgentBox\AgentBox.exe" --minimized"#;
+        for bad in [
+            MockAutostartStore::approval_bytes(0x0000_0001),
+            MockAutostartStore::approval_bytes(0x0000_0099),
+            RegReadValue::Binary(vec![0x02, 0x00]),
+            RegReadValue::Binary(vec![0x02; 16]),
+            RegReadValue::RegSz("enabled".into()),
+            RegReadValue::RegExpandSz("enabled".into()),
+            RegReadValue::WrongType(REG_DWORD),
+        ] {
+            let store = MockAutostartStore::new(r"E:\AgentBox\AgentBox.exe")
+                .with_run(cmd)
+                .with_approved(bad);
+            assert_eq!(
+                query_autostart_with(false, &store).unwrap(),
+                AutostartState::UnknownApproval
+            );
+        }
+    }
+
+    #[test]
+    fn autostart_read_error_is_not_missing() {
+        let mut store = MockAutostartStore::new(r"E:\AgentBox\AgentBox.exe");
+        store.run = Err("access denied".into());
+        assert!(query_autostart_with(false, &store).is_err());
+
+        let cmd = r#""E:\AgentBox\AgentBox.exe" --minimized"#;
+        let mut store2 = MockAutostartStore::new(r"E:\AgentBox\AgentBox.exe").with_run(cmd);
+        store2.approved = Err("approved access denied".into());
+        assert!(query_autostart_with(false, &store2).is_err());
+    }
+
+    #[test]
+    fn autostart_refuses_overwriting_foreign_command() {
+        let foreign = r#""D:\Other\AgentBox.exe" --minimized"#;
+        let mut store = MockAutostartStore::new(r"E:\AgentBox\AgentBox.exe").with_run(foreign);
+        assert_eq!(
+            query_autostart_with(false, &store).unwrap(),
+            AutostartState::DifferentExecutable {
+                command: foreign.into(),
+            }
+        );
+        let err = set_autostart_with(false, true, &mut store).unwrap_err();
+        assert!(err.contains(foreign));
+        assert!(store.write_calls.is_empty());
+    }
+
+    #[test]
+    fn autostart_refuses_deleting_foreign_command() {
+        let foreign = r#""D:\Other\AgentBox.exe" --minimized"#;
+        let mut store = MockAutostartStore::new(r"E:\AgentBox\AgentBox.exe").with_run(foreign);
+        let err = set_autostart_with(false, false, &mut store).unwrap_err();
+        assert!(err.contains(foreign));
+        assert_eq!(store.delete_calls, 0);
+    }
+
+    #[test]
+    fn autostart_disable_missing_entry_is_idempotent() {
+        let mut store = MockAutostartStore::new(r"E:\AgentBox\AgentBox.exe");
+        assert_eq!(
+            set_autostart_with(false, false, &mut store).unwrap(),
+            AutostartState::Disabled
+        );
+        assert_eq!(store.delete_calls, 0);
+
+        // Enable then re-check failure reports uncertain state without claiming rollback.
+        store.fail_after_write = Some("re-query failed".into());
+        let err = set_autostart_with(false, true, &mut store).unwrap_err();
+        assert!(err.contains("注册表已修改，但无法确认最终状态"));
+        assert_eq!(store.write_calls.len(), 1);
+    }
+
+    #[test]
+    fn autostart_sandbox_guard_precedes_registry_io() {
+        let mut store = PanicOnIoStore;
+        assert!(query_autostart_with(true, &store).is_err());
+        assert!(set_autostart_with(true, true, &mut store).is_err());
+        assert!(set_autostart_with(true, false, &mut store).is_err());
+        // Public entry points under cfg(test) never touch real HKCU.
+        assert!(query_autostart().is_err());
+        assert!(set_autostart(true).is_err());
+        assert!(set_autostart(false).is_err());
+    }
+
+    #[test]
+    fn autostart_rejects_trailing_separator_unicode_ws_and_expand_sz() {
+        let exe_str = r"C:\AgentBox\AgentBox.exe";
+        let exe = Path::new(exe_str);
+        for bad in [
+            r#""C:\AgentBox\AgentBox.exe\" --minimized"#,
+            r#""C:\AgentBox\AgentBox.exe/" --minimized"#,
+            "\"C:\\AgentBox\\AgentBox.exe\"\u{00A0}--minimized",
+            "\"C:\\AgentBox\\AgentBox.exe\"\u{3000}--minimized",
+        ] {
+            assert!(!autostart_command_matches(bad, exe), "should reject: {bad:?}");
+            let mut store = MockAutostartStore::new(exe_str).with_run(bad);
+            assert_eq!(
+                query_autostart_with(false, &store).unwrap(),
+                AutostartState::DifferentExecutable {
+                    command: bad.to_string(),
+                }
+            );
+            assert!(set_autostart_with(false, true, &mut store).is_err());
+            assert!(store.write_calls.is_empty());
+            assert!(set_autostart_with(false, false, &mut store).is_err());
+            assert_eq!(store.delete_calls, 0);
+        }
+
+        // ASCII tab separator is still accepted for canonical REG_SZ commands.
+        assert!(autostart_command_matches(
+            "\"C:\\AgentBox\\AgentBox.exe\"\t--minimized",
+            exe
+        ));
+
+        // REG_EXPAND_SZ must be treated conservatively as DifferentExecutable.
+        let cmd = r#""C:\AgentBox\AgentBox.exe" --minimized"#;
+        let mut store =
+            MockAutostartStore::new(exe_str).with_run_value(RegReadValue::RegExpandSz(cmd.into()));
+        assert_eq!(
+            query_autostart_with(false, &store).unwrap(),
+            AutostartState::DifferentExecutable {
+                command: cmd.into(),
+            }
+        );
+        assert!(set_autostart_with(false, true, &mut store).is_err());
+        assert!(store.write_calls.is_empty());
+        assert!(set_autostart_with(false, false, &mut store).is_err());
+        assert_eq!(store.delete_calls, 0);
+    }
+
+    #[test]
+    fn autostart_requery_detects_more_data_and_zero_to_nonzero_growth() {
+        assert!(needs_reg_requery(234, 0, 0));
+        assert!(needs_reg_requery(234, 16, 8));
+        assert!(needs_reg_requery(0, 24, 0));
+        assert!(needs_reg_requery(0, 32, 16));
+        assert!(!needs_reg_requery(0, 16, 16));
+        assert!(!needs_reg_requery(0, 0, 0));
+    }
+
+    #[test]
+    fn autostart_aborts_write_or_delete_when_value_changes_concurrently() {
+        let exe = r"E:\AgentBox\AgentBox.exe";
+        let own_cmd = r#""E:\AgentBox\AgentBox.exe" --minimized"#;
+        let foreign_cmd = r#""D:\Other\AgentBox.exe" --minimized"#;
+
+        // First read sees Missing, pre-write re-check sees foreign value -> abort write.
+        let mut write_store = MockAutostartStore::new(exe).with_run_sequence([
+            Ok(RegReadValue::Missing),
+            Ok(RegReadValue::RegSz(foreign_cmd.into())),
+        ]);
+        assert!(set_autostart_with(false, true, &mut write_store).is_err());
+        assert!(write_store.write_calls.is_empty());
+
+        // First read sees own REG_SZ, pre-delete re-check sees foreign value -> abort delete.
+        let mut del_val_store = MockAutostartStore::new(exe).with_run_sequence([
+            Ok(RegReadValue::RegSz(own_cmd.into())),
+            Ok(RegReadValue::RegSz(foreign_cmd.into())),
+        ]);
+        assert!(set_autostart_with(false, false, &mut del_val_store).is_err());
+        assert_eq!(del_val_store.delete_calls, 0);
+
+        // First read sees own REG_SZ, pre-delete re-check sees type changed to REG_EXPAND_SZ -> abort delete.
+        let mut del_type_store = MockAutostartStore::new(exe).with_run_sequence([
+            Ok(RegReadValue::RegSz(own_cmd.into())),
+            Ok(RegReadValue::RegExpandSz(own_cmd.into())),
+        ]);
+        assert!(set_autostart_with(false, false, &mut del_type_store).is_err());
+        assert_eq!(del_type_store.delete_calls, 0);
     }
 }

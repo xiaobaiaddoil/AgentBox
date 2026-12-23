@@ -395,6 +395,9 @@ const COLOR_PRESETS: &[(&str, &str)] = &[
     ("#a855f7", "薰衣草紫"),
 ];
 
+#[cfg(test)]
+type AutostartSetter = Arc<dyn Fn(bool) -> Result<winapi::AutostartState, String> + Send + Sync>;
+
 pub struct BoxManagerApp {
     cfg: AppConfig,
     cfg_path: PathBuf,
@@ -477,10 +480,23 @@ pub struct BoxManagerApp {
 
     status_text: String,
     modal: ModalState,
+
+    // System tray & autostart lifecycle state
+    tray: Option<crate::tray::TrayController>,
+    start_minimized_pending: bool,
+    autostart_state: Result<winapi::AutostartState, String>,
+    tray_error: Option<String>,
+    window_focused_prev: bool,
+    #[cfg(test)]
+    autostart_setter_override: Option<AutostartSetter>,
 }
 
 impl BoxManagerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, cfg_path: PathBuf) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        cfg_path: PathBuf,
+        start_minimized: bool,
+    ) -> Self {
         setup_chinese_fonts(&cc.egui_ctx);
         setup_dark_style(&cc.egui_ctx);
 
@@ -513,6 +529,20 @@ impl BoxManagerApp {
         app.login_state = login_state;
         app.modal = initial_modal;
         app.antigravity_protocol_blocked = winapi::is_antigravity_protocol_blocked();
+        if !in_sandbox {
+            app.autostart_state = winapi::query_autostart();
+
+            match crate::tray::TrayController::start(&cc.egui_ctx) {
+                Ok(tray) => {
+                    app.tray = Some(tray);
+                    app.start_minimized_pending = start_minimized;
+                }
+                Err(e) => {
+                    app.tray_error = Some(e);
+                    app.start_minimized_pending = false;
+                }
+            }
+        }
         app.spawn_refresh(&cc.egui_ctx, true);
         app
     }
@@ -588,6 +618,13 @@ impl BoxManagerApp {
             last_poll_at: Instant::now() - Duration::from_secs(10),
             status_text: "正在加载沙盒与 Agent 预设状态...".to_string(),
             modal: ModalState::None,
+            tray: None,
+            start_minimized_pending: false,
+            autostart_state: Ok(winapi::AutostartState::Disabled),
+            tray_error: None,
+            window_focused_prev: true,
+            #[cfg(test)]
+            autostart_setter_override: None,
         }
     }
 
@@ -2705,11 +2742,308 @@ fn format_sync_feedback(
     (status, alert)
 }
 
+const EXIT_BLOCKED_MSG: &str =
+    "AgentBox 正在执行任务或等待配置同步，请在任务完成后重新退出。";
+const EXIT_BLOCKED_DEPLOYMENT_UNKNOWN_MSG: &str =
+    "更新部署结果尚未确认，请先在“更新”页面完成核验后再退出。";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseDecision {
+    Exit,
+    HideToTray,
+    RejectAndShow,
+}
+
+fn decide_close(
+    exit_blocked: bool,
+    allow_quit: bool,
+    tray_ready: bool,
+    close_to_tray: bool,
+) -> CloseDecision {
+    if exit_blocked {
+        CloseDecision::RejectAndShow
+    } else if allow_quit {
+        CloseDecision::Exit
+    } else if tray_ready && close_to_tray {
+        CloseDecision::HideToTray
+    } else {
+        CloseDecision::Exit
+    }
+}
+
+fn should_start_minimized_now(
+    pending: bool,
+    tray_ready: bool,
+    has_blocking_notice: bool,
+    show_requested: bool,
+    allow_quit: bool,
+    close_requested: bool,
+) -> bool {
+    pending
+        && tray_ready
+        && !has_blocking_notice
+        && !show_requested
+        && !allow_quit
+        && !close_requested
+}
+
+impl BoxManagerApp {
+    fn exit_blocked(&self) -> bool {
+        self.is_config_locked()
+    }
+
+    fn exit_blocked_message(&self) -> &'static str {
+        if self.updates.phase == UpdatePhase::DeploymentUnknown {
+            EXIT_BLOCKED_DEPLOYMENT_UNKNOWN_MSG
+        } else {
+            EXIT_BLOCKED_MSG
+        }
+    }
+
+    fn active_login_keep_visible_message(&self) -> Option<&'static str> {
+        self.pending_vault_codex_login.as_ref()?;
+        Some(if matches!(self.login_state, LoginState::Waiting) {
+            "当前正在等待登录完成，已保持主窗口可见以便继续轮询授权状态。"
+        } else {
+            "当前有待处理的登录恢复流程，已保持主窗口可见。"
+        })
+    }
+
+    fn has_blocking_notice(&self) -> bool {
+        self.cfg.load_error.is_some()
+            || self.tray_error.is_some()
+            || self.ini_read_error.is_some()
+            || self.last_reload_error.is_some()
+            || self.updates.phase == UpdatePhase::DeploymentUnknown
+            || self.pending_vault_codex_login.is_some()
+            || !matches!(self.login_state, LoginState::Waiting)
+            || !matches!(self.modal, ModalState::None)
+    }
+
+    fn show_lifecycle_notice(&mut self, title: &str, message: &str) {
+        self.status_text = message.to_string();
+        if matches!(self.modal, ModalState::None) {
+            self.modal = ModalState::Alert {
+                title: title.to_string(),
+                message: message.to_string(),
+            };
+        }
+    }
+
+    fn restore_main_window(&mut self, ctx: &egui::Context) {
+        if let Some(tray) = self.tray.as_ref()
+            && let Err(e) = tray.show_main_window()
+        {
+            self.show_lifecycle_notice("恢复主窗口失败", &format!("恢复主窗口失败：{e}"));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    }
+
+    fn process_lifecycle(&mut self, ctx: &egui::Context) -> bool {
+        let tray_frame = if let Some(tray) = self.tray.as_mut() {
+            tray.poll()
+        } else {
+            crate::tray::TrayFrame::default()
+        };
+
+        let tray_ready = !self.in_sandbox && self.tray.is_some() && tray_frame.ready;
+        let mut tray_failed_this_frame = false;
+        if let Some(err) = tray_frame.error {
+            tray_failed_this_frame = true;
+            self.start_minimized_pending = false;
+            if !tray_ready {
+                self.tray_error = Some(err.clone());
+                self.show_lifecycle_notice(
+                    "系统托盘异常",
+                    &format!("系统托盘不可用，关闭窗口将直接退出：{err}"),
+                );
+            } else {
+                self.show_lifecycle_notice("系统托盘异常", &format!("系统托盘操作失败：{err}"));
+            }
+        } else if tray_ready && self.tray_error.is_some() {
+            self.tray_error = None;
+        }
+
+        // Refresh Windows autostart state only when regaining focus (never every frame).
+        let focused = ctx.input(|i| i.focused);
+        if !self.in_sandbox && !self.window_focused_prev && focused {
+            self.autostart_state = winapi::query_autostart();
+        }
+        self.window_focused_prev = focused;
+
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested {
+            match decide_close(
+                self.exit_blocked(),
+                tray_frame.allow_quit,
+                tray_ready,
+                self.cfg.close_to_tray,
+            ) {
+                CloseDecision::RejectAndShow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    if let Some(tray) = self.tray.as_mut() {
+                        tray.reject_quit();
+                    }
+                    self.start_minimized_pending = false;
+                    self.restore_main_window(ctx);
+                    let msg = self.exit_blocked_message().to_string();
+                    self.show_lifecycle_notice("暂无法退出", &msg);
+                    return false;
+                }
+                CloseDecision::Exit if !tray_frame.allow_quit && tray_failed_this_frame => {
+                    // Same-frame tray failure recovery takes precedence over ordinary close.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.start_minimized_pending = false;
+                    self.restore_main_window(ctx);
+                    return false;
+                }
+                CloseDecision::Exit => {
+                    self.start_minimized_pending = false;
+                    return true;
+                }
+                CloseDecision::HideToTray => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.start_minimized_pending = false;
+                    if tray_failed_this_frame
+                        || self.tray_error.is_some()
+                        || tray_frame.show_requested
+                    {
+                        self.restore_main_window(ctx);
+                    } else if let Some(msg) = self.active_login_keep_visible_message() {
+                        self.restore_main_window(ctx);
+                        self.status_text = msg.to_string();
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
+                    return false;
+                }
+            }
+        }
+
+        if tray_failed_this_frame && !tray_ready {
+            self.restore_main_window(ctx);
+        }
+
+        if tray_frame.show_requested {
+            self.start_minimized_pending = false;
+            self.restore_main_window(ctx);
+            return false;
+        }
+
+        if self.start_minimized_pending {
+            self.start_minimized_pending = false;
+            if should_start_minimized_now(
+                true,
+                tray_ready,
+                self.has_blocking_notice() || self.exit_blocked(),
+                tray_frame.show_requested,
+                tray_frame.allow_quit,
+                close_requested,
+            ) {
+                if let Some(tray) = self.tray.as_ref() {
+                    match tray.prepare_start_minimized() {
+                        Ok(()) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                            return false;
+                        }
+                        Err(e) => {
+                            self.show_lifecycle_notice(
+                                "启动最小化失败",
+                                &format!("无法启动隐藏到托盘，已保持主窗口可见：{e}"),
+                            );
+                            self.restore_main_window(ctx);
+                        }
+                    }
+                }
+            } else if !tray_ready {
+                self.restore_main_window(ctx);
+            }
+        }
+
+        if tray_frame.hide_requested {
+            if self.exit_blocked() {
+                self.restore_main_window(ctx);
+                let msg = self.exit_blocked_message().to_string();
+                self.show_lifecycle_notice("暂无法隐藏", &msg);
+            } else if tray_failed_this_frame || self.tray_error.is_some() {
+                self.restore_main_window(ctx);
+            } else if let Some(msg) = self.active_login_keep_visible_message() {
+                self.restore_main_window(ctx);
+                self.status_text = msg.to_string();
+            } else if tray_ready {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                self.restore_main_window(ctx);
+            }
+        }
+
+        false
+    }
+
+    fn apply_autostart(&mut self, enabled: bool) {
+        #[cfg(test)]
+        if let Some(setter) = self.autostart_setter_override.clone() {
+            self.apply_autostart_with(enabled, |e| setter(e), winapi::query_autostart);
+            return;
+        }
+        self.apply_autostart_with(enabled, winapi::set_autostart, winapi::query_autostart);
+    }
+
+    fn apply_autostart_with(
+        &mut self,
+        enabled: bool,
+        setter: impl FnOnce(bool) -> Result<winapi::AutostartState, String>,
+        querier: impl FnOnce() -> Result<winapi::AutostartState, String>,
+    ) {
+        if self.in_sandbox {
+            self.status_text = "沙盒内禁止访问宿主机开机自启设置。".to_string();
+            return;
+        }
+        if self.is_config_locked() || self.cfg.load_error.is_some() {
+            self.status_text = "当前状态不允许修改开机自启设置。".to_string();
+            return;
+        }
+        match setter(enabled) {
+            Ok(next) => {
+                let msg = match &next {
+                    winapi::AutostartState::Enabled => "已开启开机自启。".to_string(),
+                    winapi::AutostartState::Disabled => "已关闭开机自启。".to_string(),
+                    winapi::AutostartState::DisabledByWindows => {
+                        "未生效，Windows 已禁用，请在任务管理器 → 启动应用中启用 AgentBox。"
+                            .to_string()
+                    }
+                    winapi::AutostartState::DifferentExecutable { .. } => {
+                        "检测到其他 AgentBox 启动命令，未自动覆盖。".to_string()
+                    }
+                    winapi::AutostartState::UnknownApproval => {
+                        "无法确认 Windows 启动项批准状态。".to_string()
+                    }
+                };
+                self.autostart_state = Ok(next);
+                self.status_text = msg;
+            }
+            Err(e) => {
+                if let Ok(actual) = querier() {
+                    self.autostart_state = Ok(actual);
+                } else {
+                    self.autostart_state = Err(e.clone());
+                }
+                let msg = format!("无法修改开机自启设置：{e}");
+                self.show_lifecycle_notice("开机自启设置失败", &msg);
+            }
+        }
+    }
+}
+
 impl eframe::App for BoxManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events(ctx);
         self.drain_update_events(ctx);
         self.drain_quota_events();
+
+        if self.process_lifecycle(ctx) {
+            return;
+        }
 
         if self.poll_due() {
             self.spawn_running_poll(ctx);
@@ -2728,6 +3062,12 @@ impl eframe::App for BoxManagerApp {
         }
 
         self.render(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(mut tray) = self.tray.take() {
+            tray.shutdown();
+        }
     }
 }
 
@@ -2809,6 +3149,9 @@ impl BoxManagerApp {
                         if ui_btn_enabled(ui, "刷新", BtnVariant::Secondary, !self.is_busy)
                             .clicked()
                         {
+                            if !self.in_sandbox {
+                                self.autostart_state = winapi::query_autostart();
+                            }
                             self.spawn_refresh(ctx, true);
                         }
                     });
@@ -2826,6 +3169,13 @@ impl BoxManagerApp {
                 }
                 if let Some(e) = &self.last_reload_error {
                     warning_banner(ui, WARNING, &format!("上次重载失败：{e}"));
+                }
+                if let Some(err) = &self.tray_error {
+                    warning_banner(
+                        ui,
+                        WARNING,
+                        &format!("系统托盘不可用，关闭窗口将直接退出：{err}"),
+                    );
                 }
                 if self.updates.phase == UpdatePhase::DeploymentUnknown {
                     let target_name = self.updates.current_name();
@@ -4273,25 +4623,9 @@ impl BoxManagerApp {
                 ui.heading("Agent 预设");
                 ui.add_enabled_ui(unlocked, |ui| self.agent_presets(ctx, ui));
             });
-            if self.cfg.is_agent_enabled("antigravity") {
-                collapsible_card(ui, "options", "运行选项", false, |ui| {
-                    ui.add_enabled_ui(unlocked, |ui| {
-                        let mut cdp = self.cfg.enable_cdp_theme_daemon;
-                        if ui
-                            .checkbox(&mut cdp, "Antigravity 主题 / 汉化 CDP 守护")
-                            .on_hover_text("启动时传入 --remote-debugging-port=0（本机无鉴权，按需开启）")
-                            .changed()
-                        {
-                            self.mutate_and_save_cfg(
-                                ctx,
-                                |c| c.enable_cdp_theme_daemon = cdp,
-                                "已保存 Antigravity 主题守护设置。".into(),
-                                None,
-                            );
-                        }
-                    });
-                });
-            }
+            collapsible_card(ui, "options", "运行选项", false, |ui| {
+                self.runtime_options(ctx, ui, unlocked);
+            });
             collapsible_card(ui, "paths", "基础路径", false, |ui| {
                 ui.add_enabled_ui(unlocked, |ui| self.basic_paths(ctx, ui));
             });
@@ -4320,6 +4654,146 @@ impl BoxManagerApp {
                 self.launch_sandman();
             }
         });
+    }
+
+    fn runtime_options(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, unlocked: bool) {
+        let mut autostart_action: Option<bool> = None;
+        let (mut autostart_checked, autostart_toggle_allowed, can_remove_entry, autostart_note) =
+            match &self.autostart_state {
+                Ok(winapi::AutostartState::Enabled) => (
+                    true,
+                    unlocked,
+                    false,
+                    Some(("登录 Windows 后自动启动并隐藏到托盘".to_string(), TEXT_MUTED)),
+                ),
+                Ok(winapi::AutostartState::Disabled) => (
+                    false,
+                    unlocked,
+                    false,
+                    Some(("登录 Windows 后自动启动并隐藏到托盘".to_string(), TEXT_MUTED)),
+                ),
+                Ok(winapi::AutostartState::DisabledByWindows) => (
+                    false,
+                    false,
+                    true,
+                    Some((
+                        "未生效，Windows 已禁用，请在任务管理器 → 启动应用中启用 AgentBox"
+                            .to_string(),
+                        WARNING_TEXT,
+                    )),
+                ),
+                Ok(winapi::AutostartState::DifferentExecutable { command }) => (
+                    false,
+                    false,
+                    false,
+                    Some((
+                        format!("检测到其他 AgentBox 启动命令，未自动覆盖：{command}"),
+                        WARNING_TEXT,
+                    )),
+                ),
+                Ok(winapi::AutostartState::UnknownApproval) => (
+                    false,
+                    false,
+                    true,
+                    Some(("无法确认 Windows 启动项批准状态".to_string(), WARNING_TEXT)),
+                ),
+                Err(err) => (
+                    false,
+                    false,
+                    false,
+                    Some((format!("无法读取或修改开机自启设置：{err}"), ERROR_TEXT)),
+                ),
+            };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(autostart_toggle_allowed, |ui| {
+                if ui
+                    .checkbox(&mut autostart_checked, "开机自启")
+                    .on_hover_text("仅注册当前用户的 Windows Run 启动项（默认带 --minimized）")
+                    .changed()
+                {
+                    autostart_action = Some(autostart_checked);
+                }
+            });
+            if can_remove_entry
+                && ui_btn_enabled(ui, "移除启动项", BtnVariant::Secondary, unlocked).clicked()
+            {
+                autostart_action = Some(false);
+            }
+        });
+        if self.in_sandbox {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("沙盒内禁止访问宿主机开机自启设置")
+                        .size(11.5)
+                        .color(WARNING_TEXT),
+                )
+                .wrap(),
+            );
+        } else if let Some((text, color)) = autostart_note {
+            ui.add(
+                egui::Label::new(egui::RichText::new(text).size(11.5).color(color)).wrap(),
+            );
+        }
+
+        if let Some(enabled) = autostart_action {
+            self.apply_autostart(enabled);
+        }
+
+        ui.add_space(6.0);
+
+        let tray_available = !self.in_sandbox && self.tray.is_some() && self.tray_error.is_none();
+        let mut close_to_tray = self.cfg.close_to_tray;
+        ui.add_enabled_ui(unlocked && tray_available, |ui| {
+            if ui
+                .checkbox(&mut close_to_tray, "关闭时隐藏到托盘")
+                .on_hover_text("点击窗口关闭按钮后继续在系统托盘运行")
+                .changed()
+            {
+                self.mutate_and_save_cfg(
+                    ctx,
+                    |c| c.close_to_tray = close_to_tray,
+                    "已保存关闭窗口行为。".into(),
+                    None,
+                );
+            }
+        });
+        let (close_hint, close_hint_color) = if self.in_sandbox {
+            ("沙盒内禁用宿主机系统托盘", WARNING_TEXT)
+        } else if self.tray_error.is_some() {
+            ("系统托盘不可用，关闭窗口将直接退出", WARNING_TEXT)
+        } else if !tray_available {
+            ("系统托盘不可用，关闭窗口将直接退出", TEXT_MUTED)
+        } else {
+            ("点击窗口关闭按钮后继续在系统托盘运行", TEXT_MUTED)
+        };
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(close_hint)
+                    .size(11.5)
+                    .color(close_hint_color),
+            )
+            .wrap(),
+        );
+
+        if self.cfg.is_agent_enabled("antigravity") {
+            ui.add_space(6.0);
+            ui.add_enabled_ui(unlocked, |ui| {
+                let mut cdp = self.cfg.enable_cdp_theme_daemon;
+                if ui
+                    .checkbox(&mut cdp, "Antigravity 主题 / 汉化 CDP 守护")
+                    .on_hover_text("启动时传入 --remote-debugging-port=0（本机无鉴权，按需开启）")
+                    .changed()
+                {
+                    self.mutate_and_save_cfg(
+                        ctx,
+                        |c| c.enable_cdp_theme_daemon = cdp,
+                        "已保存 Antigravity 主题守护设置。".into(),
+                        None,
+                    );
+                }
+            });
+        }
     }
 
     fn manage_boxes(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -7880,6 +8354,86 @@ mod ui_tests {
         painted(ctx.run(input, |ctx| app.render(ctx)))
     }
 
+    fn open_options_and_paint(
+        app: &mut BoxManagerApp,
+        size: egui::Vec2,
+        initial_scroll: f32,
+        after_open_scroll: f32,
+    ) -> Vec<Painted> {
+        let ctx = egui::Context::default();
+        setup_chinese_fonts(&ctx);
+        setup_dark_style(&ctx);
+        let mut t = 0.0_f64;
+        let base_input = |time: f64| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            time: Some(time),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let _ = ctx.run(base_input(t), |ctx| app.render(ctx));
+            t += 0.05;
+        }
+        if initial_scroll > 0.0 {
+            let mut wheel = base_input(t);
+            wheel
+                .events
+                .push(egui::Event::PointerMoved((size * 0.65).to_pos2()));
+            let _ = ctx.run(wheel, |ctx| {
+                ctx.input_mut(|input| input.smooth_scroll_delta.y = -initial_scroll);
+                app.render(ctx);
+            });
+            t += 0.05;
+        }
+        let rows = painted(ctx.run(base_input(t), |ctx| app.render(ctx)));
+        t += 0.05;
+        let (_, header_rect, _) = rows
+            .iter()
+            .find(|(s, _, _)| s == "运行选项")
+            .unwrap_or_else(|| panic!("missing 运行选项 header at {size:?}"));
+        let click_pos = header_rect.center();
+
+        let mut down = base_input(t);
+        down.events.push(egui::Event::PointerMoved(click_pos));
+        down.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(down, |ctx| app.render(ctx));
+        t += 0.05;
+
+        let mut up = base_input(t);
+        up.events.push(egui::Event::PointerMoved(click_pos));
+        up.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(up, |ctx| app.render(ctx));
+        t += 0.05;
+
+        for _ in 0..10 {
+            let _ = ctx.run(base_input(t), |ctx| app.render(ctx));
+            t += 0.05;
+        }
+
+        if after_open_scroll != 0.0 {
+            let mut wheel = base_input(t);
+            wheel
+                .events
+                .push(egui::Event::PointerMoved((size * 0.65).to_pos2()));
+            let _ = ctx.run(wheel, |ctx| {
+                ctx.input_mut(|input| input.smooth_scroll_delta.y = -after_open_scroll);
+                app.render(ctx);
+            });
+            t += 0.05;
+        }
+
+        painted(ctx.run(base_input(t), |ctx| app.render(ctx)))
+    }
+
     fn painted(output: egui::FullOutput) -> Vec<Painted> {
         output.shapes
             .into_iter()
@@ -8095,6 +8649,19 @@ mod ui_tests {
             );
             let tail = labels_after_scroll(&mut app, size, 540.0);
             check(&tail, &["运行选项", "基础路径", "宿主机协议辅助", "打开 Sandboxie"]);
+            let open_tail = open_options_and_paint(&mut app, size, 540.0, 420.0);
+            check(
+                &open_tail,
+                &[
+                    "运行选项",
+                    "开机自启",
+                    "关闭时隐藏到托盘",
+                    "Antigravity 主题 / 汉化 CDP 守护",
+                    "基础路径",
+                    "宿主机协议辅助",
+                    "打开 Sandboxie",
+                ],
+            );
         }
     }
 
@@ -8244,19 +8811,616 @@ mod ui_tests {
         }
         assert!(rows.iter().any(|(s, _, _)| s == "运行选项"));
         assert!(rows.iter().any(|(s, _, _)| s == "宿主机协议辅助"));
+        let open_ag = open_options_and_paint(&mut app, size, 480.0, 320.0);
+        assert!(open_ag.iter().any(|(s, _, _)| s == "开机自启"));
+        assert!(open_ag.iter().any(|(s, _, _)| s == "关闭时隐藏到托盘"));
+        assert!(open_ag.iter().any(|(s, _, _)| s == "Antigravity 主题 / 汉化 CDP 守护"));
+        assert!(open_ag.iter().any(|(s, _, _)| s == "宿主机协议辅助"));
 
-        // When antigravity preset is disabled and protocol is not blocked, both AG-only collapsible cards hide.
+        // When antigravity preset is disabled and protocol is not blocked, 运行选项 stays visible while AG-only items hide.
         app.cfg.enabled_agents = vec!["codex".into()];
         let mut rows_no_ag = labels(&mut app, size);
         rows_no_ag.extend(labels_after_scroll(&mut app, size, 480.0));
-        assert!(!rows_no_ag.iter().any(|(s, _, _)| s == "运行选项"));
+        assert!(rows_no_ag.iter().any(|(s, _, _)| s == "运行选项"));
         assert!(!rows_no_ag.iter().any(|(s, _, _)| s == "宿主机协议辅助"));
+        let open_no_ag = open_options_and_paint(&mut app, size, 480.0, 320.0);
+        assert!(open_no_ag.iter().any(|(s, _, _)| s == "开机自启"));
+        assert!(open_no_ag.iter().any(|(s, _, _)| s == "关闭时隐藏到托盘"));
+        assert!(!open_no_ag.iter().any(|(s, _, _)| s == "Antigravity 主题 / 汉化 CDP 守护"));
+        assert!(!open_no_ag.iter().any(|(s, _, _)| s == "宿主机协议辅助"));
 
         // Keep protocol recovery card visible if protocol is currently blocked, even when AG preset is disabled.
         app.antigravity_protocol_blocked = true;
         let mut rows_blocked = labels(&mut app, size);
         rows_blocked.extend(labels_after_scroll(&mut app, size, 480.0));
+        assert!(rows_blocked.iter().any(|(s, _, _)| s == "运行选项"));
         assert!(rows_blocked.iter().any(|(s, _, _)| s == "宿主机协议辅助"));
+        let open_blocked = open_options_and_paint(&mut app, size, 480.0, 320.0);
+        assert!(open_blocked.iter().any(|(s, _, _)| s == "开机自启"));
+        assert!(open_blocked.iter().any(|(s, _, _)| s == "关闭时隐藏到托盘"));
+        assert!(!open_blocked.iter().any(|(s, _, _)| s == "Antigravity 主题 / 汉化 CDP 守护"));
+        assert!(open_blocked.iter().any(|(s, _, _)| s == "宿主机协议辅助"));
+    }
+
+    #[test]
+    fn close_with_ready_tray_hides_when_enabled() {
+        assert_eq!(
+            decide_close(false, false, true, true),
+            CloseDecision::HideToTray,
+        );
+    }
+
+    #[test]
+    fn close_without_tray_exits_normally() {
+        assert_eq!(
+            decide_close(false, false, false, true),
+            CloseDecision::Exit,
+        );
+    }
+
+    #[test]
+    fn close_with_tray_option_disabled_exits() {
+        assert_eq!(
+            decide_close(false, false, true, false),
+            CloseDecision::Exit,
+        );
+    }
+
+    #[test]
+    fn explicit_tray_quit_bypasses_close_to_tray() {
+        assert_eq!(
+            decide_close(false, true, true, true),
+            CloseDecision::Exit,
+        );
+    }
+
+    fn lifecycle_input(close_requested: bool) -> egui::RawInput {
+        let mut input = egui::RawInput::default();
+        if close_requested {
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        input
+    }
+
+    fn run_lifecycle(
+        app: &mut BoxManagerApp,
+        ctx: &egui::Context,
+        close_requested: bool,
+    ) -> (bool, Vec<egui::ViewportCommand>) {
+        let mut exited = false;
+        let output = ctx.run(lifecycle_input(close_requested), |ctx| {
+            exited = app.process_lifecycle(ctx);
+        });
+        let cmds = output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .clone();
+        (exited, cmds)
+    }
+
+    #[test]
+    fn busy_close_is_rejected() {
+        assert_eq!(
+            decide_close(true, true, true, true),
+            CloseDecision::RejectAndShow,
+        );
+        let mut app = app();
+        let (tray, handle) = crate::tray::TrayController::new_mock(true);
+        app.tray = Some(tray);
+        handle.set_allow_quit(true);
+        app.is_busy = true;
+        assert!(app.exit_blocked());
+        assert_eq!(app.exit_blocked_message(), EXIT_BLOCKED_MSG);
+
+        let ctx = egui::Context::default();
+        let (exited, cmds) = run_lifecycle(&mut app, &ctx, true);
+        assert!(!exited);
+        assert!(cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert!(cmds.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(!cmds.contains(&egui::ViewportCommand::Visible(false)));
+        assert_eq!(handle.reject_quit_calls(), 1);
+        assert!(!handle.allow_quit());
+        assert_eq!(handle.show_main_window_calls(), 1);
+        assert_eq!(app.status_text, EXIT_BLOCKED_MSG);
+    }
+
+    #[test]
+    fn pending_config_reload_rejects_exit() {
+        let mut app = app();
+        app.pending_config_reload = true;
+        assert!(app.exit_blocked());
+        assert_eq!(app.exit_blocked_message(), EXIT_BLOCKED_MSG);
+        assert_eq!(
+            decide_close(app.exit_blocked(), true, true, true),
+            CloseDecision::RejectAndShow,
+        );
+    }
+
+    #[test]
+    fn locked_update_phase_rejects_exit() {
+        let mut app = app();
+        for phase in [
+            UpdatePhase::Confirming,
+            UpdatePhase::Closing(Confirmation::Graceful),
+            UpdatePhase::Closing(Confirmation::ForceAfterTimeout),
+            UpdatePhase::Deploying,
+            UpdatePhase::Verifying,
+        ] {
+            app.updates.phase = phase;
+            assert!(app.exit_blocked(), "expected lock for {phase:?}");
+            assert_eq!(
+                decide_close(app.exit_blocked(), true, true, true),
+                CloseDecision::RejectAndShow,
+            );
+        }
+        app.updates.phase = UpdatePhase::Idle;
+        assert!(!app.exit_blocked());
+    }
+
+    #[test]
+    fn deployment_unknown_rejects_exit() {
+        let mut app = app();
+        app.updates.phase = UpdatePhase::DeploymentUnknown;
+        assert!(app.exit_blocked());
+        assert_eq!(
+            app.exit_blocked_message(),
+            EXIT_BLOCKED_DEPLOYMENT_UNKNOWN_MSG,
+        );
+        assert_eq!(
+            decide_close(app.exit_blocked(), true, true, true),
+            CloseDecision::RejectAndShow,
+        );
+    }
+
+    #[test]
+    fn rejected_quit_does_not_authorize_next_close() {
+        let mut app = app();
+        let (tray, handle) = crate::tray::TrayController::new_mock(true);
+        app.tray = Some(tray);
+        handle.set_allow_quit(true);
+        let ctx = egui::Context::default();
+
+        // First close attempt is blocked while busy even with allow_quit=true.
+        app.is_busy = true;
+        let (exited, cmds) = run_lifecycle(&mut app, &ctx, true);
+        assert!(!exited);
+        assert!(cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert!(cmds.contains(&egui::ViewportCommand::Visible(true)));
+        assert_eq!(handle.reject_quit_calls(), 1);
+        assert!(!handle.allow_quit());
+
+        // Subsequent ordinary close hides to tray without any leaked quit authorization.
+        app.is_busy = false;
+        let (exited_next, cmds_next) = run_lifecycle(&mut app, &ctx, true);
+        assert!(!exited_next);
+        assert!(cmds_next.contains(&egui::ViewportCommand::CancelClose));
+        assert!(cmds_next.contains(&egui::ViewportCommand::Visible(false)));
+    }
+
+    #[test]
+    fn same_frame_close_and_show_prefers_show() {
+        let mut app = app();
+        let (tray, handle) = crate::tray::TrayController::new_mock(true);
+        app.tray = Some(tray);
+        handle.push_frame(crate::tray::TrayFrame {
+            ready: true,
+            show_requested: true,
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        let (exited, cmds) = run_lifecycle(&mut app, &ctx, true);
+        assert!(!exited);
+        assert!(cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert!(cmds.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(!cmds.contains(&egui::ViewportCommand::Visible(false)));
+        assert_eq!(handle.show_main_window_calls(), 1);
+    }
+
+    #[test]
+    fn same_frame_tray_failure_and_close_recovers_instead_of_exiting() {
+        let mut app = app();
+        let (tray, handle) = crate::tray::TrayController::new_mock(true);
+        app.tray = Some(tray);
+        app.start_minimized_pending = true;
+        handle.push_frame(crate::tray::TrayFrame {
+            ready: false,
+            show_requested: true,
+            error: Some("TaskbarCreated failed".into()),
+            allow_quit: false,
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+
+        // Frame 1: same-frame tray failure + ordinary close cancels close and recovers window.
+        let (exited, cmds) = run_lifecycle(&mut app, &ctx, true);
+        assert!(!exited);
+        assert!(!app.start_minimized_pending);
+        assert!(app.tray_error.is_some());
+        assert!(cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert!(cmds.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(!cmds.contains(&egui::ViewportCommand::Visible(false)));
+        assert_eq!(handle.show_main_window_calls(), 1);
+
+        // Frame 2: subsequent ordinary close (no new failure) degrades cleanly to exit.
+        let (exited_next, cmds_next) = run_lifecycle(&mut app, &ctx, true);
+        assert!(exited_next);
+        assert!(!cmds_next.contains(&egui::ViewportCommand::CancelClose));
+    }
+
+    #[test]
+    fn active_login_prevents_hide_on_close_and_menu_hide() {
+        let mut app = app();
+        let (tray, handle) = crate::tray::TrayController::new_mock(true);
+        app.tray = Some(tray);
+        app.pending_vault_codex_login = Some(temp_session());
+        app.login_state = LoginState::Waiting;
+        let ctx = egui::Context::default();
+
+        // Ordinary close keeps window visible during active login flow.
+        let (exited, cmds) = run_lifecycle(&mut app, &ctx, true);
+        assert!(!exited);
+        assert!(cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert!(cmds.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(!cmds.contains(&egui::ViewportCommand::Visible(false)));
+        assert_eq!(handle.show_main_window_calls(), 1);
+
+        // Tray menu hide also keeps window visible during active login flow.
+        handle.push_frame(crate::tray::TrayFrame {
+            ready: true,
+            hide_requested: true,
+            ..Default::default()
+        });
+        let (exited_hide, cmds_hide) = run_lifecycle(&mut app, &ctx, false);
+        assert!(!exited_hide);
+        assert!(cmds_hide.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(!cmds_hide.contains(&egui::ViewportCommand::Visible(false)));
+        assert_eq!(handle.show_main_window_calls(), 2);
+    }
+
+    #[test]
+    fn start_minimized_with_ready_tray_calls_prepare_and_handles_failure() {
+        let mut app = app();
+        let (tray, handle) = crate::tray::TrayController::new_mock(true);
+        app.tray = Some(tray);
+        app.start_minimized_pending = true;
+        let ctx = egui::Context::default();
+        let (exited, cmds) = run_lifecycle(&mut app, &ctx, false);
+        assert!(!exited);
+        assert!(!app.start_minimized_pending);
+        assert_eq!(handle.prepare_start_minimized_calls(), 1);
+        assert!(cmds.contains(&egui::ViewportCommand::Visible(false)));
+
+        // If native pre-minimize fails, keep window visible instead of hiding.
+        app.start_minimized_pending = true;
+        handle.set_prepare_start_minimized_result(Err("ShowWindow failed".into()));
+        let (exited_err, cmds_err) = run_lifecycle(&mut app, &ctx, false);
+        assert!(!exited_err);
+        assert!(!app.start_minimized_pending);
+        assert_eq!(handle.prepare_start_minimized_calls(), 2);
+        assert!(cmds_err.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(!cmds_err.contains(&egui::ViewportCommand::Visible(false)));
+    }
+
+    #[test]
+    fn on_exit_and_drop_shutdown_tray_exactly_once() {
+        let mut app = app();
+        let (tray, handle) = crate::tray::TrayController::new_mock(true);
+        app.tray = Some(tray);
+        eframe::App::on_exit(&mut app, None);
+        eframe::App::on_exit(&mut app, None);
+        drop(app);
+        assert_eq!(handle.shutdown_calls(), 1);
+    }
+
+    #[test]
+    fn sandbox_close_never_hides_to_host_tray() {
+        let mut app = app();
+        app.in_sandbox = true;
+        app.cfg.close_to_tray = true;
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let mut exited = false;
+        let output = ctx.run(input, |ctx| {
+            exited = app.process_lifecycle(ctx);
+        });
+        assert!(exited);
+        let cmds = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(!cmds.contains(&egui::ViewportCommand::Visible(false)));
+    }
+
+    #[test]
+    fn start_minimized_requires_ready_tray() {
+        assert!(!should_start_minimized_now(
+            true, false, false, false, false, false
+        ));
+        assert!(should_start_minimized_now(
+            true, true, false, false, false, false
+        ));
+        let mut app = app();
+        app.start_minimized_pending = true;
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            assert!(!app.process_lifecycle(ctx));
+        });
+        assert!(!app.start_minimized_pending);
+        let cmds = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(cmds.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(!cmds.contains(&egui::ViewportCommand::Visible(false)));
+    }
+
+    #[test]
+    fn tray_failure_keeps_main_window_accessible() {
+        let mut app = app();
+        let (tray, handle) = crate::tray::TrayController::new_mock(true);
+        app.tray = Some(tray);
+        app.start_minimized_pending = true;
+        handle.push_frame(crate::tray::TrayFrame {
+            ready: false,
+            error: Some("TaskbarCreated failed".into()),
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        let (exited, cmds) = run_lifecycle(&mut app, &ctx, false);
+        assert!(!exited);
+        assert!(!app.start_minimized_pending);
+        assert!(app.tray_error.is_some());
+        assert_eq!(handle.prepare_start_minimized_calls(), 0);
+        assert_eq!(handle.show_main_window_calls(), 1);
+        assert!(cmds.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(!cmds.contains(&egui::ViewportCommand::Visible(false)));
+        let rows = labels(&mut app, vec2(960.0, 650.0));
+        assert!(
+            rows.iter()
+                .any(|(s, _, _)| s.contains("系统托盘不可用，关闭窗口将直接退出")),
+            "expected tray degradation banner"
+        );
+        // Closing after tray failure exits normally instead of hiding.
+        let (exited_close, cmds_close) = run_lifecycle(&mut app, &ctx, true);
+        assert!(exited_close);
+        assert!(!cmds_close.contains(&egui::ViewportCommand::Visible(false)));
+    }
+
+    #[test]
+    fn activation_overrides_pending_startup_hide() {
+        assert!(!should_start_minimized_now(
+            true, true, false, true, false, false
+        ));
+        assert!(!should_start_minimized_now(
+            true, true, false, false, true, false
+        ));
+        assert!(!should_start_minimized_now(
+            true, true, false, false, false, true
+        ));
+    }
+
+    #[test]
+    fn close_to_tray_save_persists_value() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentbox_ui_close_to_tray_ok_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        let cfg = AppConfig::default();
+        cfg.save(&cfg_path).unwrap();
+        let mut app = BoxManagerApp::initial(cfg, cfg_path.clone(), false, false);
+        assert!(app.cfg.close_to_tray);
+        let ctx = egui::Context::default();
+        assert!(app.mutate_and_save_cfg(
+            &ctx,
+            |c| c.close_to_tray = false,
+            "已保存关闭窗口行为。".into(),
+            None,
+        ));
+        assert!(!app.cfg.close_to_tray);
+        let reloaded = AppConfig::load(&cfg_path, None);
+        assert!(!reloaded.close_to_tray);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_to_tray_save_failure_restores_previous_value() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentbox_ui_close_to_tray_err_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        // Using a directory path as cfg_path forces save failure without modifying host files.
+        let mut app = BoxManagerApp::initial(AppConfig::default(), dir.clone(), false, false);
+        assert!(app.cfg.close_to_tray);
+        let ctx = egui::Context::default();
+        assert!(!app.mutate_and_save_cfg(
+            &ctx,
+            |c| c.close_to_tray = false,
+            "已保存关闭窗口行为。".into(),
+            None,
+        ));
+        assert!(app.cfg.close_to_tray);
+        assert!(matches!(app.modal, ModalState::Alert { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autostart_write_failure_does_not_fake_checked_state() {
+        let mut app = app();
+        app.autostart_state = Ok(winapi::AutostartState::Disabled);
+        app.apply_autostart_with(
+            true,
+            |_| Err("access denied".into()),
+            || Ok(winapi::AutostartState::Disabled),
+        );
+        assert_eq!(app.autostart_state, Ok(winapi::AutostartState::Disabled));
+        assert!(app.status_text.contains("access denied"));
+        assert!(matches!(app.modal, ModalState::Alert { .. }));
+    }
+
+    #[test]
+    fn autostart_windows_disabled_shows_reason_and_remove_button() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_ref = Arc::clone(&calls);
+        let mut app = app();
+        app.active_tab = ActiveTab::ManageBoxes;
+        app.autostart_state = Ok(winapi::AutostartState::DisabledByWindows);
+        app.autostart_setter_override = Some(Arc::new(move |enabled| {
+            calls_ref.lock().unwrap().push(enabled);
+            Ok(winapi::AutostartState::Disabled)
+        }));
+
+        let size = vec2(1140.0, 760.0);
+        let ctx = egui::Context::default();
+        setup_chinese_fonts(&ctx);
+        setup_dark_style(&ctx);
+        let mut t = 0.0_f64;
+        let base_input = |time: f64| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            time: Some(time),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let _ = ctx.run(base_input(t), |ctx| app.render(ctx));
+            t += 0.05;
+        }
+        let mut wheel = base_input(t);
+        wheel
+            .events
+            .push(egui::Event::PointerMoved((size * 0.65).to_pos2()));
+        let _ = ctx.run(wheel, |ctx| {
+            ctx.input_mut(|input| input.smooth_scroll_delta.y = -480.0);
+            app.render(ctx);
+        });
+        t += 0.05;
+        let rows = painted(ctx.run(base_input(t), |ctx| app.render(ctx)));
+        t += 0.05;
+        let opt_pos = rows
+            .iter()
+            .find(|(s, _, _)| s == "运行选项")
+            .unwrap()
+            .1
+            .center();
+        for pressed in [true, false] {
+            let mut ev = base_input(t);
+            ev.events.push(egui::Event::PointerMoved(opt_pos));
+            ev.events.push(egui::Event::PointerButton {
+                pos: opt_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(ev, |ctx| app.render(ctx));
+            t += 0.05;
+        }
+        for _ in 0..10 {
+            let _ = ctx.run(base_input(t), |ctx| app.render(ctx));
+            t += 0.05;
+        }
+        let mut wheel2 = base_input(t);
+        wheel2
+            .events
+            .push(egui::Event::PointerMoved((size * 0.65).to_pos2()));
+        let _ = ctx.run(wheel2, |ctx| {
+            ctx.input_mut(|input| input.smooth_scroll_delta.y = -320.0);
+            app.render(ctx);
+        });
+        t += 0.05;
+        let open_rows = painted(ctx.run(base_input(t), |ctx| app.render(ctx)));
+        t += 0.05;
+        assert!(
+            open_rows.iter().any(|(s, _, _)| {
+                s.contains("未生效，Windows 已禁用，请在任务管理器 → 启动应用中启用 AgentBox")
+            }),
+            "expected Windows-disabled explanation"
+        );
+        let remove_pos = open_rows
+            .iter()
+            .find(|(s, _, _)| s == "移除启动项")
+            .expect("expected 移除启动项 button")
+            .1
+            .center();
+        for pressed in [true, false] {
+            let mut ev = base_input(t);
+            ev.events.push(egui::Event::PointerMoved(remove_pos));
+            ev.events.push(egui::Event::PointerButton {
+                pos: remove_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(ev, |ctx| app.render(ctx));
+            t += 0.05;
+        }
+        assert_eq!(*calls.lock().unwrap(), vec![false]);
+        assert_eq!(app.autostart_state, Ok(winapi::AutostartState::Disabled));
+    }
+
+    #[test]
+    fn autostart_different_executable_cannot_be_overwritten() {
+        let mut app = app();
+        app.active_tab = ActiveTab::ManageBoxes;
+        app.autostart_state = Ok(winapi::AutostartState::DifferentExecutable {
+            command: r#""D:\Old\AgentBox.exe" --minimized"#.into(),
+        });
+        let rows = open_options_and_paint(&mut app, vec2(1140.0, 760.0), 480.0, 320.0);
+        assert!(
+            rows.iter()
+                .any(|(s, _, _)| s.contains("检测到其他 AgentBox 启动命令，未自动覆盖")),
+            "expected foreign command warning"
+        );
+        assert!(
+            !rows.iter().any(|(s, _, _)| s == "移除启动项"),
+            "foreign command must not offer direct remove button"
+        );
+    }
+
+    #[test]
+    fn settings_controls_disabled_in_sandbox() {
+        let mut app = app();
+        app.in_sandbox = true;
+        app.active_tab = ActiveTab::ManageBoxes;
+        app.autostart_state = Ok(winapi::AutostartState::Disabled);
+        let rows = open_options_and_paint(&mut app, vec2(1140.0, 760.0), 480.0, 320.0);
+        assert!(
+            rows.iter()
+                .any(|(s, _, _)| s.contains("沙盒内禁止访问宿主机开机自启设置")),
+            "expected sandbox autostart warning"
+        );
+        assert!(
+            rows.iter()
+                .any(|(s, _, _)| s.contains("沙盒内禁用宿主机系统托盘")),
+            "expected sandbox tray warning"
+        );
+        app.apply_autostart_with(
+            true,
+            |_| panic!("sandbox guard must stop before setter"),
+            || panic!("sandbox guard must stop before querier"),
+        );
+        assert!(app.status_text.contains("沙盒内禁止访问宿主机开机自启设置"));
+    }
+
+    #[test]
+    fn close_to_tray_option_inactive_without_tray() {
+        let mut app = app();
+        app.active_tab = ActiveTab::ManageBoxes;
+        assert!(app.tray.is_none());
+        let rows = open_options_and_paint(&mut app, vec2(1140.0, 760.0), 480.0, 320.0);
+        assert!(
+            rows.iter()
+                .any(|(s, _, _)| s.contains("系统托盘不可用，关闭窗口将直接退出")),
+            "expected tray unavailable hint when tray is None"
+        );
+        assert_eq!(
+            decide_close(false, false, false, true),
+            CloseDecision::Exit,
+        );
     }
 
     const WINDOW_SIZES: [egui::Vec2; 2] = [vec2(960.0, 650.0), vec2(1140.0, 760.0)];
