@@ -6295,9 +6295,11 @@ fn build_zsh_bootstrap_script(
     cli_exe: &Path,
     zsh: &ZshLaunchSpec,
     emit_osc_title: bool,
+    prefer_codex_no_daemon: bool,
 ) -> String {
     let workdir_posix = win_to_msys_posix_path(workdir);
     let cli_posix = win_to_msys_posix_path(cli_exe);
+    let cli_esc = escape_sh_single_quoted(&cli_posix);
     let mut script = format!(
         "rm -f -- '{}' 2>/dev/null || true\n",
         escape_sh_single_quoted(script_posix)
@@ -6309,11 +6311,20 @@ fn build_zsh_bootstrap_script(
         ));
     }
     script.push_str(&format!(
-        "cd -- '{}' 2>/dev/null || true\n'{}'\nexec '{}' -l -i\n",
+        "cd -- '{}' 2>/dev/null || true\n",
         escape_sh_single_quoted(&workdir_posix),
-        escape_sh_single_quoted(&cli_posix),
-        escape_sh_single_quoted(&zsh.zsh_bin),
     ));
+    if prefer_codex_no_daemon {
+        // Codex CLI 0.180+ checks that `.codex\app-server-daemon` has no extra inherited ACEs
+        // (e.g., CodexSandboxUsers:(OI)(CI)(RX)). Use `--no-daemon` when supported so sandboxed
+        // multi-account CLI sessions work cleanly without mutating host ACLs.
+        script.push_str(&format!(
+            "if '{cli_esc}' --help 2>/dev/null | command grep -q -- '--no-daemon'; then\n  '{cli_esc}' --no-daemon\nelse\n  '{cli_esc}'\nfi\n"
+        ));
+    } else {
+        script.push_str(&format!("'{cli_esc}'\n"));
+    }
+    script.push_str(&format!("exec '{}' -l -i\n", escape_sh_single_quoted(&zsh.zsh_bin)));
     script
 }
 
@@ -6785,6 +6796,7 @@ pub fn launch_target_in_box(
         }
         TargetKind::TerminalCli => {
             let workdir = cfg.default_cli_workdir();
+            let prefer_codex_no_daemon = spec.id.eq_ignore_ascii_case("codex_cli");
             match resolve_cli_terminal_launcher(&cfg.user_home) {
                 Some(CliTerminalLaunch::WtZsh {
                     wt_exe,
@@ -6797,7 +6809,13 @@ pub fn launch_target_in_box(
                         &cfg.user_home,
                         |posix_path| {
                             build_zsh_bootstrap_script(
-                                posix_path, &title, &workdir, &exe_path, &zsh, false,
+                                posix_path,
+                                &title,
+                                &workdir,
+                                &exe_path,
+                                &zsh,
+                                false,
+                                prefer_codex_no_daemon,
                             )
                         },
                     )?;
@@ -6823,7 +6841,13 @@ pub fn launch_target_in_box(
                         &cfg.user_home,
                         |posix_path| {
                             build_zsh_bootstrap_script(
-                                posix_path, &title, &workdir, &exe_path, &zsh, true,
+                                posix_path,
+                                &title,
+                                &workdir,
+                                &exe_path,
+                                &zsh,
+                                true,
+                                prefer_codex_no_daemon,
                             )
                         },
                     )?;
@@ -14484,12 +14508,27 @@ mod tests {
             Path::new(r"C:\Users\cc\AppData\Local\agy\bin\agy.exe"),
             &spec,
             false,
+            false,
         );
         assert!(script_wt.starts_with(&format!("rm -f -- '{script_posix}'")));
         assert!(script_wt.contains("cd -- '/c/Users/o'\\''brien'"));
         assert!(script_wt.contains("'/c/Users/cc/AppData/Local/agy/bin/agy.exe'"));
         assert!(script_wt.contains("exec '/usr/bin/zsh' -l -i"));
         assert!(!script_wt.contains("\\033]0;"));
+        assert!(!script_wt.contains("--no-daemon"));
+
+        let script_codex = build_zsh_bootstrap_script(
+            script_posix,
+            "[runaanis06] CODEX",
+            Path::new(r"C:\Users\cc"),
+            Path::new(r"X:\Env\nodejs\codex.cmd"),
+            &spec,
+            false,
+            true,
+        );
+        assert!(script_codex.contains("command grep -q -- '--no-daemon'"));
+        assert!(script_codex.contains("'/x/Env/nodejs/codex.cmd' --no-daemon"));
+        assert!(script_codex.contains("else\n  '/x/Env/nodejs/codex.cmd'\nfi"));
 
         // Direct Zsh fallback args (used when only MSIX WindowsApps\wt.exe exists)
         let direct_args = build_direct_zsh_target_args(script_posix, &spec);
@@ -14505,6 +14544,7 @@ mod tests {
             Path::new(r"C:\Users\cc\AppData\Local\agy\bin\agy.exe"),
             &spec,
             true,
+            false,
         );
         assert!(script_direct.contains("printf '\\033]0;%s\\007' '[runaanis06] AGY'"));
         assert!(script_direct.contains("cd -- '/c/Users/o'\\''brien'"));

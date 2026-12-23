@@ -1791,3 +1791,25 @@
   - `src/sandboxie.rs`：新增 `CLI_BOOTSTRAP_WRITE_PATH`、`parse_non_elevated_wt_profile_guid`、`wt_settings_json_candidates`、`resolve_non_elevated_wt_profile_guid`，更新 `CliTerminalLaunch`、`resolve_zsh_launcher`、`resolve_cli_terminal_launcher`、`build_wt_zsh_target_args`、`launch_target_in_box` 与单元测试。
   - `progress.md`：追加 Codex 根因分析与修复记录。
 - 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或用户 WT `settings.json`。
+
+
+## 2026-12-24 - Task: 宿主机验收通过（`agy` 与 `codex --no-daemon` 均正常）并自动为 `codex_cli` 适配 `--no-daemon`（分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- 用户实机验证确认：便携版 Windows Terminal + 优化版 Zsh 内，`agy` CLI 启动正常，`codex --no-daemon` 运行正常。
+- 针对 `codex-cli 0.180.0` 因 `C:\Users\cc\.codex` 携带可继承 `CodexSandboxUsers:(OI)(CI)(RX)` ACE 而触发 `app-server-daemon: path is not private to the current user` 的问题，在 `build_zsh_bootstrap_script` 中新增 `prefer_codex_no_daemon` 参数（仅 `codex_cli` 开启）：运行时探测 `'<cli>' --help 2>/dev/null | command grep -q -- '--no-daemon'`，支持则自动传 `--no-daemon`，不支持则自动回退无参启动（零宿主机 ACL 改动、兼容旧版 Codex CLI）。
+
+### Testing
+- MSYS2 Zsh 实测探测脚本：`DETECTED_NO_DAEMON`（`exit=0`）。
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**315 passed; 0 failed; 0 ignored**（2.04s；新增 `script_codex` 断言并确认 `agy_cli` 不附加 `--no-daemon`）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check`：**通过（exit 0）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（44.42s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,192,640` bytes，SHA-256：`65AB96E6C622C0C00CCC5F1B0225D9D6C1FC0EE9F3C0EDC94CEA1FAD223327DE`）。
+
+### Notes
+- 改动文件清单：
+  - `src/sandboxie.rs`：在 `build_zsh_bootstrap_script` 新增 `prefer_codex_no_daemon` 自动探测逻辑，仅对 `codex_cli` 启用并补充单元测试。
+  - `progress.md`：追加宿主机验收结果与 `--no-daemon` 自动适配记录。
+- 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或宿主机 ACL。
