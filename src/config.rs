@@ -146,6 +146,10 @@ pub struct AppConfig {
     #[serde(default = "default_false")]
     pub enable_cdp_theme_daemon: bool,
 
+    /// Hide the main window to the system tray when closing.
+    #[serde(default = "default_close_to_tray")]
+    pub close_to_tray: bool,
+
     /// Per-box Chrome profile directory name (e.g., "Default", "Profile 14")
     #[serde(default)]
     pub box_chrome_profiles: HashMap<String, String>,
@@ -198,6 +202,10 @@ pub struct AppConfig {
 
 fn default_false() -> bool {
     false
+}
+
+fn default_close_to_tray() -> bool {
+    true
 }
 
 fn default_chrome_ext_source_profile() -> String {
@@ -288,6 +296,7 @@ impl Default for AppConfig {
             removed_conflict_dll_dirs: Vec::new(),
             chrome_exe: default_chrome_exe(),
             enable_cdp_theme_daemon: false,
+            close_to_tray: default_close_to_tray(),
             box_chrome_profiles: HashMap::new(),
             chrome_ext_source_profile: default_chrome_ext_source_profile(),
             chrome_shared_extension_ids: Vec::new(),
@@ -1111,5 +1120,69 @@ mod config_tests {
         assert!(cfg.codex_profile_names.is_empty());
         assert!(cfg.box_codex_auth_profiles.is_empty());
         assert!(cfg.host_codex_auth_profile.is_none());
+    }
+
+    #[test]
+    fn close_to_tray_defaults_to_true() {
+        assert!(AppConfig::default().close_to_tray);
+    }
+
+    #[test]
+    fn legacy_config_missing_close_to_tray_defaults_to_true() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("closeToTray");
+        let cfg: AppConfig = serde_json::from_value(value).unwrap();
+        assert!(cfg.close_to_tray);
+    }
+
+    #[test]
+    fn close_to_tray_round_trips_false() {
+        let cfg = AppConfig {
+            close_to_tray: false,
+            ..AppConfig::default()
+        };
+        let raw = serde_json::to_string(&cfg).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&raw).unwrap();
+        assert!(!decoded.close_to_tray);
+    }
+
+    #[test]
+    fn close_to_tray_serializes_as_camel_case() {
+        let value = serde_json::to_value(AppConfig::default()).unwrap();
+        assert_eq!(value.get("closeToTray"), Some(&json!(true)));
+        assert!(value.get("close_to_tray").is_none());
+    }
+
+    #[test]
+    fn autostart_is_not_persisted_in_config() {
+        let mut raw = serde_json::to_value(AppConfig::default()).unwrap();
+        for key in [
+            "autoStart",
+            "auto_start",
+            "startMinimized",
+            "start_minimized",
+            "trayEnabled",
+            "tray_enabled",
+        ] {
+            assert!(raw.get(key).is_none(), "unexpected persisted field: {key}");
+        }
+
+        // Legacy/external JSON containing those keys must deserialize cleanly and omit them on save.
+        let obj = raw.as_object_mut().unwrap();
+        obj.insert("autoStart".to_string(), json!(true));
+        obj.insert("startMinimized".to_string(), json!(true));
+        obj.insert("trayEnabled".to_string(), json!(false));
+        let cfg: AppConfig = serde_json::from_value(raw).unwrap();
+        let saved = serde_json::to_value(&cfg).unwrap();
+        for key in [
+            "autoStart",
+            "auto_start",
+            "startMinimized",
+            "start_minimized",
+            "trayEnabled",
+            "tray_enabled",
+        ] {
+            assert!(saved.get(key).is_none(), "field must not be re-serialized: {key}");
+        }
     }
 }

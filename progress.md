@@ -1626,3 +1626,44 @@
 - 回滚方式：
   - 代码合并回滚：在 `main` 上执行 `git revert -m 1 b8bdd69` 即可安全撤销本次功能合入而不改写历史；
   - 构建缓存恢复：后续执行 `cargo test` 或 `cargo build --release` 会按需重新生成 `target/`（已删除的旧 worktree 目录、旧 `.exe` 备份文件及已合并分支引用为不可逆本地清理，原提交历史均保留在 `main` 中）。
+
+
+## 2026-12-21 - Task: 在主分支 `main` 实现开机自启与原生 Windows 系统小托盘（Codex 总指挥 + Helium 开发者集群并行协作）
+
+### What was done
+- **多代理指挥与点对点协作闭环**：
+  - 由 **Codex 总指挥（`codex-cli 0.179.0` / `gpt-6.3-astra` 只读模式）** 核查仓库及本机锁定依赖源码（提前规避 `egui 0.31.1` 无 `with_minimized` 与 `windows-sys 0.59.0` `WNDCLASSW` 的 GDI 特性门禁），冻结 **IFC v1** 跨模块接口契约与独占文件边界。
+  - 启动 3 位 **Helium 开发者（`Gemini Helium (High)`）**——`Dev 1 (win32-tray-autostart)`、`Dev 2 (config-entry)`、`Dev 3 (ui-lifecycle)`——在零文件重叠边界内并行实施，并通过 `send_message` 直接执行点对点 `[CONFIRM]` / `[ACK]` / `[INTERFACE-READY]` / `[HANDOFF]` 与 `MockTrayHandle` 测试替身契约对齐。
+  - 经 **Codex 总指挥** 三轮只读审查（首轮发现 4 项 Blocking + 6 项 Important + 2 项 Minor，次轮收口 5 项尾项，第三轮全部核验通过并正式签署放行），最终 **0 Blocking、0 Important**。
+- **开机自启（`src/winapi.rs`）**：
+  - 实现 `AutostartState`（`Disabled` / `Enabled` / `DisabledByWindows` / `DifferentExecutable` / `UnknownApproval`）、`query_autostart()`、`set_autostart(bool)`，读写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AgentBox`（`"<exe>" --minimized`，免 UAC，UTF-16 长度 ≤ 260）并**只读** `StartupApproved\Run\AgentBox`（不篡改用户在任务管理器中的禁用决定）。
+  - 严格规范化路径并拒绝末尾分隔符、非 ASCII 空白、畸形参数与 `REG_EXPAND_SZ` 外部命令（拒绝覆盖/删除）；处理 `RegQueryValueExW` 0→非 0 扩容重试与写删前复核；前置 `is_in_sandbox()` 硬守卫；`#[cfg(test)]` 完全隔离真实注册表。
+- **原生系统小托盘与跨实例唤醒（`src/tray.rs` 新建，零新增第三方依赖）**：
+  - 局部 `#[repr(C)] struct TrayWndClassW` + `RegisterClassW` FFI 保持 `Cargo.toml` / `Cargo.lock` 零变化；复用 EXE 内嵌资源 ID `1` 图标（`std::ptr::without_provenance::<u16>(1)`）+ `IDI_APPLICATION` 兜底；隐藏顶层 `WS_OVERLAPPED` 窗口（`AgentBox_TrayWindow_v2`）接收 `TaskbarCreated` 与跨实例 `WM_AGENTBOX_ACTIVATE`。
+  - 托盘回调全程共享引用 + `Cell` 消除重入 UB、所有 FFI 回调包 `catch_unwind`；主窗口通过精确标题/PID/GUI 线程绑定并采用 `Arc<MainSubclassState>` `SetWindowSubclass` + `WM_MAIN_TRAY_WAKE` 安全唤醒隐藏窗口及在 GUI 线程投递 `WM_CLOSE` 后才授权退出；支持 `InitHandshake` 超时取消自清理、`set_ready(true)` 先于握手发布、`WaitForSingleObject` OS 线程句柄有界回收、异常销毁统一恢复与退避重试唤醒；左键/双击幂等显示，右键动态菜单（「显示主窗口 / 隐藏到托盘」「退出 AgentBox」）。
+- **配置、CLI 入口与生命周期管理（`src/config.rs`、`src/main.rs`、`src/ui.rs`、`docs/ARCHITECTURE_AND_GUIDE.md`）**：
+  - `AppConfig` 仅新增 `closeToTray: bool`（默认 `true`，兼容旧配置）；`main.rs` 提取唯一 `APP_WINDOW_TITLE`、支持 `--minimized`（保留 `--` / `--action` / 协议 sink / 沙盒参数边界），二次启动优先调用 `tray::activate_existing_instance()` 唤醒已有实例。
+  - `BoxManagerApp` 保持 `initial()` 四参零副作用，三参 `new(cc, cfg_path, start_minimized)` 仅在非沙盒时启用托盘与自启查询；实现完整关闭决策状态机（`写锁保护 > 显式退出 > 本帧新发故障恢复 > 显示/活跃登录保护 > 普通关闭隐藏`）、`on_exit()` 主动清理托盘图标，以及常驻「管理 → 运行选项」卡片（开机自启含 `DisabledByWindows`「移除启动项」、关闭时隐藏到托盘、AG 门禁 CDP 守护）。
+  - 同步更新 `docs/ARCHITECTURE_AND_GUIDE.md` 及长期记忆 `.agents/memory/notes/2026-12-21-autostart-native-tray.md`。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（0 errors, 0 warnings）**（验证正式 `#[cfg(not(test))]` Win32 实现）。
+- `cargo check --offline --locked --tests`：**通过（0 errors, 0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**313 passed; 0 failed; 0 ignored**（1.91s，较基线 241 新增 **72 项**单测与 UI 回归测试，覆盖自启动命令校验/并发变化、托盘纯逻辑/异常退出/重试唤醒、CLI `--minimized`、配置兼容、以及使用 `MockTrayHandle` 的真实生命周期状态迁移与 `960×650`/`1140×760` 布局零重叠验证）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**退出码 0（0 errors, 0 warnings）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**编译通过（45.23s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,148,096` bytes，SHA-256：`3D71FAFCBF29D4F715F87F91FA7C5D91A9917A047752FEEAB4B23AED7EABB573`）。
+- `git diff --check`：**通过**；`git diff -- Cargo.toml Cargo.lock`：**零差异**；`AGENTS.md` 保持用户原有未提交内容零触动。
+- **Codex 总指挥复审**：第三轮正式签署通过（0 Blocking、0 Important）。
+- **验证缺口说明（需宿主机实机验收）**：生产 Win32 托盘与真实注册表路径在 `#[cfg(not(test))]` 中，需在宿主机替换运行 `target/release_stage/release/AgentBox.exe` 完成实机验收（`--minimized` 首帧无闪现、隐藏态右键退出无残留图标、菜单打开期间退出、Explorer 重启重建、`HKCU\...\Run` 开关与任务管理器禁用状态同步、二次双击唤起、忙时/更新部署中拒绝退出与沙盒内零宿主机副作用）。
+
+### Notes
+- 改动文件清单：
+  - `src/tray.rs`（新建）：原生 Win32 系统托盘线程、隐藏顶层窗口、动态中文菜单、主窗口 subclass 唤醒、跨实例激活、有界线程回收与 14 项单元测试/`MockTrayHandle`
+  - `src/winapi.rs`：新增 `AutostartState`、`query_autostart`、`set_autostart`、路径规范化、`StartupApproved` 只读解析、并发复核及 21 项单元测试
+  - `src/config.rs`：新增 `close_to_tray`（`closeToTray` 默认 `true`）及 5 项配置兼容单测
+  - `src/main.rs`：声明 `mod tray`、提取 `APP_WINDOW_TITLE`、新增 `--minimized`、单实例跨进程唤醒与 7 项 CLI 单测
+  - `src/ui.rs`：接入托盘生命周期状态机、关闭拦截与写锁保护、`on_exit()` 清理、常驻「运行选项」卡片（开机自启与关闭进托盘）及 25 项生命周期/UI 布局回归测试
+  - `docs/ARCHITECTURE_AND_GUIDE.md`：更新模块说明、常驻「运行选项」描述及开机自启/系统托盘完整说明
+  - `.agents/memory/notes/2026-12-21-autostart-native-tray.md` & `.agents/memory/INDEX.md`：沉淀长期 Win32/`eframe`/`winit` 架构约束
+  - `progress.md`：追加本轮实现、Codex 审查闭环与验证证据
+- 回滚方式：未提交前执行 `git checkout -- src/winapi.rs src/config.rs src/main.rs src/ui.rs docs/ARCHITECTURE_AND_GUIDE.md progress.md .agents/memory/INDEX.md` 并删除 `src/tray.rs` 与 `.agents/memory/notes/2026-12-21-autostart-native-tray.md`（保留用户未提交的 `AGENTS.md`）；未改动 `Cargo.toml`、`Cargo.lock`、`config.json`、宿主机注册表或根目录 `AgentBox.exe`。

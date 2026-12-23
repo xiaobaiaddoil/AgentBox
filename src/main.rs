@@ -4,9 +4,12 @@ mod agents;
 mod config;
 mod quota;
 mod sandboxie;
+mod tray;
 mod ui;
 mod updater;
 mod winapi;
+
+pub const APP_WINDOW_TITLE: &str = "AgentBox — 多账号 AI Agent 沙箱管理器 v2.0.0";
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -71,6 +74,7 @@ struct CliArgs {
     launch_exe: Option<String>,
     theme_vbs: Option<String>,
     url: Option<String>,
+    start_minimized: bool,
     passthrough_args: Vec<String>,
 }
 
@@ -97,6 +101,7 @@ fn parse_cli_args_from<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
         launch_exe: None,
         theme_vbs: None,
         url: None,
+        start_minimized: false,
         passthrough_args: Vec::new(),
     };
     let mut iter = args.into_iter();
@@ -147,6 +152,7 @@ fn parse_cli_args_from<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
             "--launch-exe" => out.launch_exe = iter.next(),
             "--theme-vbs" => out.theme_vbs = iter.next(),
             "--url" => out.url = iter.next(),
+            "--minimized" => out.start_minimized = true,
             _ => {}
         }
     }
@@ -512,6 +518,10 @@ fn should_reject_sandbox_unexpected_args(
     in_sandbox && !raw_args.is_empty() && cli.action.is_none() && cli.config_path.is_none()
 }
 
+fn should_start_minimized(cli: &CliArgs, in_sandbox: bool) -> bool {
+    cli.start_minimized && !in_sandbox
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let in_sandbox = winapi::is_in_sandbox();
@@ -554,17 +564,23 @@ fn main() -> ExitCode {
     {
         Some(g) => g,
         None => {
-            winapi::show_message_box(
-                "AgentBox",
-                "AgentBox 已经在运行中，请检查任务栏。",
-                "info",
-            );
+            let activated = !in_sandbox && tray::activate_existing_instance();
+            if !activated {
+                winapi::show_message_box(
+                    "AgentBox",
+                    "AgentBox 已在运行或暂时无法激活，请检查任务栏和系统托盘。",
+                    "info",
+                );
+            }
             return ExitCode::SUCCESS;
         }
     };
 
+    let start_minimized = should_start_minimized(&cli, in_sandbox);
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_title(APP_WINDOW_TITLE)
             .with_inner_size([1140.0, 760.0])
             .with_min_inner_size([960.0, 650.0])
             .with_icon(load_app_icon()),
@@ -572,9 +588,15 @@ fn main() -> ExitCode {
     };
 
     if let Err(e) = eframe::run_native(
-        "AgentBox — 多账号 AI Agent 沙箱管理器 v2.0.0",
+        APP_WINDOW_TITLE,
         options,
-        Box::new(move |cc| Ok(Box::new(ui::BoxManagerApp::new(cc, cfg_path)))),
+        Box::new(move |cc| {
+            Ok(Box::new(ui::BoxManagerApp::new(
+                cc,
+                cfg_path,
+                start_minimized,
+            )))
+        }),
     ) {
         winapi::show_message_box("AgentBox", &format!("启动 GUI 失败: {e}"), "error");
         return ExitCode::from(1);
@@ -710,5 +732,83 @@ mod tests {
         assert!(extract_sandbox_browser_url_from(["javascript:alert(1)"]).is_none());
         assert!(extract_sandbox_browser_url_from(["https://a.com/a\"b"]).is_none());
         assert!(extract_sandbox_browser_url_from(["https://a.com", "https://b.com"]).is_none());
+    }
+
+    #[test]
+    fn minimized_defaults_to_false() {
+        let parsed = parse_cli_args_from(std::iter::empty::<String>());
+        assert!(!parsed.start_minimized);
+    }
+
+    #[test]
+    fn minimized_flag_is_recognized() {
+        let parsed = parse_cli_args_from(["--minimized".to_string()]);
+        assert!(parsed.start_minimized);
+        assert!(parsed.action.is_none());
+    }
+
+    #[test]
+    fn minimized_preserves_config_path() {
+        let parsed = parse_cli_args_from([
+            "--config".to_string(),
+            r"D:\AgentBox\custom.json".to_string(),
+            "--minimized".to_string(),
+        ]);
+        assert!(parsed.start_minimized);
+        assert_eq!(
+            parsed.config_path,
+            Some(PathBuf::from(r"D:\AgentBox\custom.json"))
+        );
+    }
+
+    #[test]
+    fn minimized_after_double_dash_is_passthrough() {
+        let parsed = parse_cli_args_from(["--".to_string(), "--minimized".to_string()]);
+        assert!(!parsed.start_minimized);
+        assert_eq!(parsed.passthrough_args, vec!["--minimized"]);
+    }
+
+    #[test]
+    fn minimized_does_not_override_worker_action() {
+        let parsed = parse_cli_args_from([
+            "--action".to_string(),
+            "sync-all".to_string(),
+            "--minimized".to_string(),
+        ]);
+        assert_eq!(parsed.action.as_deref(), Some("sync-all"));
+        assert!(parsed.start_minimized);
+    }
+
+    #[test]
+    fn protocol_sink_stops_before_minimized() {
+        let parsed = parse_cli_args_from([
+            "--action".to_string(),
+            winapi::ANTIGRAVITY_PROTOCOL_ACTION_MARKER.to_string(),
+            "--minimized".to_string(),
+        ]);
+        assert_eq!(
+            parsed.action.as_deref(),
+            Some(winapi::ANTIGRAVITY_PROTOCOL_ACTION_MARKER)
+        );
+        assert!(!parsed.start_minimized);
+    }
+
+    #[test]
+    fn sandbox_minimized_does_not_create_host_gui_services() {
+        let raw_args = vec![std::ffi::OsString::from("--minimized")];
+        let cli = parse_cli_args_from_os(&raw_args);
+        assert!(cli.start_minimized);
+        assert!(should_reject_sandbox_unexpected_args(true, &raw_args, &cli));
+        assert!(!should_start_minimized(&cli, true));
+        assert!(should_start_minimized(&cli, false));
+
+        // Even with --config in sandbox, start_minimized must stay false.
+        let cfg_args = vec![
+            std::ffi::OsString::from("--config"),
+            std::ffi::OsString::from(r"D:\AgentBox\custom.json"),
+            std::ffi::OsString::from("--minimized"),
+        ];
+        let cli_cfg = parse_cli_args_from_os(&cfg_args);
+        assert!(!should_start_minimized(&cli_cfg, true));
     }
 }
