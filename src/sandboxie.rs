@@ -639,6 +639,7 @@ pub fn required_open_paths(cfg: &AppConfig) -> Vec<String> {
     list
 }
 
+const CLI_BOOTSTRAP_WRITE_PATH: &str = r"%LocalAppData%\Temp\agentbox_cli_*.sh";
 const PSTORE_PATH: &str = r"%SystemRoot%\SbiePst.dat*";
 const CREDENTIAL_PATHS: &[&str] = &[
     PSTORE_PATH,
@@ -687,6 +688,10 @@ pub fn required_write_paths(cfg: &AppConfig) -> Vec<String> {
     for path in CREDENTIAL_PATHS {
         push_unique((*path).to_string());
     }
+    // Keep AgentBox CLI bootstrap scripts inside each sandbox even with drive passthrough
+    // (`OpenPipePath=C:\`), so host-written `box_user\AppData\Local\Temp\agentbox_cli_*.sh`
+    // is visible to sandboxed zsh and self-deletes cleanly inside the sandbox.
+    push_unique(CLI_BOOTSTRAP_WRITE_PATH.to_string());
 
     list
 }
@@ -6084,9 +6089,59 @@ pub fn parse_zsh_cmd_wrapper(zsh_cmd_path: &Path, content: &str) -> Option<ZshLa
     None
 }
 
+pub fn parse_non_elevated_wt_profile_guid(settings_json: &str) -> Option<String> {
+    let val =
+        serde_json::from_str::<serde_json::Value>(settings_json.trim_start_matches('\u{feff}'))
+            .ok()?;
+    let default_elevate = val
+        .pointer("/profiles/defaults/elevate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let profiles = val
+        .get("profiles")
+        .and_then(|p| p.get("list"))
+        .and_then(|l| l.as_array())?;
+    let mut fallback: Option<String> = None;
+    for prof in profiles {
+        let is_elevated = prof
+            .get("elevate")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(default_elevate);
+        if is_elevated {
+            continue;
+        }
+        let Some(guid) = prof
+            .get("guid")
+            .and_then(|g| g.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let is_cmd = prof
+            .get("commandline")
+            .and_then(|c| c.as_str())
+            .is_some_and(|c| {
+                let lower = c.trim().trim_matches('"').to_ascii_lowercase();
+                lower.ends_with(r"\cmd.exe") || lower == "cmd.exe"
+            });
+        if is_cmd {
+            return Some(guid.to_string());
+        }
+        if fallback.is_none() {
+            fallback = Some(guid.to_string());
+        }
+    }
+    fallback
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliTerminalLaunch {
-    WtZsh { wt_exe: PathBuf, zsh: ZshLaunchSpec },
+    WtZsh {
+        wt_exe: PathBuf,
+        profile_guid: String,
+        zsh: ZshLaunchSpec,
+    },
     DirectZsh(ZshLaunchSpec),
 }
 
@@ -6116,21 +6171,43 @@ fn find_unpackaged_wt_exe() -> Option<PathBuf> {
     find_unpackaged_wt_in_paths(std::env::split_paths(&path_var))
 }
 
-fn resolve_zsh_launcher(user_home: &str) -> Option<ZshLaunchSpec> {
+fn wt_settings_json_candidates(user_home: &str, wt_exe: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(exe) = wt_exe
+        && let Some(dir) = exe.parent()
+        && dir.join(".portable").is_file()
+    {
+        paths.push(dir.join(r"settings\settings.json"));
+    }
     let u = user_home.trim().trim_end_matches('\\');
     if !u.is_empty() {
-        for rel in [
+        paths.push(Path::new(u).join(r"AppData\Local\Microsoft\Windows Terminal\settings.json"));
+        paths.push(Path::new(u).join(
             r"AppData\Local\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json",
-            r"AppData\Local\Microsoft\Windows Terminal\settings.json",
-        ] {
-            let settings_path = Path::new(u).join(rel);
-            if let Ok(raw) = fs::read_to_string(&settings_path)
-                && let Some(spec) = parse_wt_settings_zsh_profile(&raw)
-                && !is_windowsapps_path(&spec.exe)
-                && agents::is_launchable_file(&spec.exe)
-            {
-                return Some(spec);
-            }
+        ));
+    }
+    paths
+}
+
+fn resolve_non_elevated_wt_profile_guid(wt_exe: &Path, user_home: &str) -> Option<String> {
+    for settings_path in wt_settings_json_candidates(user_home, Some(wt_exe)) {
+        if let Ok(raw) = fs::read_to_string(&settings_path)
+            && let Some(guid) = parse_non_elevated_wt_profile_guid(&raw)
+        {
+            return Some(guid);
+        }
+    }
+    None
+}
+
+fn resolve_zsh_launcher(user_home: &str, wt_exe: Option<&Path>) -> Option<ZshLaunchSpec> {
+    for settings_path in wt_settings_json_candidates(user_home, wt_exe) {
+        if let Ok(raw) = fs::read_to_string(&settings_path)
+            && let Some(spec) = parse_wt_settings_zsh_profile(&raw)
+            && !is_windowsapps_path(&spec.exe)
+            && agents::is_launchable_file(&spec.exe)
+        {
+            return Some(spec);
         }
     }
 
@@ -6162,12 +6239,20 @@ fn resolve_zsh_launcher(user_home: &str) -> Option<ZshLaunchSpec> {
 }
 
 fn resolve_cli_terminal_launcher(user_home: &str) -> Option<CliTerminalLaunch> {
-    let zsh = resolve_zsh_launcher(user_home)?;
+    let wt_exe = find_unpackaged_wt_exe();
+    let zsh = resolve_zsh_launcher(user_home, wt_exe.as_deref())?;
     // Skip Microsoft Store / MSIX App Execution Aliases (`\WindowsApps\wt.exe`),
-    // which fail `CreateProcess` inside Sandboxie. Use an unpackaged portable `wt.exe`
-    // when available; otherwise launch the optimized Zsh directly in a classic console.
-    if let Some(wt_exe) = find_unpackaged_wt_exe() {
-        Some(CliTerminalLaunch::WtZsh { wt_exe, zsh })
+    // which fail `CreateProcess` inside Sandboxie. When using an unpackaged portable `wt.exe`,
+    // require a non-elevated profile GUID so WT never prefix-matches an `elevate: true` Zsh
+    // profile and never re-quotes the command via `elevate-shim.exe` (WT #12597).
+    if let Some(wt_exe) = wt_exe
+        && let Some(profile_guid) = resolve_non_elevated_wt_profile_guid(&wt_exe, user_home)
+    {
+        Some(CliTerminalLaunch::WtZsh {
+            wt_exe,
+            profile_guid,
+            zsh,
+        })
     } else {
         Some(CliTerminalLaunch::DirectZsh(zsh))
     }
@@ -6266,6 +6351,7 @@ pub fn build_wt_zsh_target_args(
     box_name: &str,
     short_tag: &str,
     workdir: &Path,
+    profile_guid: &str,
     script_posix: &str,
     zsh: &ZshLaunchSpec,
 ) -> Vec<String> {
@@ -6275,6 +6361,11 @@ pub fn build_wt_zsh_target_args(
         // Force a new WT window so global `windowingBehavior: "useExisting"` never attaches to host WT.
         "-w".to_string(),
         "new".to_string(),
+        "new-tab".to_string(),
+        // Bind a non-elevated profile explicitly so WT never prefix-matches an `elevate: true`
+        // Zsh profile and never re-quotes the command via `elevate-shim.exe` (WT #12597).
+        "-p".to_string(),
+        profile_guid.to_string(),
         "-d".to_string(),
         workdir_win,
         "--title".to_string(),
@@ -6695,7 +6786,11 @@ pub fn launch_target_in_box(
         TargetKind::TerminalCli => {
             let workdir = cfg.default_cli_workdir();
             match resolve_cli_terminal_launcher(&cfg.user_home) {
-                Some(CliTerminalLaunch::WtZsh { wt_exe, zsh }) => {
+                Some(CliTerminalLaunch::WtZsh {
+                    wt_exe,
+                    profile_guid,
+                    zsh,
+                }) => {
                     let title = format!("[{box_name}] {}", spec.short_tag).replace(';', " ");
                     let script_posix = write_cli_bootstrap_script(
                         &box_user,
@@ -6712,6 +6807,7 @@ pub fn launch_target_in_box(
                             box_name,
                             spec.short_tag,
                             &workdir,
+                            &profile_guid,
                             &script_posix,
                             &zsh,
                         ),
@@ -14308,22 +14404,62 @@ mod tests {
         assert!(wrapped.prefix_args.iter().any(|a| a == "-l"));
         assert!(wrapped.prefix_args.iter().any(|a| a == "-i"));
 
-        // WT args isolate into new window, separate options with `--`, and pass a plain script path
-        // (zero `-c`, zero quotes, zero `<`, zero `(`, zero `;`) so wt.exe never triggers 0x80070002.
+        // Non-elevated WT profile lookup avoids WT #12597 (`elevate-shim.exe` double-quoting)
+        let profile_settings = r#"{
+            "profiles": {
+                "defaults": { "elevate": false },
+                "list": [
+                    { "guid": "{zsh-elev}", "elevate": true, "commandline": "X:\\Env\\msys64\\usr\\bin\\env.exe /usr/bin/zsh -l" },
+                    { "guid": "{ps-ok}", "commandline": "powershell.exe" },
+                    { "guid": "{cmd-ok}", "commandline": "%SystemRoot%\\System32\\cmd.exe" }
+                ]
+            }
+        }"#;
+        assert_eq!(
+            parse_non_elevated_wt_profile_guid(profile_settings).as_deref(),
+            Some("{cmd-ok}")
+        );
+        let default_elev_settings = r#"{
+            "profiles": {
+                "defaults": { "elevate": true },
+                "list": [
+                    { "guid": "{inherited-elev}", "commandline": "cmd.exe" }
+                ]
+            }
+        }"#;
+        assert_eq!(
+            parse_non_elevated_wt_profile_guid(default_elev_settings),
+            None
+        );
+
+        // WT args isolate into new window, bind a non-elevated profile via `-p`, separate options
+        // with `--`, and pass a plain script path (zero `-c`, zero quotes, zero `<`, zero `;`).
         let script_posix = "/c/Users/cc/AppData/Local/Temp/agentbox_cli_1_2.sh";
         let args = build_wt_zsh_target_args(
             "runaanis06",
             "AGY",
             Path::new(r"C:\Users\o'brien"),
+            "{cmd-ok}",
             script_posix,
             &spec,
         );
-        assert_eq!(&args[..2], &["-w", "new"]);
-        assert_eq!(&args[2..4], &["-d", r"C:\Users\o'brien"]);
-        assert_eq!(&args[4..6], &["--title", "[runaanis06] AGY"]);
-        assert_eq!(args[6], "--suppressApplicationTitle");
-        assert_eq!(args[7], "--");
-        assert_eq!(args[8], r"X:\Env\msys64\usr\bin\env.exe");
+        assert_eq!(
+            &args[..11],
+            &[
+                "-w",
+                "new",
+                "new-tab",
+                "-p",
+                "{cmd-ok}",
+                "-d",
+                r"C:\Users\o'brien",
+                "--title",
+                "[runaanis06] AGY",
+                "--suppressApplicationTitle",
+                "--",
+            ]
+        );
+        assert_eq!(args[11], r"X:\Env\msys64\usr\bin\env.exe");
         assert!(!args.iter().any(|a| a == "-c" || a == "-i"));
         assert!(args.iter().any(|a| a == "-l"));
         assert_eq!(args.last().map(String::as_str), Some(script_posix));
@@ -14332,6 +14468,14 @@ mod tests {
         assert!(!args.last().unwrap().contains('<'));
         assert!(!args.last().unwrap().contains('"'));
         assert!(!args.last().unwrap().contains('\''));
+
+        // CLI bootstrap scripts must be included in required WriteFilePath rules so OpenPipePath=C:\
+        // never hides host-written `box_user\AppData\Local\Temp\agentbox_cli_*.sh` from zsh.
+        assert!(
+            required_write_paths(&AppConfig::default())
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(CLI_BOOTSTRAP_WRITE_PATH))
+        );
 
         let script_wt = build_zsh_bootstrap_script(
             script_posix,

@@ -1762,3 +1762,32 @@
   - `src/sandboxie.rs`：新增 `bootstrap_prefix_args`、`build_zsh_bootstrap_script`、`write_cli_bootstrap_script`，更新 `build_wt_zsh_target_args`（加 `--` 传纯路径）、`build_direct_zsh_target_args`、`launch_target_in_box` 与单元测试。
   - `progress.md`：追加本轮 `0x80070002` 修复与验证记录。
 - 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或运行中的根目录 `AgentBox.exe`。
+
+
+## 2026-12-24 - Task: 依据 Codex 只读分析修复 WT 提权前缀匹配二次包裹（WT #12597）与 CLI 引导脚本可见性冲突（分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- **Codex（`gpt-6.3-astra`，`high`）只读分析锁定两个独立根因**：
+  1. **WT 自动匹配 `elevate: true` Zsh Profile 触发 `elevate-shim.exe` 二次包裹（WT #12597）**：AgentBox 虽在解析配置时忽略了 `elevate: true`，但未向 `wt.exe` 传 `-p <non_elevated_guid>`，WT 的 `GetProfileForArgs` 按最长命令前缀命中了 Zsh Profile，触发提权转发并生成 `-- "{}"` 二次双引号包裹，将整段命令变成单个 `argv[0]` 导致 `0x80070002`。
+  2. **引导脚本写入与读取路径冲突**：`OpenPipePath=C:\` 全盘直通下缺乏 `WriteFilePath=%LocalAppData%\Temp\agentbox_cli_*.sh`，AgentBox 写入 `box_user\AppData\Local\Temp\`，而沙盒内 `zsh` 读取宿主机 `/c/Users/.../AppData/Local/Temp/`。
+- **修复落地（`src/sandboxie.rs`）**：
+  - 新增 `CLI_BOOTSTRAP_WRITE_PATH = r"%LocalAppData%\Temp\agentbox_cli_*.sh"` 并纳入 `required_write_paths`（自动触发 UI「待同步」提醒，同步后精确隔离引导脚本且不干扰其他 Temp 文件）；
+  - 新增 `parse_non_elevated_wt_profile_guid`（零硬编码 GUID，遵守 `profiles.defaults.elevate` 继承语义，优先选择非提权 `cmd.exe` Profile，否则回退首个非提权 Profile）；
+  - 新增 `wt_settings_json_candidates`（优先读取便携版 `.portable` 旁的 `settings\settings.json`，其次 unpackaged 与 packaged Store 路径）与 `resolve_non_elevated_wt_profile_guid`；
+  - 更新 `CliTerminalLaunch::WtZsh` 必须携带 `profile_guid`（无非提权 Profile 时安全回退 `DirectZsh`）；
+  - 更新 `build_wt_zsh_target_args` 为 `-w new new-tab -p <profile_guid> -d <workdir> --title <title> --suppressApplicationTitle -- <exe> <prefix_args_without_i...> <script_posix>`。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**315 passed; 0 failed; 0 ignored**（2.06s；已覆盖 `parse_non_elevated_wt_profile_guid`、`profiles.defaults.elevate` 继承、`new-tab -p` 参数顺序与 `CLI_BOOTSTRAP_WRITE_PATH` 规则断言）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check`：**通过（exit 0）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（43.63s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,192,128` bytes，SHA-256：`6781863D51433F71E1A7DCF19E408FE541B7185AC03FAD1C52823C839A234384`）。
+- **验证缺口说明（宿主机必做两步）**：需在宿主机替换根目录 `AgentBox.exe` 后：① **先点一次「同步配置」**（将 `WriteFilePath=%LocalAppData%\Temp\agentbox_cli_*.sh` 写入并重载 `Sandboxie.ini`）；② 再点击 `Codex`/`AGY` 按钮实测便携版 WT 直接打开目标 CLI 且退出后保留交互式 Zsh。
+
+### Notes
+- 改动文件清单：
+  - `src/sandboxie.rs`：新增 `CLI_BOOTSTRAP_WRITE_PATH`、`parse_non_elevated_wt_profile_guid`、`wt_settings_json_candidates`、`resolve_non_elevated_wt_profile_guid`，更新 `CliTerminalLaunch`、`resolve_zsh_launcher`、`resolve_cli_terminal_launcher`、`build_wt_zsh_target_args`、`launch_target_in_box` 与单元测试。
+  - `progress.md`：追加 Codex 根因分析与修复记录。
+- 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或用户 WT `settings.json`。
