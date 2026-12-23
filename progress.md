@@ -1737,3 +1737,28 @@
   - `README.md` & `docs/ARCHITECTURE_AND_GUIDE.md`：同步跳过 MSIX `\WindowsApps\wt.exe`、支持非打包便携版 WT、直接控制台 Zsh 与 PowerShell 回退说明。
   - `progress.md`：追加本轮根因修复与验证记录。
 - 回滚方式：可通过 `git revert <commit_sha>` 撤销本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或正在运行的根目录 `AgentBox.exe`。
+
+
+## 2026-12-24 - Task: 修复便携版 WT 启动参数引号拆分导致的 `0x80070002`（改用自删除引导脚本 + `--` 分隔符，分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- 确认便携版 `E:\Env\WindowsTerminal\wt.exe` 已可在沙盒内成功拉起并显示报错；定位 `0x80070002` 根因为 `wt.exe` 将 `-c "source <(base64 -d <<< <B64>)"` 拆断为 `"E:\Env\msys64\usr\bin\env.exe ... -c source" <(base64 -d <<< ...)`，误将整段前缀当成可执行文件名。
+- 将 `WtZsh` 与 `DirectZsh` 启动方式重构为「沙盒临时目录一次性自删除 `.sh` 引导脚本 + 显式 `--` 参数分隔」：
+  - 新增 `write_cli_bootstrap_script`：在 `<box_user>\AppData\Local\Temp\` 写入唯一 `.sh` 脚本（校验 `box_user` 至 `Temp` 无重解析点），首行 `rm -f -- '<script_posix>' 2>/dev/null || true` 在进入 CLI 前即刻自清理；
+  - 新增 `bootstrap_prefix_args`：仅在引导执行阶段移除 `zsh` 后的 `-i` 标志以避免 `.zshrc` 双重加载（退出 CLI 后仍经 `exec '<zsh_bin>' -l -i` 进入完整交互式优化版 Zsh）；
+  - `build_wt_zsh_target_args` 显式增加 `--` 分隔 WT 选项与目标命令，尾部仅传无 `-c`/无引号/无 `<`/无 `;` 的纯脚本路径。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**315 passed; 0 failed; 0 ignored**（1.97s；更新 `wt_zsh_profile_wrapper_parsing_and_safe_args` 断言 `--` 分隔符、无 `-c`/`-i`、无引号/无 `<`/无 `;`、首行自删除 `rm -f` 与 `exec ... -l -i`）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check`：**通过（exit 0）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（46.43s）**，产物 `target/release_stage/release/AgentBox.exe`（`6,185,472` bytes，SHA-256：`6000E84E1EDA481DEA44FAE850331F2640911FFB9AFEA5E26D4A17682D8A352D`）。
+- 沙盒内已通过 `env.exe ... /usr/bin/zsh -l -i <script.sh>` 实测自删除脚本执行（`exit=0`, `still_exists=False`）；待用户在宿主机替换根目录 `AgentBox.exe` 后实测点击 `Codex`/`AGY` 按钮验证便携版 WT 窗口直接启动。
+
+### Notes
+- 改动文件清单：
+  - `src/sandboxie.rs`：新增 `bootstrap_prefix_args`、`build_zsh_bootstrap_script`、`write_cli_bootstrap_script`，更新 `build_wt_zsh_target_args`（加 `--` 传纯路径）、`build_direct_zsh_target_args`、`launch_target_in_box` 与单元测试。
+  - `progress.md`：追加本轮 `0x80070002` 修复与验证记录。
+- 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或运行中的根目录 `AgentBox.exe`。

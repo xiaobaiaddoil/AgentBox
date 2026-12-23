@@ -6173,7 +6173,38 @@ fn resolve_cli_terminal_launcher(user_home: &str) -> Option<CliTerminalLaunch> {
     }
 }
 
-fn build_zsh_bootstrap_cmd(
+fn bootstrap_prefix_args(zsh: &ZshLaunchSpec) -> Vec<String> {
+    let mut out = Vec::with_capacity(zsh.prefix_args.len());
+    let mut after_zsh = is_zsh_basename(&zsh.exe.to_string_lossy());
+    for arg in &zsh.prefix_args {
+        if !after_zsh {
+            out.push(arg.clone());
+            if is_zsh_basename(arg) {
+                after_zsh = true;
+            }
+            continue;
+        }
+        // Drop `-i` for the bootstrap runner so `.zshrc` is only loaded once when
+        // `exec '<zsh_bin>' -l -i` drops into the interactive shell after the CLI exits.
+        if arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() >= 2
+            && arg[1..].bytes().all(|b| b.is_ascii_alphabetic())
+            && arg[1..].contains('i')
+        {
+            let filtered: String = arg[1..].chars().filter(|&c| c != 'i').collect();
+            if !filtered.is_empty() {
+                out.push(format!("-{filtered}"));
+            }
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
+fn build_zsh_bootstrap_script(
+    script_posix: &str,
     title: &str,
     workdir: &Path,
     cli_exe: &Path,
@@ -6182,7 +6213,10 @@ fn build_zsh_bootstrap_cmd(
 ) -> String {
     let workdir_posix = win_to_msys_posix_path(workdir);
     let cli_posix = win_to_msys_posix_path(cli_exe);
-    let mut script = String::new();
+    let mut script = format!(
+        "rm -f -- '{}' 2>/dev/null || true\n",
+        escape_sh_single_quoted(script_posix)
+    );
     if emit_osc_title {
         script.push_str(&format!(
             "printf '\\033]0;%s\\007' '{}'\n",
@@ -6195,21 +6229,48 @@ fn build_zsh_bootstrap_cmd(
         escape_sh_single_quoted(&cli_posix),
         escape_sh_single_quoted(&zsh.zsh_bin),
     ));
-    let encoded = encode_base64(script.as_bytes());
-    // Pure quote-free / semicolon-free invocation so wt.exe never splits subcommands.
-    format!("source <(base64 -d <<< {encoded})")
+    script
+}
+
+fn write_cli_bootstrap_script(
+    box_user: &Path,
+    user_home: &str,
+    make_content: impl FnOnce(&str) -> String,
+) -> Result<String, String> {
+    let temp_rel = Path::new(r"AppData\Local\Temp");
+    let temp_dir = box_user.join(temp_rel);
+    if path_has_any_reparse_point_from_root(box_user)
+        || path_has_reparse_point_between(box_user, &temp_dir)?
+    {
+        return Err("安全拦截：沙盒临时目录含重解析点，已中止启动 CLI 终端。".to_string());
+    }
+    fs::create_dir_all(&temp_dir).map_err(|e| format!("无法创建沙盒 CLI 引导脚本目录: {e}"))?;
+    let file_name = format!(
+        "agentbox_cli_{}_{}.sh",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let host_path = temp_dir.join(&file_name);
+    let sandbox_win_path = Path::new(user_home).join(temp_rel).join(&file_name);
+    let sandbox_posix_path = win_to_msys_posix_path(&sandbox_win_path);
+    let content = make_content(&sandbox_posix_path);
+    fs::write(&host_path, content.as_bytes())
+        .map_err(|e| format!("写入沙盒 CLI 引导脚本失败: {e}"))?;
+    Ok(sandbox_posix_path)
 }
 
 pub fn build_wt_zsh_target_args(
     box_name: &str,
     short_tag: &str,
     workdir: &Path,
-    cli_exe: &Path,
+    script_posix: &str,
     zsh: &ZshLaunchSpec,
 ) -> Vec<String> {
     let title = format!("[{box_name}] {short_tag}").replace(';', " ");
     let workdir_win = normalize_windows_dir_path(&workdir.to_string_lossy());
-    let bootstrap = build_zsh_bootstrap_cmd(&title, workdir, cli_exe, zsh, false);
     let mut args = vec![
         // Force a new WT window so global `windowingBehavior: "useExisting"` never attaches to host WT.
         "-w".to_string(),
@@ -6219,26 +6280,18 @@ pub fn build_wt_zsh_target_args(
         "--title".to_string(),
         title,
         "--suppressApplicationTitle".to_string(),
+        // End WT option parsing explicitly and pass a plain script path with no `-c`/quotes/`<`.
+        "--".to_string(),
         zsh.exe.to_string_lossy().into_owned(),
     ];
-    args.extend(zsh.prefix_args.iter().cloned());
-    args.push("-c".to_string());
-    args.push(bootstrap);
+    args.extend(bootstrap_prefix_args(zsh));
+    args.push(script_posix.to_string());
     args
 }
 
-pub fn build_direct_zsh_target_args(
-    box_name: &str,
-    short_tag: &str,
-    workdir: &Path,
-    cli_exe: &Path,
-    zsh: &ZshLaunchSpec,
-) -> Vec<String> {
-    let title = format!("[{box_name}] {short_tag}").replace([';', '\r', '\n'], " ");
-    let bootstrap = build_zsh_bootstrap_cmd(&title, workdir, cli_exe, zsh, true);
-    let mut args = zsh.prefix_args.clone();
-    args.push("-c".to_string());
-    args.push(bootstrap);
+pub fn build_direct_zsh_target_args(script_posix: &str, zsh: &ZshLaunchSpec) -> Vec<String> {
+    let mut args = bootstrap_prefix_args(zsh);
+    args.push(script_posix.to_string());
     args
 }
 
@@ -6642,30 +6695,49 @@ pub fn launch_target_in_box(
         TargetKind::TerminalCli => {
             let workdir = cfg.default_cli_workdir();
             match resolve_cli_terminal_launcher(&cfg.user_home) {
-                Some(CliTerminalLaunch::WtZsh { wt_exe, zsh }) => (
-                    wt_exe.to_string_lossy().into_owned(),
-                    build_wt_zsh_target_args(
-                        box_name,
-                        spec.short_tag,
-                        &workdir,
-                        &exe_path,
-                        &zsh,
-                    ),
-                    None,
-                    false,
-                ),
-                Some(CliTerminalLaunch::DirectZsh(zsh)) => (
-                    zsh.exe.to_string_lossy().into_owned(),
-                    build_direct_zsh_target_args(
-                        box_name,
-                        spec.short_tag,
-                        &workdir,
-                        &exe_path,
-                        &zsh,
-                    ),
-                    None,
-                    false,
-                ),
+                Some(CliTerminalLaunch::WtZsh { wt_exe, zsh }) => {
+                    let title = format!("[{box_name}] {}", spec.short_tag).replace(';', " ");
+                    let script_posix = write_cli_bootstrap_script(
+                        &box_user,
+                        &cfg.user_home,
+                        |posix_path| {
+                            build_zsh_bootstrap_script(
+                                posix_path, &title, &workdir, &exe_path, &zsh, false,
+                            )
+                        },
+                    )?;
+                    (
+                        wt_exe.to_string_lossy().into_owned(),
+                        build_wt_zsh_target_args(
+                            box_name,
+                            spec.short_tag,
+                            &workdir,
+                            &script_posix,
+                            &zsh,
+                        ),
+                        None,
+                        false,
+                    )
+                }
+                Some(CliTerminalLaunch::DirectZsh(zsh)) => {
+                    let title = format!("[{box_name}] {}", spec.short_tag)
+                        .replace([';', '\r', '\n'], " ");
+                    let script_posix = write_cli_bootstrap_script(
+                        &box_user,
+                        &cfg.user_home,
+                        |posix_path| {
+                            build_zsh_bootstrap_script(
+                                posix_path, &title, &workdir, &exe_path, &zsh, true,
+                            )
+                        },
+                    )?;
+                    (
+                        zsh.exe.to_string_lossy().into_owned(),
+                        build_direct_zsh_target_args(&script_posix, &zsh),
+                        None,
+                        false,
+                    )
+                }
                 None => {
                     let encoded = build_powershell_encoded_command(
                         box_name,
@@ -14236,52 +14308,64 @@ mod tests {
         assert!(wrapped.prefix_args.iter().any(|a| a == "-l"));
         assert!(wrapped.prefix_args.iter().any(|a| a == "-i"));
 
-        // WT args isolate into new window, suppress prompt title override, and stay semicolon/quote-free
+        // WT args isolate into new window, separate options with `--`, and pass a plain script path
+        // (zero `-c`, zero quotes, zero `<`, zero `(`, zero `;`) so wt.exe never triggers 0x80070002.
+        let script_posix = "/c/Users/cc/AppData/Local/Temp/agentbox_cli_1_2.sh";
         let args = build_wt_zsh_target_args(
             "runaanis06",
             "AGY",
             Path::new(r"C:\Users\o'brien"),
-            Path::new(r"C:\Users\cc\AppData\Local\agy\bin\agy.exe"),
+            script_posix,
             &spec,
         );
         assert_eq!(&args[..2], &["-w", "new"]);
         assert_eq!(&args[2..4], &["-d", r"C:\Users\o'brien"]);
         assert_eq!(&args[4..6], &["--title", "[runaanis06] AGY"]);
         assert_eq!(args[6], "--suppressApplicationTitle");
-        assert_eq!(args[args.len() - 2], "-c");
-        let cmd_arg = args.last().unwrap();
-        assert!(cmd_arg.starts_with("source <(base64 -d <<< "));
-        assert!(!cmd_arg.contains(';'));
-        assert!(!cmd_arg.contains('"'));
-        assert!(!cmd_arg.contains('\''));
-        let b64 = cmd_arg.strip_prefix("source <(base64 -d <<< ").unwrap().strip_suffix(')').unwrap();
-        let decoded = decode_base64_utf8(b64).expect("valid base64 script");
-        assert!(decoded.contains("cd -- '/c/Users/o'\\''brien'"));
-        assert!(decoded.contains("'/c/Users/cc/AppData/Local/agy/bin/agy.exe'"));
-        assert!(decoded.contains("exec '/usr/bin/zsh' -l -i"));
+        assert_eq!(args[7], "--");
+        assert_eq!(args[8], r"X:\Env\msys64\usr\bin\env.exe");
+        assert!(!args.iter().any(|a| a == "-c" || a == "-i"));
+        assert!(args.iter().any(|a| a == "-l"));
+        assert_eq!(args.last().map(String::as_str), Some(script_posix));
+        assert!(!args.last().unwrap().contains(' '));
+        assert!(!args.last().unwrap().contains(';'));
+        assert!(!args.last().unwrap().contains('<'));
+        assert!(!args.last().unwrap().contains('"'));
+        assert!(!args.last().unwrap().contains('\''));
 
-        // Direct Zsh fallback args (used when only MSIX WindowsApps\wt.exe exists)
-        let direct_args = build_direct_zsh_target_args(
-            "runaanis06",
-            "AGY",
+        let script_wt = build_zsh_bootstrap_script(
+            script_posix,
+            "[runaanis06] AGY",
             Path::new(r"C:\Users\o'brien"),
             Path::new(r"C:\Users\cc\AppData\Local\agy\bin\agy.exe"),
             &spec,
+            false,
         );
-        assert!(!direct_args.iter().any(|a| a == "-w" || a == "-d" || a == "--title"));
-        assert_eq!(direct_args[direct_args.len() - 2], "-c");
+        assert!(script_wt.starts_with(&format!("rm -f -- '{script_posix}'")));
+        assert!(script_wt.contains("cd -- '/c/Users/o'\\''brien'"));
+        assert!(script_wt.contains("'/c/Users/cc/AppData/Local/agy/bin/agy.exe'"));
+        assert!(script_wt.contains("exec '/usr/bin/zsh' -l -i"));
+        assert!(!script_wt.contains("\\033]0;"));
+
+        // Direct Zsh fallback args (used when only MSIX WindowsApps\wt.exe exists)
+        let direct_args = build_direct_zsh_target_args(script_posix, &spec);
+        assert!(!direct_args.iter().any(|a| a == "-w" || a == "-d" || a == "--title" || a == "-c" || a == "-i"));
         assert!(direct_args.iter().any(|a| a == "ZDOTDIR=/x/config/zsh"));
-        let direct_cmd = direct_args.last().unwrap();
-        let direct_b64 = direct_cmd
-            .strip_prefix("source <(base64 -d <<< ")
-            .unwrap()
-            .strip_suffix(')')
-            .unwrap();
-        let direct_decoded = decode_base64_utf8(direct_b64).expect("valid direct base64 script");
-        assert!(direct_decoded.contains("printf '\\033]0;%s\\007' '[runaanis06] AGY'"));
-        assert!(direct_decoded.contains("cd -- '/c/Users/o'\\''brien'"));
-        assert!(direct_decoded.contains("'/c/Users/cc/AppData/Local/agy/bin/agy.exe'"));
-        assert!(direct_decoded.contains("exec '/usr/bin/zsh' -l -i"));
+        assert!(direct_args.iter().any(|a| a == "-l"));
+        assert_eq!(direct_args.last().map(String::as_str), Some(script_posix));
+
+        let script_direct = build_zsh_bootstrap_script(
+            script_posix,
+            "[runaanis06] AGY",
+            Path::new(r"C:\Users\o'brien"),
+            Path::new(r"C:\Users\cc\AppData\Local\agy\bin\agy.exe"),
+            &spec,
+            true,
+        );
+        assert!(script_direct.contains("printf '\\033]0;%s\\007' '[runaanis06] AGY'"));
+        assert!(script_direct.contains("cd -- '/c/Users/o'\\''brien'"));
+        assert!(script_direct.contains("'/c/Users/cc/AppData/Local/agy/bin/agy.exe'"));
+        assert!(script_direct.contains("exec '/usr/bin/zsh' -l -i"));
 
         // MSIX WindowsApps paths must be skipped when selecting wt.exe
         assert!(is_windowsapps_path(Path::new(
