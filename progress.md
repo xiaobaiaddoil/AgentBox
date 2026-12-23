@@ -1667,3 +1667,18 @@
   - `.agents/memory/notes/2026-12-21-autostart-native-tray.md` & `.agents/memory/INDEX.md`：沉淀长期 Win32/`eframe`/`winit` 架构约束
   - `progress.md`：追加本轮实现、Codex 审查闭环与验证证据
 - 回滚方式：未提交前执行 `git checkout -- src/winapi.rs src/config.rs src/main.rs src/ui.rs docs/ARCHITECTURE_AND_GUIDE.md progress.md .agents/memory/INDEX.md` 并删除 `src/tray.rs` 与 `.agents/memory/notes/2026-12-21-autostart-native-tray.md`（保留用户未提交的 `AGENTS.md`）；未改动 `Cargo.toml`、`Cargo.lock`、`config.json`、宿主机注册表或根目录 `AgentBox.exe`。
+
+
+## 2026-12-24 - Task: 将 `feature/autostart-native-tray`（`69c82d8`）合并至 `main`
+
+### What was done
+- 将经 Codex 总指挥三轮复审签署通过的「开机自启 + 原生系统小托盘」9 个文件改动提交至 `feature/autostart-native-tray`（`69c82d8`），以 `--no-ff` 无冲突合并入 `main`（合并提交 `8d6bece`），并安全删除临时分支 `feature/autostart-native-tray`。
+- 全程保留用户既有未提交修改 [AGENTS.md](file:///e:/Projects/AgentBox/AGENTS.md) 未作触动（SHA-256 前后一致：`61AF4C93CC4B8A51DE9622D0D1D628AB39CC0C524FE212B4B1C9B2698AAE8C54`）。
+
+### Testing
+- 合并后于 `main`（`8d6bece`）执行 `cargo test --offline --locked --bin AgentBox --quiet`：**313 passed; 0 failed; 0 ignored**（2.11s）。
+
+### Notes
+- 改动文件清单：
+  - `progress.md`：追加 `feature/autostart-native-tray` 合入 `main` 记录
+- 回滚方式：在 `main` 上执行 `git revert -m 1 8d6bece` 即可安全撤销本次功能合并而不改写历史。
