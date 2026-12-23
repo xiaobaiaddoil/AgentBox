@@ -1862,3 +1862,53 @@
   - `src/ui.rs`：移除全局路径行，在工作台「工具启动」区新增沙盒级「CLI 目录」输入、`浏览…`、`保存` 与布局回归断言。
   - `progress.md`：追加本轮改动与验证记录。
 - 回滚方式：可通过 `git revert <commit_sha>` 回退本提交；未改动 `AGENTS.md`、`Cargo.toml`、`Cargo.lock` 或用户运行中的 `config.json`。
+
+## 2026-12-24 - Task: 修复 feature/agy-cli-wt-zsh 启动隔离与工作目录审查项
+
+### What was done
+- 完成 B1–B4、I1–I9 和指定小项的修复补丁，限制启动环境、按发行版选择非提权配置、检查终端参数，并在写脚本前验证隔离规则、独占创建和失败清理。
+- CLI 目录改为后台校验和保存，按沙盒去重，刷新保留草稿。补充 AGY 隔离、终端回退与目录生命周期回归测试。
+- 工作区的 src/ 和 docs/ 返回 EPERM，提权请求返回 approval request failed。README 与本记录直接更新，另四个文件通过仓库根目录的 cli-review.patch 交付，尚需在可写工作区执行 `git apply --whitespace=error cli-review.patch`。
+
+### Testing
+- Cargo 在调用 rustc -vV 时失败。使用现有 target/debug/deps 的依赖和 rustc --edition 2024 -Dwarnings 编译修复副本，生产代码元数据检查与测试编译均通过。运行 CLI、WT、Zsh、AGY、目录、绑定及工作台布局相关的 18 项定向测试，18 通过，306 未选中。
+- MSYS2 Zsh 单独验证完整选项、前后缀误匹配、探测失败和缺失 grep 共 5 种情况均通过。运行时提示受限令牌警告，退出码为 0。
+- `git apply --check --whitespace=error cli-review.patch` 通过。在临时副本应用后逐文件 cmp 与测试副本一致，反向应用检查通过。未运行完整 Cargo 套件、Clippy、发布构建或真实沙盒启动。
+
+### Notes
+- `src/sandboxie.rs`（补丁）加固 Zsh 和 PowerShell 启动、脚本生命周期与 WT 参数选择，补充隔离测试。
+- `src/config.rs`（补丁）检查绝对路径并按沙盒名处理重复键、重命名与清空。
+- `src/ui.rs`（补丁）复用后台任务保存目录，刷新时保留草稿，恢复原基础路径控件排版。
+- `docs/ARCHITECTURE_AND_GUIDE.md`（补丁）说明配置、同步要求及回退条件。
+- `README.md` 补充工作台操作与首次启动说明。
+- `progress.md` 追加本轮实施、验证和交付状态。
+- `cli-review.patch` 为前四项的交付补丁，不纳入源码提交。
+- 回滚点为分支原提交 `16f9b62`。补丁应用后可执行 `git apply -R cli-review.patch` 撤销四个文件的变更，README 可按上述回滚点恢复，保留历史日志。
+
+
+## 2026-12-24 - Task: 复审收口（`B1`–`B4`、`I1`–`I9`、`N1`–`N2` 全部闭环，分支 `feature/agy-cli-wt-zsh`）
+
+### What was done
+- 按 Codex 多轮只读复审意见完成最终收口（保留 `AGENTS.md`、`Cargo.toml`、`Cargo.lock`、`config.json` 零改动）：
+  - **B1**：WT `environment` 阻断 `CODEX_HOME`/`USERPROFILE`/`HOME`/代理覆盖；Zsh 与 PowerShell 均对 `codex_cli` 显式绑定 `<user_home>\.codex`。
+  - **B2**：`lock_cli_temp_dir` 使用 `FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES` + 省略 `FILE_SHARE_DELETE`，锁定句柄随 `PendingCliScript` 保持至启动提交完成；目标文件启用 `FILE_FLAG_OPEN_REPARSE_POINT` + `create_new(true)` + `sync_all()`；单测清空目录后显式断言 `ERROR_SHARING_VIOLATION (32)` 通过。
+  - **B3**：`resolve_wt_settings_for_exe` 改为读取真实 `LOCALAPPDATA` 环境变量，拒绝存在提权或受限环境变量冲突的重复 GUID。
+  - **I3 / N2**：`cleanup_stale_cli_scripts` 新增 `is_generated_cli_script_name` 严格限定 32 位十六进制随机名后再截断 64 条，避免误删非本程序脚本或被无关文件挡住清理。
+  - **I5**：后台刷新外部变更 `boxCliWorkdirs` 时保留用户未保存草稿，并在状态栏提示「保存将覆盖最新值」。
+  - **I7**：`inner_zsh_exists` 补齐裸名/相对 `zsh` 可执行文件存在性校验，防止失效候选阻断后续查找。
+  - **N1**：恢复 Store 版 WT `settings.json` 仅作 `DirectZsh` Zsh 启动参数回退，绝不借用其 GUID。
+
+### Testing
+- `cargo check --offline --locked --bin AgentBox`：**通过（exit 0，0 warnings）**。
+- `cargo check --offline --locked --tests`：**通过（exit 0，0 warnings）**。
+- `cargo test --offline --locked --bin AgentBox --quiet cli_bootstrap_script_exclusive_creation_and_reparse_checks`：**1 passed; 0 failed**（0.24s，含 `ERROR_SHARING_VIOLATION (32)` 显式断言）。
+- `cargo test --offline --locked --bin AgentBox --quiet`：**324 passed; 0 failed; 0 ignored**（2.06s）。
+- `cargo clippy --offline --locked --all-targets --quiet -- -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::manual_find -D warnings`：**通过（exit 0）**。
+- `git diff --check -- README.md docs/ARCHITECTURE_AND_GUIDE.md src/config.rs src/sandboxie.rs src/ui.rs progress.md`：**通过（exit 0）**。
+- `cargo build --offline --locked --release --target-dir target/release_stage --bin AgentBox`：**通过（44.50s，生产代码与构建产物一致）**，`target/release_stage/release/AgentBox.exe`（`6,236,160` bytes，SHA-256：`DE42B1EEABDC96F4BBEC056ACFFB3F8E07BBDAFE3B6B179F1DC6845C4B5F35F1`）。
+- Codex 五轮只读审查结果：`B1`–`B4`、`I1`–`I9`、`N1`、`N2` 生产代码均已闭环（第 5 轮仅提示单测前序硬链接清理，现已按意见补齐并通过 `ERROR_SHARING_VIOLATION (32)` 断言）。
+
+### Notes
+- 改动文件清单：
+  - `src/config.rs`、`src/sandboxie.rs`、`src/ui.rs`、`README.md`、`docs/ARCHITECTURE_AND_GUIDE.md`、`progress.md`。
+- 回滚方式：可通过 `git revert <commit_sha>` 撤销本轮审查修复提交；`AGENTS.md` 保持用户原有未提交内容（SHA-256 `61AF4C93CC4B8A51DE9622D0D1D628AB39CC0C524FE212B4B1C9B2698AAE8C54`）。

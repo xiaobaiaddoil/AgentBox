@@ -11,7 +11,7 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke, vec2};
 
 use crate::agents::{BUILTIN_PRESETS, TargetKind};
 use crate::config::{
-    AppConfig, ChromeExtensionInfo, ChromeProfileInfo, CodexAuthProfileInfo,
+    AppConfig, ChromeExtensionInfo, ChromeProfileInfo, CodexAuthProfileInfo, is_absolute_windows_dir,
 };
 use crate::quota::{
     self, AccountTarget, Provider, QuotaBucket, QuotaErrorKind, QuotaItem, QuotaQueryContext,
@@ -186,6 +186,7 @@ fn extension_selection_does_not_expand() {
 }
 
 enum BindingChange {
+    CliWorkdir(String),
     Chrome(Option<String>),
     Codex(Option<String>),
     ResetGpt,
@@ -202,6 +203,22 @@ fn apply_and_save_binding(
     }
     let mut next = current.clone();
     let message = match change {
+        BindingChange::CliWorkdir(dir) => {
+            let msg = if dir.is_empty() {
+                format!("已重置沙盒 [{name}] 的 CLI 启动目录为默认用户主目录。")
+            } else {
+                if !is_absolute_windows_dir(&dir) {
+                    return Err("CLI 启动目录必须是绝对路径。".into());
+                }
+                if !std::path::Path::new(&dir).is_dir() {
+                    return Err(format!("CLI 启动目录不存在或不是目录：{dir}"));
+                }
+                format!("已设置沙盒 [{name}] 的 CLI 启动目录：{dir}")
+            };
+            next.set_box_cli_workdir(name, Some(&dir));
+            next.save(path)?;
+            return Ok((next, msg));
+        }
         BindingChange::Chrome(profile) => {
             // The in-box writer reads its arguments from the candidate configuration.
             next.set_box_chrome_profile(name, profile.as_deref());
@@ -820,6 +837,19 @@ impl BoxManagerApp {
             || self.cfg.managed_boxes != payload.cfg.managed_boxes
             || self.cfg.enabled_agents != payload.cfg.enabled_agents;
         let ini_degraded = payload.snapshot.ini_read_error.is_some();
+        if let Some(name) = &self.launch_synced_box {
+            let old_dir = self.cfg.get_box_cli_workdir(name).unwrap_or_default();
+            let new_dir = payload.cfg.get_box_cli_workdir(name).unwrap_or_default();
+            if old_dir != new_dir {
+                if self.launch_cli_workdir_buf.trim().eq_ignore_ascii_case(old_dir) {
+                    self.launch_cli_workdir_buf = new_dir.into();
+                } else {
+                    self.status_text = format!(
+                        "沙盒 [{name}] 的 CLI 目录已在后台更新，保存将覆盖最新值。"
+                    );
+                }
+            }
+        }
         self.cfg = payload.cfg;
         self.updates.merge_catalog(payload.catalog);
         self.ini_read_error = payload.snapshot.ini_read_error;
@@ -901,7 +931,16 @@ impl BoxManagerApp {
             self.path_sbie_dir = self.cfg.sandboxie_dir.clone();
             self.path_root_dir = self.cfg.sandbox_root_dir.clone();
             self.path_chrome_exe = self.cfg.chrome_exe.clone();
-            self.launch_synced_box = None;
+            self.sync_launch_bindings();
+        }
+    }
+
+    fn sync_launch_bindings(&mut self) {
+        if let Some(name) = &self.launch_synced_box {
+            self.launch_chrome_profile_sel = self.cfg.get_box_chrome_profile(name)
+                .unwrap_or_default().into();
+            self.launch_codex_profile_sel = self.cfg.get_box_codex_auth_profile(name)
+                .unwrap_or_default().into();
         }
     }
 
@@ -1181,7 +1220,7 @@ impl BoxManagerApp {
                         self.bump_config_epoch();
                         bumped_epoch = true;
                         if sync_path_fields {
-                            self.launch_synced_box = None;
+                            self.sync_launch_bindings();
                         }
                     }
                     if let Some(target) = select_box {
@@ -1892,20 +1931,25 @@ impl BoxManagerApp {
             return;
         }
         self.is_busy = true;
-        self.busy_label = format!("正在更新沙盒 [{name}] 的身份配置...");
+        let task = if matches!(change, BindingChange::CliWorkdir(_)) {
+            "保存 CLI 启动目录"
+        } else {
+            "更新沙盒身份配置"
+        };
+        self.busy_label = format!("正在为沙盒 [{name}] {task}...");
         let cfg = self.cfg.clone();
         let path = self.cfg_path.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let guard = WorkerPanicGuard::new(tx, ctx, false, "更新沙盒身份配置");
+            let guard = WorkerPanicGuard::new(tx, ctx, false, task);
             let reset = matches!(change, BindingChange::ResetGpt);
             let (status, alert, updated_cfg) = match apply_and_save_binding(&cfg, &path, &name, change) {
                 Ok((next, msg)) => {
                     let alert = reset.then(|| ("GPT 登录态已重置".into(), msg.clone()));
                     (msg, alert, Some(Box::new(next)))
                 }
-                Err(e) => (e.clone(), Some(("更新沙盒身份失败".into(), e)), None),
+                Err(e) => (e.clone(), Some((format!("{task}失败"), e)), None),
             };
             guard.send(WorkerEvent::ActionFinished {
                 status,
@@ -3478,16 +3522,7 @@ impl BoxManagerApp {
         }
         if self.launch_synced_box.as_ref() != Some(name) {
             self.launch_synced_box = Some(name.clone());
-            self.launch_chrome_profile_sel = self
-                .cfg
-                .get_box_chrome_profile(name)
-                .unwrap_or_default()
-                .into();
-            self.launch_codex_profile_sel = self
-                .cfg
-                .get_box_codex_auth_profile(name)
-                .unwrap_or_default()
-                .into();
+            self.sync_launch_bindings();
             self.launch_cli_workdir_buf = self
                 .cfg
                 .get_box_cli_workdir(name)
@@ -3657,29 +3692,9 @@ impl BoxManagerApp {
                 let current = self.cfg.get_box_cli_workdir(name).unwrap_or_default();
                 let changed = editable && !draft.eq_ignore_ascii_case(current);
                 if ui_btn_enabled(ui, "保存", BtnVariant::Primary, changed).clicked() {
-                    let target_box = name.clone();
-                    let next_dir = if draft.is_empty() {
-                        None
-                    } else {
-                        let norm = sandboxie::normalize_windows_dir_path(draft);
-                        if !std::path::Path::new(&norm).is_dir() {
-                            self.status_text = format!("CLI 启动目录不存在或不是目录：{norm}");
-                            return;
-                        }
-                        Some(norm)
-                    };
-                    self.launch_cli_workdir_buf = next_dir.clone().unwrap_or_default();
-                    let status = if let Some(ref d) = next_dir {
-                        format!("已设置沙盒 [{target_box}] 的 CLI 启动目录：{d}")
-                    } else {
-                        format!("已重置沙盒 [{target_box}] 的 CLI 启动目录为默认用户主目录。")
-                    };
-                    self.mutate_and_save_cfg(
-                        ctx,
-                        move |cfg| cfg.set_box_cli_workdir(&target_box, next_dir.as_deref()),
-                        status,
-                        Some(false),
-                    );
+                    let dir = sandboxie::normalize_windows_dir_path(draft);
+                    self.launch_cli_workdir_buf.clone_from(&dir);
+                    self.change_binding(ctx, name.clone(), BindingChange::CliWorkdir(dir));
                 }
             });
         }
@@ -5155,7 +5170,10 @@ impl BoxManagerApp {
             ] {
                 ui.label(label);
                 let enabled = file || !pending;
-                ui.add_enabled(enabled, text_input(value).desired_width(470.0));
+                ui.add_enabled(
+                    enabled,
+                    text_input(value).desired_width(470.0),
+                );
                 if ui_btn_enabled(ui, "浏览…", BtnVariant::Secondary, enabled).clicked() {
                     let dialog = rfd::FileDialog::new().set_title(label);
                     if file {
@@ -8845,6 +8863,79 @@ mod ui_tests {
                 "missing {alert}"
             );
         }
+    }
+
+    #[test]
+    fn cli_workdir_snapshot_updates_clean_input_and_preserves_draft() {
+        let mut app = app();
+        app.launch_synced_box = app.selected_box.clone();
+        app.cfg.set_box_cli_workdir("Work", Some(r"C:\old"));
+        app.launch_cli_workdir_buf = r"C:\old".into();
+        for (dir, sync_path_fields) in [(r"C:\new", false), (r"C:\external", true)] {
+            let mut cfg = app.cfg.clone();
+            cfg.set_box_cli_workdir("Work", Some(dir));
+            app.apply_snapshot(SnapshotPayload {
+                catalog: Vec::new(),
+                cfg,
+                snapshot: SandboxSnapshot {
+                    ini_read_error: None,
+                    host_accounts: HashMap::new(),
+                    managed: app.sandboxes.clone(),
+                    unmanaged_names: Vec::new(),
+                },
+                temp_login_box_status: sandboxie::TempCodexLoginBoxStatus::Ready,
+                chrome_profiles: Vec::new(),
+                chrome_extensions: Vec::new(),
+                chrome_external_ext_ids: Vec::new(),
+                codex_auth_profiles: Vec::new(),
+                quota_items: Vec::new(),
+                resolved_target_exes: HashMap::new(),
+                antigravity_protocol_blocked: false,
+                sync_path_fields,
+            });
+            assert_eq!(app.cfg.get_box_cli_workdir("Work"), Some(dir));
+            assert_eq!(app.launch_synced_box.as_deref(), Some("Work"));
+            if sync_path_fields {
+                assert_eq!(app.launch_cli_workdir_buf, r"C:\draft");
+            } else {
+                assert_eq!(app.launch_cli_workdir_buf, dir);
+                app.launch_cli_workdir_buf = r"C:\draft".into();
+            }
+        }
+    }
+
+    #[test]
+    fn cli_workdir_worker_validates_before_saving_and_supports_reset() {
+        let mut app = app();
+        let dir = winapi::unique_temp_path(&std::env::temp_dir().join("agentbox-workdir-ui"));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.cfg_path = dir.join("settings.json");
+        app.launch_synced_box = app.selected_box.clone();
+        let ctx = egui::Context::default();
+        for (draft, success) in [
+            (".".into(), false),
+            ("D:".into(), false),
+            (dir.join("missing").display().to_string(), false),
+            (dir.display().to_string(), true),
+            (String::new(), true),
+        ] {
+            app.change_binding(&ctx, "Work".into(), BindingChange::CliWorkdir(draft.clone()));
+            assert!(app.is_busy);
+            let event = app.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let WorkerEvent::ActionFinished { updated_cfg, alert, .. } = event else {
+                panic!("expected save result");
+            };
+            assert_eq!(alert.is_none(), success);
+            assert_eq!(updated_cfg.is_some(), success);
+            assert_eq!(app.cfg_path.exists(), success);
+            if let Some(cfg) = updated_cfg {
+                app.cfg = *cfg;
+                let saved = AppConfig::load(&app.cfg_path, None);
+                assert_eq!(saved.get_box_cli_workdir("Work").unwrap_or_default(), draft);
+            }
+            app.is_busy = false;
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
